@@ -191,6 +191,23 @@
       setHighlight(chapterIdx, wordId, true);
     },
 
+    jumpToWord(chapterIdx, wordId) {
+      state.suppressObserverUntil = performance.now() + 700;
+      state.requestedChapters.clear();
+      state.playingChapterIdx = chapterIdx;
+      const apply = () => {
+        const el = document.getElementById('w' + chapterIdx + '-' + wordId);
+        if (el) {
+          setHighlight(chapterIdx, wordId, false);
+          el.scrollIntoView({ block: 'center', behavior: 'auto' });
+        } else {
+          const sec = document.getElementById('chapter-' + chapterIdx);
+          if (sec) sec.scrollIntoView({ block: 'start', behavior: 'auto' });
+        }
+      };
+      requestAnimationFrame(() => requestAnimationFrame(apply));
+    },
+
     getActivePosition() {
       return { chapter_idx: state.activeChapterIdx, word_id: state.activeWordId };
     },

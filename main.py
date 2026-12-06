@@ -349,6 +349,22 @@ async def reader_page() -> None:
     def update_play_button() -> None:
         play_btn.props(f'icon={"pause" if state.is_playing else "play_arrow"}')
 
+    def _is_synth_loaded(ch: Chapter, sentence_id: int) -> bool:
+        loaded = state.loaded_synth
+        return (
+            loaded is not None
+            and loaded.book_id == state.book.book_id
+            and loaded.chapter_id == ch.chapter_id
+            and loaded.sentence_id == sentence_id
+            and loaded.voice == state.voice
+        )
+
+    def _word_start_sec(synth: SynthesizedSentence, word_id: int) -> float:
+        for timing in synth.timings:
+            if timing.word_id == word_id:
+                return timing.start_sec
+        return 0.0
+
     def prefetch_next(lookahead: int = 2) -> None:
         ch = state.current_chapter
         if not ch:
@@ -430,11 +446,7 @@ async def reader_page() -> None:
             return
 
         state.loaded_synth = synth
-        start_sec = 0.0
-        for timing in synth.timings:
-            if timing.word_id == state.word_id:
-                start_sec = timing.start_sec
-                break
+        start_sec = _word_start_sec(synth, state.word_id)
 
         state.is_playing = auto_play
         update_play_button()
@@ -473,19 +485,8 @@ async def reader_page() -> None:
         state.word_id = word.word_id
 
         # Fast path: word is in the currently loaded sentence with matching voice.
-        loaded = state.loaded_synth
-        if (
-            loaded is not None
-            and loaded.book_id == state.book.book_id
-            and loaded.chapter_id == ch.chapter_id
-            and loaded.sentence_id == word.sentence_id
-            and loaded.voice == state.voice
-        ):
-            start_sec = 0.0
-            for timing in loaded.timings:
-                if timing.word_id == word.word_id:
-                    start_sec = timing.start_sec
-                    break
+        if _is_synth_loaded(ch, word.sentence_id):
+            start_sec = _word_start_sec(state.loaded_synth, word.word_id)
             state.sentence_idx = word.sentence_id
             state.is_playing = should_play
             update_play_button()
@@ -527,14 +528,7 @@ async def reader_page() -> None:
                 next_ch_idx += 1
             return
 
-        loaded = state.loaded_synth
-        if (
-            loaded is not None
-            and loaded.book_id == state.book.book_id
-            and loaded.chapter_id == ch.chapter_id
-            and loaded.sentence_id == state.sentence_idx
-            and loaded.voice == state.voice
-        ):
+        if _is_synth_loaded(ch, state.sentence_idx):
             state.is_playing = True
             update_play_button()
             client.run_javascript("window.minReader.play();")
@@ -547,7 +541,6 @@ async def reader_page() -> None:
             )
 
     pending_pages: set[int] = set()
-    in_progress_pages: list[int] = []
     active_workers: dict[int, asyncio.Task] = {}
     page_waiters: dict[int, list[asyncio.Future]] = {}
     toc_entries: list[tuple[int, ui.element, ui.expansion | None]] = []
@@ -625,7 +618,6 @@ async def reader_page() -> None:
             if not t.done():
                 t.cancel()
         active_workers.clear()
-        in_progress_pages.clear()
         for p_idx in list(page_waiters.keys()):
             _resolve_waiters(p_idx, asyncio.CancelledError())
         try:
@@ -680,9 +672,8 @@ async def reader_page() -> None:
             if not (0 <= next_page < len(book.chapters)) or book.chapters[next_page].is_parsed:
                 _resolve_waiters(next_page)
                 continue
-            if next_page in in_progress_pages:
+            if next_page in active_workers:
                 continue
-            in_progress_pages.append(next_page)
             task = asyncio.create_task(_run_page_worker(book, next_page))
             active_workers[next_page] = task
         try:
@@ -699,7 +690,7 @@ async def reader_page() -> None:
             if not book.chapters[i].is_parsed
         ]
         for i in targets:
-            if i not in in_progress_pages:
+            if i not in active_workers:
                 pending_pages.add(i)
         _pump_queue(book)
         return targets
@@ -709,7 +700,7 @@ async def reader_page() -> None:
         if book.source_format != "pdf":
             return
         for i, ch in enumerate(book.chapters):
-            if not ch.is_parsed and i not in in_progress_pages:
+            if not ch.is_parsed and i not in active_workers:
                 pending_pages.add(i)
         _pump_queue(book)
 
@@ -747,8 +738,6 @@ async def reader_page() -> None:
             if active_workers.get(page_idx) is asyncio.current_task():
                 active_workers.pop(page_idx, None)
             if state.book is book:
-                if page_idx in in_progress_pages:
-                    in_progress_pages.remove(page_idx)
                 _resolve_waiters(page_idx, err)
                 _pump_queue(book)
             else:
@@ -846,7 +835,7 @@ async def reader_page() -> None:
         _sync_canvas_format()
         _set_active_chapter_button(chapter_idx)
         update_page_nav()
-        if pending_pages or in_progress_pages:
+        if pending_pages or active_workers:
             _update_header_status()
 
         if state.continuous_scroll:
@@ -926,7 +915,7 @@ async def reader_page() -> None:
             return
         if state.book.source_format == "pdf":
             parsed = sum(1 for c in state.book.chapters if c.is_parsed)
-            active = [p + 1 for p in in_progress_pages]
+            active = [p + 1 for p in active_workers]
             queued = [
                 p + 1
                 for p in sorted(pending_pages, key=_queue_priority_key)
@@ -1508,42 +1497,35 @@ async def reader_page() -> None:
             else:
                 btn.classes(remove="active-mode")
 
-    def set_max_width(val: str) -> None:
-        state.max_width = val
-        _set_active_group(width_btns, val)
-        _save_settings(state)
-        _apply_typography()
-
-    def set_line_height(val: float) -> None:
-        state.line_height = val
-        _set_active_group(lh_btns, str(val))
-        _save_settings(state)
-        _apply_typography()
-
-    def set_text_align(val: str) -> None:
-        state.text_align = val
-        _set_active_group(align_btns, val)
-        _save_settings(state)
-        _apply_typography()
-
-    def set_para_style(val: str) -> None:
-        state.para_style = val
-        _set_active_group(para_btns, val)
-        _save_settings(state)
-        _apply_typography()
-
-    def set_two_column(enabled: bool) -> None:
-        state.two_column = enabled
-        _set_active_group(layout_btns, "two" if enabled else "single")
+    def _set_typography_opt(attr: str, val, group: dict[str, ui.button], active_key: str) -> None:
+        setattr(state, attr, val)
+        _set_active_group(group, active_key)
         _save_settings(state)
         _apply_typography()
 
     async def _jump_to_search_hit(ch_idx: int, word_id: int) -> None:
-        if state.continuous_scroll:
-            await seek_to_word(word_id, chapter_idx=ch_idx, auto_play=False)
-        else:
+        if not (0 <= ch_idx < len(state.book.chapters)):
+            return
+        ch = state.book.chapters[ch_idx]
+        word = ch.get_word(word_id)
+        target_wid = word.word_id if word is not None else 0
+        target_sent = word.sentence_id if word is not None else 0
+
+        if not state.continuous_scroll:
             await render_chapter(ch_idx)
-            await seek_to_word(word_id, chapter_idx=ch_idx, auto_play=False)
+        else:
+            state.chapter_idx = ch_idx
+            state.is_playing = False
+            state.loaded_synth = None
+            state.synth_generation += 1
+            update_play_button()
+            _set_active_chapter_button(ch_idx)
+            client.run_javascript("window.minReader.stop();")
+
+        state.sentence_idx = target_sent
+        state.word_id = target_wid
+        update_progress_label()
+        client.run_javascript(f"window.minReader.jumpToWord({ch_idx}, {target_wid});")
 
     def _highlight_snippet(text: str, query: str) -> str:
         lo = text.lower()
@@ -1983,7 +1965,6 @@ async def reader_page() -> None:
             _set_active_chapter_button(ch_idx)
             if pending_pages:
                 _update_header_status()
-            client.run_javascript("window.minReader.scrollSidebarToActive();")
 
     async def on_reader_key(e) -> None:
         if in_library:
@@ -2162,7 +2143,7 @@ async def reader_page() -> None:
                                 for label, val in (("Narrow", "50cqi"), ("Medium", "66cqi"), ("Wide", "82cqi"), ("Full", "98cqi")):
                                     cls = "mode-btn flex-1 active-mode" if state.max_width == val else "mode-btn flex-1"
                                     width_btns[val] = ui.button(
-                                        label, on_click=lambda v=val: set_max_width(v)
+                                        label, on_click=lambda v=val: _set_typography_opt("max_width", v, width_btns, v)
                                     ).props("flat dense no-caps").classes(cls)
 
                         # Line spacing
@@ -2172,7 +2153,7 @@ async def reader_page() -> None:
                                 for label, val in (("Compact", 1.5), ("Normal", 1.78), ("Airy", 2.05)):
                                     cls = "mode-btn flex-1 active-mode" if abs(state.line_height - val) < 0.01 else "mode-btn flex-1"
                                     lh_btns[str(val)] = ui.button(
-                                        label, on_click=lambda v=val: set_line_height(v)
+                                        label, on_click=lambda v=val: _set_typography_opt("line_height", v, lh_btns, str(v))
                                     ).props("flat dense no-caps").classes(cls)
 
                         # Text alignment
@@ -2182,7 +2163,7 @@ async def reader_page() -> None:
                                 for label, val in (("Left", "left"), ("Justify", "justify")):
                                     cls = "mode-btn flex-1 active-mode" if state.text_align == val else "mode-btn flex-1"
                                     align_btns[val] = ui.button(
-                                        label, on_click=lambda v=val: set_text_align(v)
+                                        label, on_click=lambda v=val: _set_typography_opt("text_align", v, align_btns, v)
                                     ).props("flat dense no-caps").classes(cls)
 
                         # Paragraph style
@@ -2192,7 +2173,7 @@ async def reader_page() -> None:
                                 for label, val in (("Spaced", "spaced"), ("Book Indent", "indented")):
                                     cls = "mode-btn flex-1 active-mode" if state.para_style == val else "mode-btn flex-1"
                                     para_btns[val] = ui.button(
-                                        label, on_click=lambda v=val: set_para_style(v)
+                                        label, on_click=lambda v=val: _set_typography_opt("para_style", v, para_btns, v)
                                     ).props("flat dense no-caps").classes(cls)
 
                         # Page layout (Single vs 2-Page Spread on wide screens)
@@ -2202,7 +2183,7 @@ async def reader_page() -> None:
                                 for label, key, flag in (("Single", "single", False), ("2-Page Spread", "two", True)):
                                     cls = "mode-btn flex-1 active-mode" if state.two_column == flag else "mode-btn flex-1"
                                     layout_btns[key] = ui.button(
-                                        label, on_click=lambda f=flag: set_two_column(f)
+                                        label, on_click=lambda f=flag, k=key: _set_typography_opt("two_column", f, layout_btns, k)
                                     ).props("flat dense no-caps").classes(cls)
 
             # Hardcover.app progress sync popover (visible when token is configured & a book is open)

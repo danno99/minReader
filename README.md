@@ -12,12 +12,14 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** power
 - **60fps Read-Along & Seeking:** Highlights each word in sync with Pocket TTS audio (`requestAnimationFrame` runs only while playing for 0% idle CPU). Click any word to jump playback, or step word-by-word and sentence-by-sentence with keyboard shortcuts.
 - **Print-Grade Reflowable Formatting:** Parses PDF pages into rich Markdown (headings, **bold**/*italic*, syntax-highlighted code blocks with language badges, KaTeX LaTeX math, tables, Note/Tip/Warning callout boxes, footnotes, and strikethrough) with optional live translation, and preserves full rich HTML formatting in EPUBs. Blank PDF pages are skipped locally with zero API calls.
 - **Code- & Math-Aware Narration:** Fenced code blocks, standalone code lines, and LaTeX math are rendered cleanly on screen while being **automatically skipped by TTS**, so technical books read naturally without narrating raw syntax.
-- **Inline Figures, Vector Diagrams & Captions:** Extracts both embedded raster images and vector PDF diagrams/charts (via PyMuPDF drawing clustering) inline with styled `<figcaption>` captions, and groups PDF pages into collapsible chapters from the PDF Table of Contents (or 10-page sections when no TOC exists).
-- **Live Priority Queue:** Parses pages via a priority queue (`MINREADER_LLM_PARALLEL`, default `1`) centered on your current reading position, with a live header queue indicator (`[ ● 5 ‹‹ 6 ‹ 7 ]`). Navigating to an unparsed page or running a lookup automatically preempts speculative background pages so urgent requests run immediately. Includes an optional **Background-parse full book** toggle.
+- **Inline Figures, Vector Diagrams & Captions:** Extracts both embedded raster images and vector PDF diagrams/charts (via PyMuPDF drawing clustering) inline with styled `<figcaption>` captions, while skipping full-page backgrounds and chapter-opener prose frames.
+- **Side-by-Side Original PDF Preview:** Press `O` (or click the header PDF icon) to toggle the original PDF page right beside the converted text—never leaves your spot or opens a new tab, auto-syncs as you turn pages or scroll, and uses an in-memory LRU render cache.
+- **Nested Table of Contents & Resizable Sidebar:** Extracts a clean 2-level Table of Contents from PDF outlines (or scaled page sections when no outline exists) with live muted/crisp parsed status, per-chapter progress counts, auto-scroll tracking, an inline `p. N / Total` jump box (`P`), and a drag-to-resize sidebar edge (persisted automatically).
+- **Live Priority Queue:** Parses pages via a priority queue (`MINREADER_LLM_PARALLEL`, default `1`) centered on your current reading position, with a live header queue indicator (`[ ● 5 ‹‹ 6 ‹ 7 ]`) and integrated **Pause / Resume** toggle. Navigating to an unparsed page or running a lookup automatically preempts speculative background pages so urgent requests run immediately. Includes an optional **Background-parse full book** toggle.
 - **Local Dictionary & "Explain This":** Double-click any word, `Alt + Click`, or drag-select any phrase or code snippet (`✦ Explain`) for an instant context-aware definition or explanation from your configured LLM.
 - **In-Book Search:** Press `/` or `Ctrl+K` to search across all parsed pages/chapters with highlighted snippets and jump straight to any match.
 - **Built-In + Zero-Shot Cloned Voices:** Ships with Pocket TTS's 8 built-in voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) plus instant voice cloning from any `.wav` / `.mp3` / `.flac` / `.ogg` / `.safetensors` prompt in `~/.cache/minreader/voices/`.
-- **Clean Reading UI:** Built with NiceGUI—**Continuous Scroll** or **Page** view (with full-height left/right tap zones), **Focus Mode** (`F`), **20 color schemes**, an **`Aa` Typography & Layout** menu (curated + local system fonts, 1px sizing, column width, line spacing, alignment, book-indent paragraphs, and fluid **2-Page Spread**), and instant `0.75x`–`2.0x` playback speed.
+- **Clean Reading UI & Library:** Opens on a bookshelf **Library** landing page (cover art, reading/parse progress bars, and one-click cache removal). Built with NiceGUI—**Continuous Scroll** or **Page** view (with full-height left/right tap zones), **Focus Mode** (`F`), **20 color schemes**, an **`Aa` Typography & Layout** menu (curated + local system fonts, 1px sizing, fluid screen-relative `Narrow`/`Medium`/`Wide`/`Full` widths, line spacing, alignment, book-indent paragraphs, and fluid **2-Page Spread**), and instant `0.75x`–`2.0x` playback speed.
 - **Optional Hardcover.app Sync:** Auto-link books on open, auto-resume to your saved Hardcover page, and sync reading progress on pause, page/chapter advance, or manual **Sync Now** (zero API calls while scrolling).
 
 ---
@@ -63,7 +65,7 @@ pip install . --extra-index-url https://download.pytorch.org/whl/cpu
 .venv\Scripts\python.exe main.py
 ```
 
-Open **http://127.0.0.1:7777** in your browser, open the left sidebar, and drop any `.epub` or `.pdf`.
+Open **http://127.0.0.1:7777** in your browser and drop any `.epub` or `.pdf` onto the Library page.
 
 ---
 
@@ -143,10 +145,14 @@ find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
 | `←` / `→` | Step highlight & playback to previous / next word |
 | `Shift + ←` / `Shift + →` | Jump to previous / next sentence |
 | `[` / `]` | Previous / next page or chapter |
+| `P` | Jump to a specific PDF page (type page number + `Enter`) |
+| `O` | Toggle side-by-side **Original PDF** page preview |
 | `/` or `Ctrl + K` | Search across parsed pages/chapters |
-| `F` / `Esc` | Toggle / exit Focus Mode (auto-hides header & controls until mouse moves) |
+| `F` | Toggle Focus Mode (auto-hides header & controls until mouse moves) |
+| `Esc` | Close Lookup card, Original PDF preview, or Focus Mode |
 | **Click any word** | Jump highlight & playback directly to that word |
 | **Double-click**, **Select text**, or **`Alt + Click`** | Open Local Dictionary / **Explain This** |
+| **Drag sidebar edge** | Resize sidebar width (double-click edge to reset to `320px`) |
 
 ---
 
@@ -198,7 +204,7 @@ All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\m
 ├── tests/
 │   └── test_core.py         # Unit tests for serialization, chapter grouping, caching, Markdown spans, and TTS rules
 ├── .github/workflows/
-│   └── test.yml             # GitHub Actions CI running unit tests on push/PR
+│   └── test.yml             # GitHub Actions CI (ruff lint, syntax/unit tests, Docker build check)
 ├── Dockerfile               # Container image using uv layer caching
 ├── docker-compose.yml       # Docker & rootless Podman compose setup
 └── pyproject.toml           # Project metadata & dependencies
