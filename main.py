@@ -879,6 +879,7 @@ async def reader_page() -> None:
 
         if not state.continuous_scroll:
             canvas_html.set_content(_render_chapter_html(ch))
+            client.run_javascript("window.scrollTo({ top: 0, behavior: 'auto' });")
 
         update_progress_label()
 
