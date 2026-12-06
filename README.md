@@ -1,0 +1,213 @@
+# minReader
+
+A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** powered by [**Kyutai Pocket TTS**](https://github.com/kyutai-labs/pocket-tts) and any **OpenAI-compatible Multimodal LLM API** (supporting both **vision** and **chat**).
+
+- **EPUBs** work completely offline with zero external services.
+- **PDFs & "Explain This" lookups** connect to any OpenAI-compatible `/v1/chat/completions` endpoint (a local [**llama.cpp**](https://github.com/ggml-org/llama.cpp) server, `llama-server` router, Gemini, OpenRouter, Groq, etc.).
+
+---
+
+## Features
+
+- **60fps Read-Along & Seeking:** Highlights each word in sync with Pocket TTS audio (`requestAnimationFrame` runs only while playing for 0% idle CPU). Click any word to jump playback, or step word-by-word and sentence-by-sentence with keyboard shortcuts.
+- **Print-Grade Reflowable Formatting:** Parses PDF pages into rich Markdown (headings, **bold**/*italic*, syntax-highlighted code blocks with language badges, KaTeX LaTeX math, tables, Note/Tip/Warning callout boxes, footnotes, and strikethrough) with optional live translation, and preserves full rich HTML formatting in EPUBs. Blank PDF pages are skipped locally with zero API calls.
+- **Code- & Math-Aware Narration:** Fenced code blocks, standalone code lines, and LaTeX math are rendered cleanly on screen while being **automatically skipped by TTS**, so technical books read naturally without narrating raw syntax.
+- **Inline Figures, Vector Diagrams & Captions:** Extracts both embedded raster images and vector PDF diagrams/charts (via PyMuPDF drawing clustering) inline with styled `<figcaption>` captions, and groups PDF pages into collapsible chapters from the PDF Table of Contents (or 10-page sections when no TOC exists).
+- **Live Priority Queue:** Parses pages via a priority queue (`MINREADER_LLM_PARALLEL`, default `1`) centered on your current reading position, with a live header queue indicator (`[ ● 5 ‹‹ 6 ‹ 7 ]`). Navigating to an unparsed page or running a lookup automatically preempts speculative background pages so urgent requests run immediately. Includes an optional **Background-parse full book** toggle.
+- **Local Dictionary & "Explain This":** Double-click any word, `Alt + Click`, or drag-select any phrase or code snippet (`✦ Explain`) for an instant context-aware definition or explanation from your configured LLM.
+- **In-Book Search:** Press `/` or `Ctrl+K` to search across all parsed pages/chapters with highlighted snippets and jump straight to any match.
+- **Built-In + Zero-Shot Cloned Voices:** Ships with Pocket TTS's 8 built-in voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) plus instant voice cloning from any `.wav` / `.mp3` / `.flac` / `.ogg` / `.safetensors` prompt in `~/.cache/minreader/voices/`.
+- **Clean Reading UI:** Built with NiceGUI—**Continuous Scroll** or **Page** view (with full-height left/right tap zones), **Focus Mode** (`F`), **20 color schemes**, an **`Aa` Typography & Layout** menu (curated + local system fonts, 1px sizing, column width, line spacing, alignment, book-indent paragraphs, and fluid **2-Page Spread**), and instant `0.75x`–`2.0x` playback speed.
+- **Optional Hardcover.app Sync:** Auto-link books on open, auto-resume to your saved Hardcover page, and sync reading progress on pause, page/chapter advance, or manual **Sync Now** (zero API calls while scrolling).
+
+---
+
+## Quick Start
+
+### Requirements
+
+- **Python 3.10–3.13** *(3.12 recommended)*
+- **[`uv`](https://docs.astral.sh/uv/)** (recommended) or `pip`
+- **Optional (for PDFs & "Explain This"):** Any OpenAI-compatible multimodal LLM endpoint (vision + chat)
+
+### 1. Install
+
+**Using `uv` (recommended):**
+```bash
+git clone https://github.com/danno99/minReader.git
+cd minReader
+
+uv venv --python 3.12
+uv pip install -r pyproject.toml --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+```
+
+**Using `pip`:**
+```bash
+git clone https://github.com/danno99/minReader.git
+cd minReader
+
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install . --extra-index-url https://download.pytorch.org/whl/cpu
+```
+
+> **First run:** Pocket TTS downloads its ~100M-parameter weights from Hugging Face automatically into `~/.cache/huggingface/hub/`.
+
+### 2. Run
+
+```bash
+# Linux / macOS
+.venv/bin/python main.py
+
+# Windows (PowerShell / CMD)
+.venv\Scripts\python.exe main.py
+```
+
+Open **http://127.0.0.1:7777** in your browser, open the left sidebar, and drop any `.epub` or `.pdf`.
+
+---
+
+## Multimodal LLM Setup (PDFs & "Explain This")
+
+minReader uses a single OpenAI-compatible `/v1/chat/completions` endpoint for both **PDF-to-Markdown parsing (vision)** and **Local Dictionary / "Explain This" lookups (chat)**. To use all features, choose a model that supports **both vision and general chat**.
+
+By default, minReader connects to `http://localhost:8080`. Configure the URL, model name, and optional API key in the top-right **Settings** menu (or via environment variables).
+
+### Local `llama-server` Examples
+
+```bash
+# Standalone all-rounder: Qwen3-VL-8B (~7–8 GB VRAM, 2 parallel slots × 16k context)
+llama-server -hf unsloth/Qwen3-VL-8B-Instruct-GGUF:Q4_K_M --port 8080 --ctx-size 32768 --parallel 2
+
+# Lighter / faster: Qwen3-VL-4B (~4–5 GB VRAM)
+llama-server -hf unsloth/Qwen3-VL-4B-Instruct-GGUF:Q4_K_M --port 8080 --ctx-size 32768 --parallel 2
+```
+
+- **Choosing a model:** Use a general-purpose multimodal chat model with vision enabled—such as **Qwen4-35B-A3B** (with its `mmproj` loaded, e.g. via `llama-server` router), **Qwen3-VL-8B**, or **Qwen3-VL-4B**.
+- **Thinking / reasoning models:** minReader automatically disables reasoning on API calls (`chat_template_kwargs: {"enable_thinking": false}`, with automatic fallback for strict cloud APIs) so parsing and lookups stay fast.
+- **Router mode & cloud APIs:** For `llama-server` router, Gemini, OpenRouter, or Groq, set **Base URL**, **Model**, and (for cloud providers) **API Key** in the top-right **Settings** menu or via `MINREADER_LLM_URL`, `MINREADER_LLM_MODEL`, and `MINREADER_LLM_API_KEY`.
+
+---
+
+## Running with Docker / Podman
+
+```bash
+# Docker
+docker compose up -d --build
+
+# Rootless Podman
+podman-compose up -d --build
+```
+
+Then open **http://127.0.0.1:7777**.
+
+- **Shared host cache:** `docker-compose.yml` mounts `~/.cache/minreader` → `/data/cache` (`:z` for SELinux), persisting `settings.json`, parsed books (`books/`), extracted images (`media/`), custom voices (`voices/`), and Pocket TTS weights (`huggingface/` via `HF_HOME`).
+- **Host LLM access:** `docker-compose.yml` uses `network_mode: host` so the container reaches your local `llama-server` directly on `localhost` with no extra port mapping.
+
+---
+
+## Voices & Voice Cloning (Pocket TTS)
+
+The 8 built-in Pocket TTS voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) work out of the box with no Hugging Face login.
+
+To clone custom voices from audio prompts:
+
+1. **Accept the model terms (one-time):** Visit [huggingface.co/kyutai/pocket-tts](https://huggingface.co/kyutai/pocket-tts) and click **Agree**.
+2. **Add a Hugging Face Read token:** Create a free Read token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (`hf_...`), paste it into **Settings → Pocket TTS → HF Token**, and click **Test** to verify access (or pass `HF_TOKEN=hf_...` as an environment variable).
+3. **Add voice files:** Drop any clean 5–15 second `.wav`, `.mp3`, `.flac`, or `.ogg` file into `~/.cache/minreader/voices/` and refresh the browser.
+
+To download Kyutai's official `.wav` voice pack (`kyutai/tts-voices`) cleanly without `git-lfs` pointer issues:
+
+```bash
+uvx --from huggingface-hub hf download kyutai/tts-voices --include "*.wav" --local-dir /tmp/tts-voices
+find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
+```
+
+*(Only copy `.wav` files—skip `.safetensors` files from `kyutai/tts-voices`, which are for Kyutai's larger 1.6B model.)*
+
+---
+
+## Hardcover.app Sync (Optional)
+
+1. Copy your personal API token from [hardcover.app/settings](https://hardcover.app/settings).
+2. Paste it into **Settings → Hardcover.app → API Token** (or set `MINREADER_HARDCOVER_TOKEN`) and click **Test**.
+3. Leave **Auto-link & sync** enabled to automatically match books on open, resume from your saved Hardcover page, and sync progress when you pause TTS or finish a page/chapter. You can also link, unlink, jump, or mark **Finished** manually from the header bookmark icon.
+
+---
+
+## Keyboard Shortcuts & Controls
+
+| Input | Action |
+| :--- | :--- |
+| `Space` | Play / Pause |
+| `←` / `→` | Step highlight & playback to previous / next word |
+| `Shift + ←` / `Shift + →` | Jump to previous / next sentence |
+| `[` / `]` | Previous / next page or chapter |
+| `/` or `Ctrl + K` | Search across parsed pages/chapters |
+| `F` / `Esc` | Toggle / exit Focus Mode (auto-hides header & controls until mouse moves) |
+| **Click any word** | Jump highlight & playback directly to that word |
+| **Double-click**, **Select text**, or **`Alt + Click`** | Open Local Dictionary / **Explain This** |
+
+---
+
+## Configuration Reference
+
+| CLI Flag | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--host` | `MINREADER_HOST` | `127.0.0.1` | Host interface to bind |
+| `--port` | `MINREADER_PORT` | `7777` | Port for the web UI |
+| `--llm-url` | `MINREADER_LLM_URL` | `http://localhost:8080` | OpenAI-compatible multimodal LLM base URL |
+| — | `MINREADER_LLM_MODEL` | *(empty)* | Model name (optional for standalone `llama-server`, required for router/cloud) |
+| — | `MINREADER_LLM_API_KEY` | *(empty)* | Bearer API key for cloud providers |
+| — | `MINREADER_LLM_PARALLEL` | `1` | Max concurrent PDF page requests |
+| — | `MINREADER_PDF_DPI` | `120` | Render DPI for PDF pages sent to the LLM (higher = sharper scans, slower prefill) |
+| — | `MINREADER_DATA_DIR` | `~/.cache/minreader` | Root directory for persisted data (`books/`, `voices/`, `settings.json`) |
+| — | `MINREADER_CACHE_DIR` | `~/.cache/minreader/books` | Directory for SHA-256 parsed-book JSON cache |
+| — | `MINREADER_VOICES_DIR` | `~/.cache/minreader/voices` | Custom voice prompt directory for Pocket TTS |
+| — | `MINREADER_SETTINGS_PATH` | `~/.cache/minreader/settings.json` | Persisted UI & playback preferences |
+| — | `HF_TOKEN` | *(empty)* | Optional Hugging Face token for Pocket TTS voice cloning |
+| — | `MINREADER_HARDCOVER_TOKEN` | *(empty)* | Optional Hardcover.app Bearer token |
+| `--open` | — | `false` | Open the reader in your default browser on startup |
+
+Example:
+```bash
+.venv/bin/python main.py --port 7777 --llm-url http://localhost:8080 --open
+```
+
+---
+
+## Caching & Project Structure
+
+All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\minreader\`):
+
+- **`settings.json`** — UI, typography, theme, and API preferences (reading position is never persisted locally).
+- **`books/{sha256}/`** — Self-contained folder per book holding `meta.json`, `original.json`, any translated `{lang}.json`, optional `hardcover.json`, and `media/` for extracted images. Partially parsed PDFs temporarily keep `source.pdf` so they can resume parsing from the Library, and delete it automatically once 100% parsed.
+- **`voices/`** — Optional custom voice prompts for Pocket TTS zero-shot cloning.
+- **TTS audio** — Content-hashed in-memory LRU cache only (never written to disk).
+
+```text
+.
+├── main.py                  # NiceGUI web app, playback state, priority parse queue, settings, HTTP routes
+├── parser.py                # PDF (multimodal LLM → Markdown + PyMuPDF images), EPUB (ebooklib), SHA-256 cache
+├── tts.py                   # Kyutai Pocket TTS wrapper, voice-state caching, word timings, in-memory LRU cache
+├── hardcover.py             # Optional async Hardcover.app GraphQL client (linking & progress sync)
+├── models.py                # Dataclasses & compact JSON serialization
+├── static/
+│   ├── reader.css           # 20 color schemes, fluid Markdown & typography styles, tap zones & floating controls
+│   └── reader.js            # 60fps word highlight sync, O(log N) lazy scroll, Focus Mode, lookup triggers
+├── tests/
+│   └── test_core.py         # Unit tests for serialization, chapter grouping, caching, Markdown spans, and TTS rules
+├── .github/workflows/
+│   └── test.yml             # GitHub Actions CI running unit tests on push/PR
+├── Dockerfile               # Container image using uv layer caching
+├── docker-compose.yml       # Docker & rootless Podman compose setup
+└── pyproject.toml           # Project metadata & dependencies
+```
+
+---
+
+## Running Tests
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
