@@ -137,11 +137,13 @@ class TestCore(unittest.TestCase):
             "> **Note:** Keep this clean.\n\n"
             "[[FIGURE]]\n\n"
             "*Figure 1. Architecture overview.*\n\n"
+            "*On Windows*\n\n"
             "Next line."
         )
         ch = reader_parser._build_chapter_from_markdown(0, "Page 1", md, [("image", "fig-1")])
         texts = [s.text for s in ch.sentences]
         self.assertIn("Costs $100 and $200, while is math.", texts)
+        self.assertIn("On Windows", texts)
         self.assertIn("Next line.", texts)
         self.assertFalse(any("skip me" in t for t in texts))
         self.assertFalse(any("mc^2" in t for t in texts))
@@ -149,6 +151,7 @@ class TestCore(unittest.TestCase):
         self.assertIn('data-lang="python"', ch.rendered_html)
         self.assertIn('class="callout-note"', ch.rendered_html)
         self.assertIn("<figcaption>", ch.rendered_html)
+        self.assertIn("<h4><em>", ch.rendered_html)
         self.assertIn('class="reader-math"', ch.rendered_html)
         self.assertIn('class="reader-inline-math"', ch.rendered_html)
         self.assertNotIn("data-chapter", ch.rendered_html)
@@ -220,11 +223,12 @@ class TestCore(unittest.TestCase):
                 self.assertEqual(listed[0]["parsed_chapters"], 0)
                 self.assertEqual(listed[0]["total_chapters"], 2)
 
-                # Once 100% parsed, saving deletes source.pdf automatically.
+                # Even once 100% parsed, source.pdf is kept for original PDF side-by-side preview.
                 for ch in book.chapters:
                     ch.is_parsed = True
                 reader_parser.save_cached_book(book)
-                self.assertFalse(src_pdf.exists())
+                self.assertTrue(src_pdf.exists())
+                self.assertIsNotNone(reader_parser.render_pdf_page_image(book.book_id, 0, dpi=72))
                 self.assertEqual(reader_parser.list_cached_books()[0]["parsed_chapters"], 2)
 
                 # Deleting cancels pending debounced saves and removes the folder.
@@ -256,6 +260,33 @@ class TestCore(unittest.TestCase):
         self.assertIn("<ul>", ch.rendered_html)
         self.assertNotIn(". . .", ch.rendered_html)
         self.assertIn('<span class="w" id="w0-5">Looping</span>', ch.rendered_html)
+
+    def test_pdf_toc_caps_depth_and_dedupes_same_page_children(self) -> None:
+        doc = pymupdf.open()
+        for i in range(10):
+            page = doc.new_page()
+            page.insert_text((72, 72), f"Page {i + 1}")
+        doc.set_toc([
+            [1, "Chapter 1", 1],
+            [2, "Intro", 1],
+            [2, "Same Page Subheading", 1],
+            [3, "Tiny Exercise 1-1", 2],
+            [2, "Next Section", 4],
+            [1, "Chapter 2", 7],
+        ])
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        book = reader_parser.open_pdf_lazy(pdf_bytes, "nested.pdf")
+        self.assertEqual(
+            book.toc,
+            [
+                (1, "Chapter 1", 0),
+                (2, "Intro", 0),
+                (2, "Next Section", 3),
+                (1, "Chapter 2", 6),
+            ],
+        )
 
 
 if __name__ == "__main__":

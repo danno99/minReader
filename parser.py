@@ -20,6 +20,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import ebooklib
@@ -42,6 +43,9 @@ CACHE_BOOKS_DIR = Path(
 
 _page_locks: dict[tuple[str, int], asyncio.Lock] = {}
 _cache_write_lock = threading.Lock()
+_preview_cache_lock = threading.Lock()
+_preview_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+_PREVIEW_CACHE_MAX = 32
 _http_client: httpx.AsyncClient | None = None
 
 
@@ -97,10 +101,20 @@ def load_cached_book(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         book = Book.from_dict(data, media_dir=book_media_dir(sha256_hex))
-        if book.source_format == "pdf" and not all(c.is_parsed for c in book.chapters):
+        if book.source_format == "pdf":
             src_pdf = book_source_pdf_path(sha256_hex)
             if src_pdf.exists():
-                book.pdf_bytes = src_pdf.read_bytes()
+                if not all(c.is_parsed for c in book.chapters):
+                    book.pdf_bytes = src_pdf.read_bytes()
+                if not book.toc:
+                    try:
+                        doc = pymupdf.open(str(src_pdf))
+                        try:
+                            book.toc = _extract_pdf_toc(doc)
+                        finally:
+                            doc.close()
+                    except Exception:
+                        pass
         return book
     except Exception:
         return None
@@ -141,9 +155,35 @@ def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Pat
         dest = book_cache_path(book.book_id, target_language=target_language)
         _atomic_write_json(dest, book.to_dict(media_dir=book_media_dir(book.book_id)))
         _write_book_meta(book)
-        if book.source_format == "pdf" and book.chapters and all(c.is_parsed for c in book.chapters):
-            book_source_pdf_path(book.book_id).unlink(missing_ok=True)
         return dest
+
+
+def render_pdf_page_image(book_id: str, page_idx: int, dpi: int = 150) -> bytes | None:
+    """Render a single page from a cached book's source.pdf to JPEG (with a 32-page in-memory LRU cache)."""
+    if not book_id or "/" in book_id or "\\" in book_id or ".." in book_id or page_idx < 0:
+        return None
+    cache_key = (book_id, page_idx, dpi)
+    with _preview_cache_lock:
+        hit = _preview_cache.get(cache_key)
+        if hit is not None:
+            _preview_cache.move_to_end(cache_key)
+            return hit
+    src_pdf = book_source_pdf_path(book_id)
+    if not src_pdf.exists():
+        return None
+    doc = pymupdf.open(str(src_pdf))
+    try:
+        if page_idx >= len(doc):
+            return None
+        jpg = doc[page_idx].get_pixmap(dpi=dpi, alpha=False).tobytes("jpeg", jpg_quality=90)
+    finally:
+        doc.close()
+    with _preview_cache_lock:
+        _preview_cache[cache_key] = jpg
+        _preview_cache.move_to_end(cache_key)
+        while len(_preview_cache) > _PREVIEW_CACHE_MAX:
+            _preview_cache.popitem(last=False)
+    return jpg
 
 
 def list_cached_books() -> list[dict]:
@@ -207,6 +247,11 @@ def delete_cached_book(sha256_hex: str) -> None:
         for key in [k for k in _pending_saves if k[0] == sha256_hex]:
             _b, _lang, timer = _pending_saves.pop(key)
             timer.cancel()
+    with _preview_cache_lock:
+        for key in [k for k in _preview_cache if k[0] == sha256_hex]:
+            _preview_cache.pop(key, None)
+    for key in [k for k in _page_locks if k[0] == sha256_hex]:
+        _page_locks.pop(key, None)
     target = book_cache_dir(sha256_hex)
     if target.exists() and target.is_dir():
         shutil.rmtree(target, ignore_errors=True)
@@ -393,6 +438,22 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
             sib.name = "figcaption"
             fig.append(sib.extract())
 
+    # Promote standalone short bold/italic subheading paragraphs (e.g. "*On Windows*") to <h4>.
+    for p in list(soup.find_all("p")):
+        if p.find_parent(["blockquote", "li", "td", "th", "figure"]):
+            continue
+        non_ws = [c for c in p.children if not (isinstance(c, NavigableString) and not str(c).strip())]
+        if len(non_ws) != 1 or getattr(non_ws[0], "name", None) not in ("em", "i", "strong", "b"):
+            continue
+        p_text = _normalize_whitespace(p.get_text(" ", strip=True))
+        if (
+            p_text
+            and len(p_text) <= 75
+            and not p_text.endswith((".", "?", "!", ":", ";", ","))
+            and not _CAPTION_PREFIX_RE.match(p_text)
+        ):
+            p.name = "h4"
+
     # Tag callout blockquotes (Note / Tip / Warning / Caution / Important).
     for bq in soup.find_all("blockquote"):
         first_strong = bq.find(["strong", "b"])
@@ -524,6 +585,10 @@ def _wrap_soup_to_chapter(
     )
 
 
+_FENCE_SPLIT_RE = re.compile(r"(```.*?```)", re.DOTALL)
+_INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
+
+
 def _protect_markdown_math(md: str) -> tuple[str, dict[str, str]]:
     """Protect $$...$$ and $...$ math outside code blocks so markdown2 doesn't mangle LaTeX."""
     math_slots: dict[str, str] = {}
@@ -538,7 +603,7 @@ def _protect_markdown_math(md: str) -> tuple[str, dict[str, str]]:
         return key
 
     # Split around fenced code blocks so $ inside code is untouched.
-    segments = re.split(r"(```.*?```)", md, flags=re.DOTALL)
+    segments = _FENCE_SPLIT_RE.split(md)
     out_segments: list[str] = []
     for idx, seg in enumerate(segments):
         if idx % 2 == 1:
@@ -546,7 +611,7 @@ def _protect_markdown_math(md: str) -> tuple[str, dict[str, str]]:
             continue
         seg = _DISPLAY_MATH_RE.sub(lambda m: _stash(m.group(1).strip(), True), seg)
         # Split around inline `code` spans before matching inline $...$.
-        inline_parts = re.split(r"(`[^`\n]+`)", seg)
+        inline_parts = _INLINE_CODE_SPLIT_RE.split(seg)
         for j, part in enumerate(inline_parts):
             if j % 2 == 1:
                 continue
@@ -737,7 +802,7 @@ async def _llm_parse_page_async(
     system_prompt = (
         "You convert document pages into clean, faithful Markdown in top-to-bottom reading order.\n"
         "- Merge wrapped prose lines and de-hyphenate split words into smooth sentences.\n"
-        "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections) for every heading—never leave headings as plain paragraphs.\n"
+        "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections, `####` for minor bold/italic subheadings like `On Windows`) for every heading—never leave headings as plain or italic paragraphs.\n"
         "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callout boxes.\n"
         "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks (with language name when obvious, e.g. ```python).\n"
         "- Use LaTeX math ($...$ inline, $$...$$ display) for mathematical equations and formulas.\n"
@@ -826,11 +891,46 @@ async def explain_selection_async(
     return markdown2.markdown(raw_md, extras=["fenced-code-blocks"])
 
 
-def _build_pdf_chapter_groups(doc: pymupdf.Document, section_size: int = 10) -> list[Chapter]:
-    """Create per-page PDF entries tagged with their parent Chapter (from TOC) or 10-page Section."""
+def _extract_pdf_toc(doc: pymupdf.Document) -> list[tuple[int, str, int]]:
+    """Extract a clean 2-level (level 1..2, title, 0-based page_idx) outline, deduplicating same-page sub-entries."""
+    num_pages = len(doc)
+    raw = doc.get_toc(simple=True) or []
+    valid = [
+        (int(lvl), _normalize_whitespace(str(title)), int(page) - 1)
+        for lvl, title, page in raw
+        if title and 1 <= int(page) <= num_pages
+    ]
+    if not valid:
+        return []
+    min_lvl = min(lvl for lvl, _, _ in valid)
+    out: list[tuple[int, str, int]] = []
+    last_child_page: int | None = None
+    for lvl, title, page_idx in valid:
+        if not title:
+            continue
+        norm_lvl = lvl - min_lvl + 1
+        if norm_lvl > 2:
+            continue
+        if norm_lvl == 1:
+            if out and out[-1][0] == 1 and out[-1][1] == title and out[-1][2] == page_idx:
+                continue
+            out.append((1, title, page_idx))
+            last_child_page = None
+        else:
+            if last_child_page == page_idx:
+                continue
+            out.append((2, title, page_idx))
+            last_child_page = page_idx
+    return out
+
+
+def _build_pdf_chapter_groups(doc: pymupdf.Document, section_size: int | None = None) -> list[Chapter]:
+    """Create per-page PDF entries tagged with their parent Chapter (from TOC) or scaled page Section."""
     num_pages = len(doc)
     if num_pages == 0:
         return []
+    if section_size is None:
+        section_size = 10 if num_pages <= 150 else (20 if num_pages <= 400 else 25)
 
     toc = doc.get_toc(simple=True) or []
     level1 = [(title.strip(), page - 1) for lvl, title, page in toc if lvl == 1 and 1 <= page <= num_pages]
@@ -885,11 +985,13 @@ def open_pdf_lazy(data: bytes, filename: str, book_id: str | None = None) -> Boo
         if not book_id:
             book_id = hashlib.sha256(data).hexdigest()
         chapters = _build_pdf_chapter_groups(doc)
+        toc = _extract_pdf_toc(doc)
         return Book(
             book_id=book_id,
             title=title,
             source_format="pdf",
             chapters=chapters,
+            toc=toc,
             pdf_bytes=data,
         )
     finally:
@@ -907,6 +1009,9 @@ def _extract_page_images(
     raster_rects: list[pymupdf.Rect] = []
     seen_xrefs: set[int] = set()
     pic_counter = 0
+    pw, ph = page.rect.width, page.rect.height
+    page_area = max(1.0, pw * ph)
+    page_text_len = len(page.get_text("text").strip())
 
     # 1. Embedded raster images
     for img_info in page.get_images(full=True):
@@ -915,6 +1020,13 @@ def _extract_page_images(
         if xref in seen_xrefs:
             continue
         seen_xrefs.add(xref)
+        rects = page.get_image_rects(xref)
+        if rects:
+            img_rect = rects[0]
+            if (img_rect.get_area() / page_area) > 0.72:
+                clip_len = len(page.get_text("text", clip=img_rect).strip())
+                if clip_len >= 120 or (page_text_len >= 80 and clip_len >= page_text_len * 0.55):
+                    continue
         try:
             pix = pymupdf.Pixmap(doc, xref)
             if smask > 0:
@@ -927,7 +1039,6 @@ def _extract_page_images(
             png_bytes = pix.tobytes("png")
         except Exception:
             continue
-        rects = page.get_image_rects(xref)
         if rects:
             raster_rects.extend(rects)
         y0 = rects[0].y0 if rects else float(pic_counter)
@@ -951,11 +1062,10 @@ def _extract_page_images(
         drawings = []
         clusters = []
 
-    pw, ph = page.rect.width, page.rect.height
     for rect in clusters:
         if rect.width < 90 or rect.height < 70:
             continue
-        if rect.width > pw * 0.94 and rect.height > ph * 0.90:
+        if rect.width > pw * 0.90 and rect.height > ph * 0.85:
             continue
         # Skip clusters overlapping an already-extracted raster image.
         overlaps_raster = False
@@ -980,9 +1090,16 @@ def _extract_page_images(
         )
         if path_count < 6:
             continue
-        # Skip dense prose/table boxes (diagrams have sparse labels relative to area).
+        # Skip prose/table boxes and page-spanning chapter openers (diagrams have sparse labels, not body text).
         clip_text = page.get_text("text", clip=rect).strip()
-        if rect.get_area() > 0 and (len(clip_text) / rect.get_area()) > 0.006:
+        clip_len = len(clip_text)
+        rect_area = rect.get_area()
+        area_ratio = rect_area / page_area
+        if rect_area > 0 and (clip_len / rect_area) > 0.006:
+            continue
+        if area_ratio > 0.55 and clip_len >= 120:
+            continue
+        if page_text_len >= 80 and clip_len >= page_text_len * 0.55:
             continue
         try:
             pad_rect = (rect + (-4, -4, 4, 4)) & page.rect
@@ -1254,10 +1371,9 @@ def parse_book_bytes(
     if cached is not None:
         if suffix == ".pdf":
             cached.pdf_bytes = data
-            if not all(c.is_parsed for c in cached.chapters):
-                src_pdf = book_source_pdf_path(sha256_hex)
-                if not src_pdf.exists():
-                    _atomic_write_bytes(src_pdf, data)
+            src_pdf = book_source_pdf_path(sha256_hex)
+            if not src_pdf.exists():
+                _atomic_write_bytes(src_pdf, data)
         return cached, True
 
     if suffix == ".pdf":

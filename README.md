@@ -181,7 +181,7 @@ Example:
 All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\minreader\`):
 
 - **`settings.json`** — UI, typography, theme, and API preferences (reading position is never persisted locally).
-- **`books/{sha256}/`** — Self-contained folder per book holding `meta.json`, `original.json`, any translated `{lang}.json`, optional `hardcover.json`, and `media/` for extracted images. Partially parsed PDFs temporarily keep `source.pdf` so they can resume parsing from the Library, and delete it automatically once 100% parsed.
+- **`books/{sha256}/`** — Self-contained folder per book holding `meta.json`, `original.json`, any translated `{lang}.json`, optional `hardcover.json`, `media/` for extracted images, and `source.pdf` for PDFs (for resuming parsing and side-by-side original PDF page previews; removed automatically when deleting the book from the Library).
 - **`voices/`** — Optional custom voice prompts for Pocket TTS zero-shot cloning.
 - **TTS audio** — Content-hashed in-memory LRU cache only (never written to disk).
 

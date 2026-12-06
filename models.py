@@ -174,19 +174,29 @@ class Book:
     source_format: str  # "pdf" or "epub"
     chapters: list[Chapter] = field(default_factory=list)
     media: dict[str, MediaItem] = field(default_factory=dict)
+    toc: list[tuple[int, str, int]] = field(default_factory=list)  # (level 1..3, title, 0-based page_idx)
     pdf_bytes: bytes | None = None  # In-memory only; never written to cache
 
     def to_dict(self, media_dir: Path | None = None) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "book_id": self.book_id,
             "title": self.title,
             "source_format": self.source_format,
             "chapters": [c.to_dict() for c in self.chapters],
             "media": {k: v.to_dict(media_dir=media_dir) for k, v in self.media.items()},
         }
+        if self.toc:
+            d["toc"] = [[lvl, title, page_idx] for lvl, title, page_idx in self.toc]
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], media_dir: Path | None = None) -> Book:
+        raw_toc = d.get("toc") or []
+        toc = [
+            (int(item[0]), str(item[1]), int(item[2]))
+            for item in raw_toc
+            if isinstance(item, (list, tuple)) and len(item) == 3
+        ]
         return cls(
             book_id=str(d["book_id"]),
             title=str(d["title"]),
@@ -196,6 +206,7 @@ class Book:
                 k: MediaItem.from_dict(v, media_dir=media_dir)
                 for k, v in d.get("media", {}).items()
             },
+            toc=toc,
             pdf_bytes=None,
         )
 

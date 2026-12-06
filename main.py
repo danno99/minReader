@@ -34,6 +34,7 @@ from parser import (
     DEFAULT_LLM_API_KEY,
     DEFAULT_LLM_MODEL,
     DEFAULT_LLM_URL,
+    book_source_pdf_path,
     delete_cached_book,
     explain_selection_async,
     flush_pending_saves,
@@ -41,6 +42,7 @@ from parser import (
     load_cached_book,
     parse_book_bytes,
     parse_pdf_page_async,
+    render_pdf_page_image,
 )
 from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence, TTSEngine, verify_hf_token_async
 
@@ -78,6 +80,7 @@ _SETTING_KEYS = (
     "hardcover_token",
     "hardcover_auto_sync",
     "hf_token",
+    "sidebar_width",
 )
 
 
@@ -193,6 +196,19 @@ async def get_media(media_id: str) -> Response:
     )
 
 
+@app.get("/api/pdf-page/{book_id}/{page_idx}")
+async def get_pdf_page(book_id: str, page_idx: int) -> Response:
+    """Render and serve the original PDF page image on demand for side-by-side preview."""
+    jpg_bytes = await asyncio.to_thread(render_pdf_page_image, book_id, page_idx, 150)
+    if jpg_bytes is None:
+        raise HTTPException(status_code=404, detail="PDF page preview unavailable")
+    return Response(
+        content=jpg_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
 def _render_chapter_html(chapter: Chapter) -> str:
     """Render a chapter's pre-built HTML (or waiting placeholder for unparsed PDF pages)."""
     if not chapter.is_parsed:
@@ -232,7 +248,7 @@ class ReaderState:
     theme: str = "dark"
     font_name: str = DEFAULT_FONT
     font_size: int = 19
-    max_width: str = "68ch"
+    max_width: str = "66cqi"
     line_height: float = 1.78
     text_align: str = "left"
     para_style: str = "spaced"
@@ -247,6 +263,7 @@ class ReaderState:
     hardcover_auto_sync: bool = True
     hardcover_book: HardcoverBook | None = None
     hf_token: str = field(default_factory=lambda: DEFAULT_HF_TOKEN)
+    sidebar_width: int = 320
     loaded_synth: SynthesizedSentence | None = None
     synth_generation: int = 0
 
@@ -278,7 +295,14 @@ async def reader_page() -> None:
     )
 
     saved = _load_settings()
+    _legacy_widths = {
+        "56ch": "50cqi", "68ch": "66cqi", "84ch": "82cqi",
+        "58cqi": "50cqi", "72cqi": "66cqi", "86cqi": "82cqi", "96cqi": "98cqi",
+    }
+    if saved.get("max_width") in _legacy_widths:
+        saved["max_width"] = _legacy_widths[saved["max_width"]]
     state = ReaderState(**{k: saved[k] for k in _SETTING_KEYS if k in saved})
+    state.sidebar_width = max(200, min(900, int(state.sidebar_width or 320)))
     if state.hf_token.strip():
         tts_engine.set_hf_token(state.hf_token)
     client = ui.context.client
@@ -526,9 +550,11 @@ async def reader_page() -> None:
     in_progress_pages: list[int] = []
     active_workers: dict[int, asyncio.Task] = {}
     page_waiters: dict[int, list[asyncio.Future]] = {}
-    chapter_buttons: dict[int, tuple[ui.button, str, bool]] = {}
-    chapter_expansions: dict[int, ui.expansion] = {}
-    active_chapter_btn_idx: int | None = None
+    toc_entries: list[tuple[int, ui.element, ui.expansion | None]] = []
+    toc_rows_by_page: dict[int, list[ui.element]] = {}
+    toc_group_expansions: list[tuple[int, int, ui.expansion]] = []
+    active_toc_el: ui.element | None = None
+    active_toc_exp: ui.expansion | None = None
     book_generation = 0
     inflight_llm_count = 0
     lookup_inflight = 0
@@ -546,37 +572,42 @@ async def reader_page() -> None:
             pass
 
     def _set_active_chapter_button(idx: int) -> None:
-        nonlocal active_chapter_btn_idx
-        prev_exp = chapter_expansions.get(active_chapter_btn_idx) if active_chapter_btn_idx is not None else None
-        if active_chapter_btn_idx is not None and active_chapter_btn_idx in chapter_buttons:
+        nonlocal active_toc_el, active_toc_exp
+        try:
+            page_jump_input.props(f'placeholder="{idx + 1}"')
+        except Exception:
+            pass
+        _sync_pdf_preview(idx)
+        if not toc_entries:
+            return
+        chosen: tuple[int, ui.element, ui.expansion | None] = toc_entries[0]
+        for entry in toc_entries:
+            if entry[0] <= idx:
+                chosen = entry
+        _page, new_el, new_exp = chosen
+        if active_toc_el is not None and active_toc_el is not new_el:
             try:
-                chapter_buttons[active_chapter_btn_idx][0].classes(remove="active-chapter")
+                active_toc_el.classes(remove="active-chapter")
             except Exception:
                 pass
-        active_chapter_btn_idx = idx
-        if idx in chapter_buttons:
-            try:
-                chapter_buttons[idx][0].classes(add="active-chapter")
-            except Exception:
-                pass
-        new_exp = chapter_expansions.get(idx)
+        prev_exp = active_toc_exp
+        active_toc_el = new_el
+        active_toc_exp = new_exp
+        try:
+            new_el.classes(add="active-chapter")
+        except Exception:
+            pass
         opened_new_group = new_exp is not None and new_exp is not prev_exp
         if new_exp is not None:
             try:
                 new_exp.open()
             except Exception:
                 pass
-        if idx in chapter_buttons:
-            delay_ms = 220 if opened_new_group else 30
-            try:
-                client.run_javascript(
-                    f"setTimeout(() => {{"
-                    f"  const el = document.querySelector('.sidebar-scroll .active-chapter');"
-                    f"  if (el) el.scrollIntoView({{ block: 'nearest', behavior: 'smooth' }});"
-                    f"}}, {delay_ms});"
-                )
-            except Exception:
-                pass
+        delay_ms = 220 if opened_new_group else 30
+        try:
+            client.run_javascript(f"window.minReader.scrollSidebarToActive({delay_ms});")
+        except Exception:
+            pass
 
     def _resolve_waiters(page_idx: int, exc: BaseException | None = None) -> None:
         for fut in page_waiters.pop(page_idx, ()):
@@ -696,15 +727,7 @@ async def reader_page() -> None:
             )
             media_store.update(book.media)
             if state.book is book:
-                if page_idx in chapter_buttons:
-                    btn, base_label, is_chip = chapter_buttons[page_idx]
-                    try:
-                        if is_chip:
-                            btn.classes(remove="is-unparsed", add="is-parsed")
-                        else:
-                            btn.set_text(_chapter_label(book.chapters[page_idx], base_label))
-                    except Exception:
-                        pass
+                _refresh_toc_parsed_state(book, page_idx)
                 if state.continuous_scroll and 0 <= page_idx < len(book.chapters):
                     inner = _render_chapter_html(book.chapters[page_idx])
                     try:
@@ -756,9 +779,16 @@ async def reader_page() -> None:
             if not fut.done():
                 fut.cancel()
 
+    def _sync_canvas_format() -> None:
+        if state.book.source_format == "pdf":
+            canvas_html.classes(add="is-pdf")
+        else:
+            canvas_html.classes(remove="is-pdf")
+
     async def render_book_view(target_idx: int = 0) -> None:
         """Render the full continuous-scroll document (or single page when in Page mode)."""
         if not state.continuous_scroll:
+            client.run_javascript("window.minReader.clearScrollObserver();")
             await render_chapter(target_idx)
             if state.book.source_format == "pdf" and state.background_parse:
                 _enqueue_full_book(state.book)
@@ -776,10 +806,7 @@ async def reader_page() -> None:
         client.run_javascript("window.minReader.stop();")
 
         book_title_label.set_text(state.book.title)
-        if state.book.source_format == "pdf":
-            canvas_html.classes(add="is-pdf")
-        else:
-            canvas_html.classes(remove="is-pdf")
+        _sync_canvas_format()
         canvas_html.set_content(_render_book_continuous_html(state.book))
         update_progress_label()
         update_page_nav()
@@ -816,10 +843,7 @@ async def reader_page() -> None:
             client.run_javascript("window.minReader.stop();")
 
         book_title_label.set_text(state.book.title)
-        if state.book.source_format == "pdf":
-            canvas_html.classes(add="is-pdf")
-        else:
-            canvas_html.classes(remove="is-pdf")
+        _sync_canvas_format()
         _set_active_chapter_button(chapter_idx)
         update_page_nav()
         if pending_pages or in_progress_pages:
@@ -840,7 +864,6 @@ async def reader_page() -> None:
                     )
                 ui.notify("Drop the original PDF to parse remaining pages.", type="info")
                 update_progress_label()
-                update_page_nav()
                 return
             progress_label.set_text(f"Parsing {ch.title}...")
             try:
@@ -867,12 +890,8 @@ async def reader_page() -> None:
 
         if not state.continuous_scroll:
             canvas_html.set_content(_render_chapter_html(ch))
-        elif not preserve_scroll_dom:
-            client.run_javascript(f"window.minReader.scrollToChapter({chapter_idx}, true);")
 
         update_progress_label()
-        update_page_nav()
-        _set_active_chapter_button(chapter_idx)
 
     def update_page_nav() -> None:
         if state.continuous_scroll:
@@ -977,72 +996,210 @@ async def reader_page() -> None:
         header_status_label.set_text(text)
         header_status_label.set_visibility(True)
 
-    def _chapter_label(ch: Chapter, label: str) -> str:
-        if state.book.source_format == "pdf":
-            marker = "●" if ch.is_parsed else "○"
-            return f"{marker}  {label}"
-        return label
+    async def _on_page_jump(_e=None) -> None:
+        raw = str(page_jump_input.value or "").strip()
+        if not raw or not state.book.chapters:
+            return
+        try:
+            target = int(raw)
+        except ValueError:
+            return
+        total = len(state.book.chapters)
+        target = max(1, min(target, total))
+        page_jump_input.set_value("")
+        client.run_javascript("const el = document.querySelector('.page-jump-input input'); if (el) el.blur();")
+        await render_chapter(target - 1)
+
+    def _group_progress_caption(book: Book, p_start: int, p_end: int) -> tuple[str, bool]:
+        total = max(1, p_end - p_start)
+        parsed = sum(1 for c in book.chapters[p_start:p_end] if c.is_parsed)
+        if parsed == 0:
+            return f"p. {p_start + 1}", False
+        if parsed >= total:
+            return f"p. {p_start + 1} · ✓", True
+        return f"p. {p_start + 1} · {parsed}/{total}", True
+
+    def _refresh_toc_parsed_state(book: Book, page_idx: int) -> None:
+        if book.source_format != "pdf":
+            return
+        for row in toc_rows_by_page.get(page_idx, ()):
+            try:
+                row.classes(remove="is-unparsed", add="is-parsed")
+            except Exception:
+                pass
+        for p_start, p_end, exp in toc_group_expansions:
+            if p_start <= page_idx < p_end:
+                cap, any_parsed = _group_progress_caption(book, p_start, p_end)
+                try:
+                    exp.props(f'caption="{cap}"')
+                    if any_parsed:
+                        exp.classes(remove="is-unparsed", add="is-parsed")
+                except Exception:
+                    pass
+                break
 
     def refresh_chapter_list() -> None:
-        nonlocal active_chapter_btn_idx
+        nonlocal active_toc_el, active_toc_exp
         chapter_list_container.clear()
-        chapter_buttons.clear()
-        chapter_expansions.clear()
-        active_chapter_btn_idx = state.chapter_idx
-        has_groups = any(ch.group_title for ch in state.book.chapters)
+        toc_entries.clear()
+        toc_rows_by_page.clear()
+        toc_group_expansions.clear()
+        active_toc_el = None
+        active_toc_exp = None
+
+        total_pages = len(state.book.chapters)
+        is_pdf = state.book.source_format == "pdf"
+        page_jump_box.set_visibility(is_pdf and total_pages > 1)
+        page_jump_total.set_text(f"/ {total_pages}")
+        page_jump_input.props(f'placeholder="{state.chapter_idx + 1}"')
+
+        def _add_toc_row(
+            label: str,
+            page_idx: int,
+            *,
+            show_page: bool = False,
+            extra_cls: str = "",
+            parent_exp: ui.expansion | None = None,
+        ) -> None:
+            parsed_cls = ""
+            if is_pdf and 0 <= page_idx < total_pages:
+                parsed_cls = "is-parsed" if state.book.chapters[page_idx].is_parsed else "is-unparsed"
+            cls = f"toc-row {extra_cls} {parsed_cls}".strip()
+            row = ui.element("div").classes(cls)
+            row.on("click", lambda _e, i=page_idx: render_chapter(i))
+            with row:
+                ui.label(label).classes("toc-row-title")
+                if show_page:
+                    ui.label(str(page_idx + 1)).classes("toc-row-page")
+            toc_entries.append((page_idx, row, parent_exp))
+            if is_pdf:
+                toc_rows_by_page.setdefault(page_idx, []).append(row)
+
         with chapter_list_container:
-            if not has_groups:
+            if not is_pdf:
                 for idx, ch in enumerate(state.book.chapters):
-                    is_active = idx == state.chapter_idx
-                    cls = "chapter-item active-chapter" if is_active else "chapter-item"
-                    btn = ui.button(_chapter_label(ch, ch.title), on_click=lambda i=idx: render_chapter(i))
-                    btn.props("flat no-caps align=left dense").classes(cls)
-                    chapter_buttons[idx] = (btn, ch.title, False)
-                return
+                    _add_toc_row(ch.title, idx)
+            elif state.book.toc:
+                # Build clean 2-level collapsible Table of Contents, deduplicating same-page sub-entries.
+                groups: list[tuple[str, int, list[tuple[str, int]]]] = []
+                for lvl, title, page_idx in state.book.toc:
+                    if lvl > 2:
+                        continue
+                    if lvl == 1 or not groups:
+                        groups.append((title, page_idx, []))
+                    else:
+                        prev_children = groups[-1][2]
+                        if prev_children and prev_children[-1][1] == page_idx:
+                            continue
+                        prev_children.append((title, page_idx))
 
-            # Group PDF pages into collapsible chapter dropdowns with compact page-number chips.
-            groups: list[tuple[str, list[tuple[int, Chapter]]]] = []
-            for idx, ch in enumerate(state.book.chapters):
-                g_title = ch.group_title or "Pages"
-                if not groups or groups[-1][0] != g_title:
-                    groups.append((g_title, [(idx, ch)]))
-                else:
-                    groups[-1][1].append((idx, ch))
+                for g_idx, (g_title, g_page, children) in enumerate(groups):
+                    next_g_page = groups[g_idx + 1][1] if g_idx + 1 < len(groups) else total_pages
+                    p_end = max(g_page + 1, next_g_page)
+                    if not children:
+                        _add_toc_row(g_title, g_page, show_page=True)
+                        continue
+                    is_current_group = g_page <= state.chapter_idx < p_end
+                    cap, any_parsed = _group_progress_caption(state.book, g_page, p_end)
+                    exp_cls = "w-full chapter-expansion " + ("is-parsed" if any_parsed else "is-unparsed")
+                    with ui.expansion(
+                        g_title,
+                        caption=cap,
+                        value=is_current_group,
+                    ).props("dense switch-toggle-side").classes(exp_cls) as exp:
+                        toc_group_expansions.append((g_page, p_end, exp))
+                        with ui.column().classes("w-full gap-0.5 pl-2 pb-1"):
+                            if children[0][1] > g_page:
+                                _add_toc_row("Overview", g_page, show_page=True, extra_cls="toc-sub toc-overview", parent_exp=exp)
+                            for c_title, c_page in children:
+                                _add_toc_row(c_title, c_page, show_page=True, extra_cls="toc-sub", parent_exp=exp)
+            else:
+                # Fallback for PDFs without an embedded outline: one clean row per chapter/section group.
+                seen_groups: list[tuple[str, int, int]] = []
+                for idx, ch in enumerate(state.book.chapters):
+                    g_title = ch.group_title or f"Page {idx + 1}"
+                    if not seen_groups or seen_groups[-1][0] != g_title:
+                        seen_groups.append((g_title, idx, idx))
+                    else:
+                        prev_t, prev_s, _ = seen_groups[-1]
+                        seen_groups[-1] = (prev_t, prev_s, idx)
+                for g_title, p_start, _p_end in seen_groups:
+                    _add_toc_row(g_title, p_start, show_page=True)
 
-            for g_title, items in groups:
-                if len(items) == 1:
-                    idx, ch = items[0]
-                    is_active = idx == state.chapter_idx
-                    cls = "chapter-item active-chapter" if is_active else "chapter-item"
-                    btn = ui.button(_chapter_label(ch, g_title), on_click=lambda i=idx: render_chapter(i))
-                    btn.props("flat no-caps align=left dense").classes(cls)
-                    chapter_buttons[idx] = (btn, g_title, False)
-                    continue
-
-                is_current_group = any(idx == state.chapter_idx for idx, _ in items)
-                p_start, p_end = items[0][0] + 1, items[-1][0] + 1
-                with ui.expansion(
-                    g_title,
-                    caption=f"pp. {p_start}–{p_end}",
-                    value=is_current_group,
-                ).props("dense switch-toggle-side").classes("w-full chapter-expansion") as exp:
-                    with ui.element("div").classes("page-chip-grid"):
-                        for idx, ch in items:
-                            is_active = idx == state.chapter_idx
-                            cls = "page-chip " + ("is-parsed" if ch.is_parsed else "is-unparsed")
-                            if is_active:
-                                cls += " active-chapter"
-                            label = str(idx + 1)
-                            btn = ui.button(label, on_click=lambda i=idx: render_chapter(i))
-                            btn.props("flat no-caps dense").classes(cls)
-                            chapter_buttons[idx] = (btn, label, True)
-                            chapter_expansions[idx] = exp
+        _set_active_chapter_button(state.chapter_idx)
+        _update_pdf_preview_availability()
 
     in_library = True
 
     def _set_reader_chrome(visible: bool) -> None:
         for el in (menu_btn, view_mode_pill, aa_btn, focus_btn, reader_stage, floating_bar):
             el.set_visibility(visible)
+        if not visible:
+            pdf_preview_btn.set_visibility(False)
+            _set_pdf_preview_open(False)
+        else:
+            _update_pdf_preview_availability()
+
+    pdf_preview_open = False
+    pdf_preview_wide = False
+    pdf_preview_shown: tuple[str, int] | None = None
+
+    def _has_source_pdf() -> bool:
+        return (
+            not in_library
+            and state.book.source_format == "pdf"
+            and bool(state.book.book_id)
+            and book_source_pdf_path(state.book.book_id).exists()
+        )
+
+    def _update_pdf_preview_availability() -> None:
+        avail = _has_source_pdf()
+        pdf_preview_btn.set_visibility(avail)
+        if not avail and pdf_preview_open:
+            _set_pdf_preview_open(False)
+
+    def _sync_pdf_preview(page_idx: int | None = None) -> None:
+        nonlocal pdf_preview_shown
+        if not pdf_preview_open or not _has_source_pdf():
+            return
+        idx = state.chapter_idx if page_idx is None else page_idx
+        if not (0 <= idx < len(state.book.chapters)):
+            return
+        key = (state.book.book_id, idx)
+        if pdf_preview_shown == key:
+            return
+        pdf_preview_shown = key
+        pdf_preview_title.set_text(f"Original PDF · Page {idx + 1} / {len(state.book.chapters)}")
+        src = f"/api/pdf-page/{html.escape(state.book.book_id)}/{idx}"
+        pdf_preview_body.set_content(
+            f'<img src="{src}" alt="Original PDF page {idx + 1}" class="pdf-preview-img" />'
+        )
+
+    def _set_pdf_preview_open(open_state: bool) -> None:
+        nonlocal pdf_preview_open, pdf_preview_shown
+        if open_state and not _has_source_pdf():
+            open_state = False
+        pdf_preview_open = open_state
+        pdf_preview_card.set_visibility(open_state)
+        if open_state:
+            pdf_preview_btn.classes(add="is-active-toggle")
+            _sync_pdf_preview()
+        else:
+            pdf_preview_shown = None
+            pdf_preview_btn.classes(remove="is-active-toggle")
+
+    def toggle_pdf_preview(_e=None) -> None:
+        _set_pdf_preview_open(not pdf_preview_open)
+
+    def toggle_pdf_preview_width() -> None:
+        nonlocal pdf_preview_wide
+        pdf_preview_wide = not pdf_preview_wide
+        if pdf_preview_wide:
+            pdf_preview_card.classes(add="is-wide")
+            pdf_preview_expand_btn.props("icon=close_fullscreen")
+        else:
+            pdf_preview_card.classes(remove="is-wide")
+            pdf_preview_expand_btn.props("icon=open_in_full")
 
     def _hide_library() -> None:
         nonlocal in_library
@@ -1129,7 +1286,7 @@ async def reader_page() -> None:
                                     ui.element("div").classes("library-progress-fill").style(f"width: {pct:.1f}%;")
 
     def show_library() -> None:
-        nonlocal in_library, book_generation, active_chapter_btn_idx, parse_paused
+        nonlocal in_library, book_generation, active_toc_el, active_toc_exp, parse_paused
         book_generation += 1
         parse_paused = False
         _cancel_all_work()
@@ -1137,15 +1294,19 @@ async def reader_page() -> None:
         on_close_lookup()
         drawer.hide()
         in_library = True
+        client.run_javascript("window.minReader.clearScrollObserver();")
         state.book = Book(book_id="", title="", source_format="epub")
         state.hardcover_book = None
         media_store.clear()
         canvas_html.set_content("")
         search_input.set_value("")
         chapter_list_container.clear()
-        chapter_buttons.clear()
-        chapter_expansions.clear()
-        active_chapter_btn_idx = None
+        toc_entries.clear()
+        toc_rows_by_page.clear()
+        toc_group_expansions.clear()
+        active_toc_el = None
+        active_toc_exp = None
+        page_jump_box.set_visibility(False)
         _set_reader_chrome(False)
         hc_btn.set_visibility(False)
         header_queue_bar.set_visibility(False)
@@ -1163,12 +1324,12 @@ async def reader_page() -> None:
     async def _open_book(book: Book, from_cache: bool, expected_gen: int) -> None:
         nonlocal parse_paused
         parse_paused = False
-        _hide_library()
         media_store.clear()
         media_store.update(book.media)
         state.book = book
         state.chapter_idx = 0
         state.hardcover_book = load_hardcover_link(book.book_id)
+        _hide_library()
         book_title_label.set_text(book.title)
         library_uploader.reset()
         search_input.set_value("")
@@ -1250,10 +1411,14 @@ async def reader_page() -> None:
                 cached.pdf_bytes = state.book.pdf_bytes
                 media_store.update(cached.media)
                 state.book = cached
-            elif not state.book.pdf_bytes:
-                ui.notify("Drop the original PDF to translate into another language.", type="info")
-                return
             else:
+                if not state.book.pdf_bytes:
+                    src_pdf = book_source_pdf_path(state.book.book_id)
+                    if src_pdf.exists():
+                        state.book.pdf_bytes = await asyncio.to_thread(src_pdf.read_bytes)
+                if not state.book.pdf_bytes:
+                    ui.notify("Drop the original PDF to translate into another language.", type="info")
+                    return
                 for ch in state.book.chapters:
                     ch.is_parsed = False
             refresh_chapter_list()
@@ -1447,12 +1612,20 @@ async def reader_page() -> None:
         drawer.show()
         client.run_javascript("window.minReader.focusSearchInput();")
 
+    def on_open_page_jump(_e=None) -> None:
+        if in_library or state.book.source_format != "pdf" or len(state.book.chapters) <= 1:
+            return
+        drawer.show()
+        client.run_javascript("window.minReader.focusPageJumpInput();")
+
     lookup_generation = 0
 
     def on_close_lookup(_e=None) -> None:
         nonlocal lookup_generation
         lookup_generation += 1
         lookup_card.set_visibility(False)
+        if pdf_preview_open:
+            _set_pdf_preview_open(False)
 
     async def on_lookup_request(e) -> None:
         nonlocal lookup_generation, lookup_inflight
@@ -1849,19 +2022,44 @@ async def reader_page() -> None:
             target_sent = max(0, state.sentence_idx - 1)
             await load_and_play_sentence(target_sent, auto_play=state.is_playing)
 
+    def on_sidebar_resize(e) -> None:
+        try:
+            w = int(round(float(e.args.get("width", 320))))
+        except (TypeError, ValueError):
+            return
+        w = max(200, min(900, w))
+        state.sidebar_width = w
+        drawer.props(f"width={w}")
+        _save_settings(state)
+
     ui.on("word-click", on_word_click)
     ui.on("audio-ended", on_audio_ended)
     ui.on("reader-key", on_reader_key)
     ui.on("chapter-visible", on_chapter_visible)
     ui.on("chapter-active", on_chapter_active)
     ui.on("open-search", on_open_search)
+    ui.on("open-page-jump", on_open_page_jump)
     ui.on("lookup-request", on_lookup_request)
     ui.on("close-lookup", on_close_lookup)
+    ui.on("toggle-pdf-preview", toggle_pdf_preview)
+    ui.on("sidebar-resize", on_sidebar_resize)
 
     # --- Layout: Header, Collapsible Sidebar, Reading Canvas, Floating Controls ---
-    with ui.left_drawer(value=False, fixed=True).props("width=320").classes("reader-drawer p-0") as drawer:
+    with ui.left_drawer(value=False, fixed=True).props(f"width={state.sidebar_width}").classes("reader-drawer p-0") as drawer:
+        ui.element("div").classes("sidebar-resizer").props('title="Drag to resize (double-click to reset)"')
         with ui.column().classes("sidebar-shell w-full p-3.5 gap-2.5"):
-            ui.label("Chapters").classes("text-xs font-semibold uppercase tracking-wider opacity-70")
+            with ui.row().classes("w-full items-center justify-between gap-2 no-wrap"):
+                ui.label("Contents").classes("text-xs font-semibold uppercase tracking-wider opacity-70")
+                with ui.row().classes("items-center gap-1 no-wrap page-jump-box").tooltip("Jump to page (P)") as page_jump_box:
+                    ui.label("p.").classes("text-[11px] opacity-60 font-mono")
+                    page_jump_input = (
+                        ui.input(placeholder="1")
+                        .props("dense borderless type=number input-class='page-jump-field'")
+                        .classes("page-jump-input")
+                    )
+                    page_jump_input.on("keydown.enter", _on_page_jump)
+                    page_jump_total = ui.label("/ 1").classes("text-[11px] opacity-55 font-mono")
+                page_jump_box.set_visibility(False)
 
             # In-book search (press / or Ctrl+K)
             search_input = (
@@ -1961,7 +2159,7 @@ async def reader_page() -> None:
                         with ui.column().classes("w-full gap-1"):
                             ui.label("Width").classes("aa-section-label")
                             with ui.element("div").classes("control-pill w-full justify-between"):
-                                for label, val in (("Narrow", "56ch"), ("Medium", "68ch"), ("Wide", "84ch")):
+                                for label, val in (("Narrow", "50cqi"), ("Medium", "66cqi"), ("Wide", "82cqi"), ("Full", "98cqi")):
                                     cls = "mode-btn flex-1 active-mode" if state.max_width == val else "mode-btn flex-1"
                                     width_btns[val] = ui.button(
                                         label, on_click=lambda v=val: set_max_width(v)
@@ -2015,6 +2213,13 @@ async def reader_page() -> None:
                 with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu"):
                     hc_menu_container = ui.column().classes("w-full gap-2")
             hc_btn.set_visibility(False)
+
+            # Original PDF side-by-side preview toggle (O key)
+            pdf_preview_btn = ui.button(
+                icon="picture_as_pdf",
+                on_click=toggle_pdf_preview,
+            ).props("flat round dense size=sm").tooltip("Original PDF page (O)")
+            pdf_preview_btn.set_visibility(False)
 
             # Focus Mode toggle (F key)
             focus_btn = ui.button(
@@ -2202,6 +2407,24 @@ async def reader_page() -> None:
             ui.icon("arrow_left", size="2rem").classes("page-nav-triangle")
 
         canvas_html = ui.html("", sanitize=False).classes("reader-canvas")
+
+        # Side-by-side Original PDF Page Overlay (sits inside the right turn-page bar in Page mode)
+        with ui.column().classes("pdf-preview-card gap-0") as pdf_preview_card:
+            with ui.row().classes("pdf-preview-header w-full items-center justify-between no-wrap gap-2"):
+                pdf_preview_title = ui.label("Original PDF").classes("pdf-preview-title truncate")
+                with ui.row().classes("items-center gap-0.5 no-wrap"):
+                    pdf_preview_expand_btn = (
+                        ui.button(icon="open_in_full", on_click=toggle_pdf_preview_width)
+                        .props("flat round dense size=xs")
+                        .tooltip("Wider / Compact")
+                    )
+                    ui.button(
+                        icon="close",
+                        on_click=lambda: _set_pdf_preview_open(False),
+                    ).props("flat round dense size=xs").tooltip("Close (Esc)")
+            with ui.element("div").classes("pdf-preview-scroll"):
+                pdf_preview_body = ui.html("", sanitize=False).classes("pdf-preview-body")
+        pdf_preview_card.set_visibility(False)
 
         with ui.element("div").classes("page-nav-zone").props('title="Next (])"').on(
             "click",

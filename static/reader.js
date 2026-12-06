@@ -218,8 +218,10 @@
 
     checkVisibleUnparsed() {
       if (performance.now() < state.suppressObserverUntil) return;
-      if (!state.sections || !state.sections.length || !state.sections[0].isConnected) {
+      if (!state.sections || !state.sections.length) return;
+      if (!state.sections[0].isConnected) {
         state.sections = document.querySelectorAll('.reader-section');
+        if (!state.sections.length) return;
       }
       const sections = state.sections;
       const n = sections.length;
@@ -281,16 +283,20 @@
       }
     },
 
-    scrollSidebarToActive() {
-      const container = document.querySelector('.sidebar-scroll');
-      if (!container) return;
-      const active = container.querySelector('.active-chapter');
-      if (!active) return;
-      const cRect = container.getBoundingClientRect();
-      const aRect = active.getBoundingClientRect();
-      if (aRect.top < cRect.top + 24 || aRect.bottom > cRect.bottom - 24) {
-        active.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      }
+    scrollSidebarToActive(delayMs) {
+      const run = () => {
+        const container = document.querySelector('.sidebar-scroll');
+        if (!container) return;
+        const active = container.querySelector('.active-chapter');
+        if (!active) return;
+        const cRect = container.getBoundingClientRect();
+        const aRect = active.getBoundingClientRect();
+        if (aRect.top < cRect.top + 16 || aRect.bottom > cRect.bottom - 16) {
+          active.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      };
+      if (delayMs > 0) setTimeout(run, delayMs);
+      else run();
     },
 
     initScrollObserver() {
@@ -298,6 +304,12 @@
       state.lastReportedChapter = null;
       state.sections = document.querySelectorAll('.reader-section');
       attachContentObservers();
+    },
+
+    clearScrollObserver() {
+      state.sections = null;
+      state.requestedChapters.clear();
+      state.lastReportedChapter = null;
     },
 
     applyTheme(theme) {
@@ -336,13 +348,11 @@
     },
 
     focusSearchInput() {
-      setTimeout(() => {
-        const inp = document.querySelector('.book-search-input input');
-        if (inp) {
-          inp.focus();
-          inp.select();
-        }
-      }, 80);
+      focusInput('.book-search-input input');
+    },
+
+    focusPageJumpInput() {
+      focusInput('.page-jump-input input');
     },
 
     async loadLocalFonts(silentOnly) {
@@ -371,6 +381,16 @@
       }
     }
   };
+
+  function focusInput(selector) {
+    setTimeout(() => {
+      const inp = document.querySelector(selector);
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    }, 80);
+  }
 
   // Throttled + trailing scroll check: updates active page & unparsed lookahead even during fast scrolling.
   let lastScrollCheck = 0;
@@ -568,11 +588,18 @@
     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
+  const PLAIN_LANGS = new Set(['text', 'txt', 'plain', 'plaintext', 'output', 'console', 'log']);
+  const LOOKS_LIKE_CODE_RE = /(?:^>>>\s|\b(?:def|class|import|from|function|const|let|var|return|SELECT|CREATE|struct|impl)\b|[{}();=<>]{2,}|[A-Za-z_]\w*\([^)]*\))/m;
+
   function highlightCodeBlock(codeEl) {
     if (!codeEl || codeEl.dataset.hl === '1') return;
     codeEl.dataset.hl = '1';
     const raw = codeEl.textContent || '';
     if (!raw || raw.length > 20000) return;
+    const pre = codeEl.parentElement;
+    const lang = (pre && pre.getAttribute('data-lang') || '').toLowerCase();
+    if (lang && PLAIN_LANGS.has(lang)) return;
+    if (!lang && !LOOKS_LIKE_CODE_RE.test(raw)) return;
     let out = '';
     let last = 0;
     CODE_TOKEN_RE.lastIndex = 0;
@@ -726,6 +753,16 @@
       window.minReader.toggleFocusMode();
       return;
     }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'o' || e.key === 'O')) {
+      e.preventDefault();
+      if (typeof emitEvent === 'function') emitEvent('toggle-pdf-preview', {});
+      return;
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'p' || e.key === 'P')) {
+      e.preventDefault();
+      if (typeof emitEvent === 'function') emitEvent('open-page-jump', {});
+      return;
+    }
     if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '/') {
       e.preventDefault();
       if (typeof emitEvent === 'function') emitEvent('open-search', {});
@@ -751,5 +788,66 @@
       e.preventDefault();
       if (typeof emitEvent === 'function') emitEvent('reader-key', { action: 'next-page' });
     }
+  });
+
+  // Drag-to-resize handle on the right edge of the sidebar (persists via sidebar-resize event)
+  let resizeDrag = null;
+  function applySidebarWidth(drawerEl, pageContainer, hasPush, widthPx) {
+    if (drawerEl) drawerEl.style.width = widthPx + 'px';
+    if (hasPush && pageContainer) pageContainer.style.paddingLeft = widthPx + 'px';
+  }
+
+  document.addEventListener('pointerdown', function(e) {
+    const handle = e.target && e.target.closest ? e.target.closest('.sidebar-resizer') : null;
+    if (!handle) return;
+    const drawerEl = handle.closest('.q-drawer');
+    if (!drawerEl) return;
+    e.preventDefault();
+    const pageContainer = document.querySelector('.q-page-container');
+    const hasPush = Boolean(pageContainer && parseFloat(getComputedStyle(pageContainer).paddingLeft) > 0);
+    const startW = drawerEl.getBoundingClientRect().width;
+    resizeDrag = {
+      handle,
+      drawerEl,
+      pageContainer,
+      hasPush,
+      startX: e.clientX,
+      startW,
+      currentW: Math.round(startW),
+    };
+    handle.classList.add('is-dragging');
+    document.body.classList.add('is-resizing-sidebar');
+    if (handle.setPointerCapture) {
+      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+  });
+
+  document.addEventListener('pointermove', function(e) {
+    if (!resizeDrag) return;
+    const maxW = Math.max(320, Math.round(window.innerWidth * 0.55));
+    const nextW = Math.round(Math.max(200, Math.min(maxW, resizeDrag.startW + (e.clientX - resizeDrag.startX))));
+    resizeDrag.currentW = nextW;
+    applySidebarWidth(resizeDrag.drawerEl, resizeDrag.pageContainer, resizeDrag.hasPush, nextW);
+  });
+
+  function finishSidebarResize() {
+    if (!resizeDrag) return;
+    const finalW = resizeDrag.currentW;
+    resizeDrag.handle.classList.remove('is-dragging');
+    document.body.classList.remove('is-resizing-sidebar');
+    resizeDrag = null;
+    if (typeof emitEvent === 'function') emitEvent('sidebar-resize', { width: finalW });
+  }
+  document.addEventListener('pointerup', finishSidebarResize);
+  document.addEventListener('pointercancel', finishSidebarResize);
+
+  document.addEventListener('dblclick', function(e) {
+    const handle = e.target && e.target.closest ? e.target.closest('.sidebar-resizer') : null;
+    if (!handle) return;
+    const drawerEl = handle.closest('.q-drawer');
+    const pageContainer = document.querySelector('.q-page-container');
+    const hasPush = Boolean(pageContainer && parseFloat(getComputedStyle(pageContainer).paddingLeft) > 0);
+    applySidebarWidth(drawerEl, pageContainer, hasPush, 320);
+    if (typeof emitEvent === 'function') emitEvent('sidebar-resize', { width: 320 });
   });
 })();
