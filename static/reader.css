@@ -445,6 +445,34 @@ html, body {
   color: var(--text-primary);
 }
 
+.reader-canvas.is-pdf h1.reader-chapter-title {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-size: 0.7rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  opacity: 0.62;
+  margin: 0 0 1.25rem 0;
+}
+
+.reader-canvas.is-pdf h1.reader-chapter-title::before,
+.reader-canvas.is-pdf h1.reader-chapter-title::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background-color: var(--border-subtle);
+}
+
+.reader-canvas.is-pdf .reader-section {
+  border-bottom: none;
+  padding-bottom: 0.6rem;
+  margin-bottom: 1.1rem;
+}
+
 .reader-section {
   padding-bottom: 1.35rem;
   margin-bottom: 1.35rem;
@@ -527,6 +555,20 @@ html, body {
 
 .reader-canvas li {
   margin-bottom: 0.4em;
+}
+
+.reader-canvas li > p {
+  margin-bottom: 0.35em;
+}
+
+.reader-canvas li > p:last-child {
+  margin-bottom: 0;
+}
+
+.reader-canvas li > ul,
+.reader-canvas li > ol {
+  margin-top: 0.35em;
+  margin-bottom: 0.35em;
 }
 
 .reader-canvas code {
@@ -782,7 +824,7 @@ html, body {
 }
 
 .reader-header .q-btn.text-primary:not(.mode-btn):not(.queue-toggle-btn),
-.reader-drawer .q-btn.text-primary:not(.chapter-item) {
+.reader-drawer .q-btn.text-primary:not(.chapter-item):not(.page-chip) {
   color: var(--text-primary) !important;
 }
 
@@ -810,6 +852,58 @@ html, body {
 
 .chapter-expansion .q-expansion-item__container > .q-item:hover {
   background-color: var(--hover-bg);
+}
+
+.chapter-expansion .q-item__label--caption {
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-size: 0.68rem;
+  color: var(--text-secondary) !important;
+  opacity: 0.75;
+}
+
+.page-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px 6px 8px 10px;
+  width: 100%;
+}
+
+.page-chip {
+  min-width: 0 !important;
+  min-height: 26px !important;
+  padding: 0 2px !important;
+  border-radius: 6px !important;
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-size: 0.74rem !important;
+  font-weight: 500;
+  line-height: 1 !important;
+  border: 1px solid var(--border-subtle) !important;
+  background-color: var(--bg-surface) !important;
+  color: var(--text-primary) !important;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.page-chip.is-unparsed {
+  background-color: transparent !important;
+  color: var(--text-secondary) !important;
+  opacity: 0.52;
+  border-style: dashed !important;
+}
+
+.page-chip:hover {
+  opacity: 1;
+  background-color: var(--hover-bg) !important;
+  border-color: var(--highlight-ring) !important;
+  color: var(--text-primary) !important;
+}
+
+.page-chip.active-chapter {
+  opacity: 1 !important;
+  background-color: var(--highlight-bg) !important;
+  color: var(--accent) !important;
+  border: 1px solid var(--accent) !important;
+  font-weight: 700;
 }
 
 .compact-upload .q-uploader__list,

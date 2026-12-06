@@ -233,6 +233,30 @@ class TestCore(unittest.TestCase):
                 self.assertFalse((books_dir / book.book_id).exists())
                 self.assertEqual(reader_parser.list_cached_books(), [])
 
+    def test_toc_lines_and_nested_list_word_wrapping(self) -> None:
+        md = (
+            "## 4 WORKING WITH LISTS 49\n\n"
+            "Looping Through an Entire List — 49\n"
+            "  A Closer Look at Looping . . . 50\n"
+            "  Doing More Work Within a for Loop. . . 51\n"
+            "Avoiding Indentation Errors .... 53\n"
+        )
+        ch = reader_parser._build_chapter_from_markdown(0, "Page 13", md, [])
+        texts = [s.text for s in ch.sentences]
+        self.assertEqual(
+            texts,
+            [
+                "4 WORKING WITH LISTS 49",
+                "Looping Through an Entire List — 49",
+                "A Closer Look at Looping — 50",
+                "Doing More Work Within a for Loop — 51",
+                "Avoiding Indentation Errors — 53",
+            ],
+        )
+        self.assertIn("<ul>", ch.rendered_html)
+        self.assertNotIn(". . .", ch.rendered_html)
+        self.assertIn('<span class="w" id="w0-5">Looping</span>', ch.rendered_html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -526,7 +526,7 @@ async def reader_page() -> None:
     in_progress_pages: list[int] = []
     active_workers: dict[int, asyncio.Task] = {}
     page_waiters: dict[int, list[asyncio.Future]] = {}
-    chapter_buttons: dict[int, tuple[ui.button, str]] = {}
+    chapter_buttons: dict[int, tuple[ui.button, str, bool]] = {}
     chapter_expansions: dict[int, ui.expansion] = {}
     active_chapter_btn_idx: int | None = None
     book_generation = 0
@@ -547,6 +547,7 @@ async def reader_page() -> None:
 
     def _set_active_chapter_button(idx: int) -> None:
         nonlocal active_chapter_btn_idx
+        prev_exp = chapter_expansions.get(active_chapter_btn_idx) if active_chapter_btn_idx is not None else None
         if active_chapter_btn_idx is not None and active_chapter_btn_idx in chapter_buttons:
             try:
                 chapter_buttons[active_chapter_btn_idx][0].classes(remove="active-chapter")
@@ -558,9 +559,22 @@ async def reader_page() -> None:
                 chapter_buttons[idx][0].classes(add="active-chapter")
             except Exception:
                 pass
-        if idx in chapter_expansions:
+        new_exp = chapter_expansions.get(idx)
+        opened_new_group = new_exp is not None and new_exp is not prev_exp
+        if new_exp is not None:
             try:
-                chapter_expansions[idx].open()
+                new_exp.open()
+            except Exception:
+                pass
+        if idx in chapter_buttons:
+            delay_ms = 220 if opened_new_group else 30
+            try:
+                client.run_javascript(
+                    f"setTimeout(() => {{"
+                    f"  const el = document.querySelector('.sidebar-scroll .active-chapter');"
+                    f"  if (el) el.scrollIntoView({{ block: 'nearest', behavior: 'smooth' }});"
+                    f"}}, {delay_ms});"
+                )
             except Exception:
                 pass
 
@@ -683,9 +697,12 @@ async def reader_page() -> None:
             media_store.update(book.media)
             if state.book is book:
                 if page_idx in chapter_buttons:
-                    btn, base_label = chapter_buttons[page_idx]
+                    btn, base_label, is_chip = chapter_buttons[page_idx]
                     try:
-                        btn.set_text(_chapter_label(book.chapters[page_idx], base_label))
+                        if is_chip:
+                            btn.classes(remove="is-unparsed", add="is-parsed")
+                        else:
+                            btn.set_text(_chapter_label(book.chapters[page_idx], base_label))
                     except Exception:
                         pass
                 if state.continuous_scroll and 0 <= page_idx < len(book.chapters):
@@ -759,6 +776,10 @@ async def reader_page() -> None:
         client.run_javascript("window.minReader.stop();")
 
         book_title_label.set_text(state.book.title)
+        if state.book.source_format == "pdf":
+            canvas_html.classes(add="is-pdf")
+        else:
+            canvas_html.classes(remove="is-pdf")
         canvas_html.set_content(_render_book_continuous_html(state.book))
         update_progress_label()
         update_page_nav()
@@ -795,6 +816,10 @@ async def reader_page() -> None:
             client.run_javascript("window.minReader.stop();")
 
         book_title_label.set_text(state.book.title)
+        if state.book.source_format == "pdf":
+            canvas_html.classes(add="is-pdf")
+        else:
+            canvas_html.classes(remove="is-pdf")
         _set_active_chapter_button(chapter_idx)
         update_page_nav()
         if pending_pages or in_progress_pages:
@@ -972,10 +997,10 @@ async def reader_page() -> None:
                     cls = "chapter-item active-chapter" if is_active else "chapter-item"
                     btn = ui.button(_chapter_label(ch, ch.title), on_click=lambda i=idx: render_chapter(i))
                     btn.props("flat no-caps align=left dense").classes(cls)
-                    chapter_buttons[idx] = (btn, ch.title)
+                    chapter_buttons[idx] = (btn, ch.title, False)
                 return
 
-            # Group PDF pages into collapsible chapter dropdowns.
+            # Group PDF pages into collapsible chapter dropdowns with compact page-number chips.
             groups: list[tuple[str, list[tuple[int, Chapter]]]] = []
             for idx, ch in enumerate(state.book.chapters):
                 g_title = ch.group_title or "Pages"
@@ -991,18 +1016,26 @@ async def reader_page() -> None:
                     cls = "chapter-item active-chapter" if is_active else "chapter-item"
                     btn = ui.button(_chapter_label(ch, g_title), on_click=lambda i=idx: render_chapter(i))
                     btn.props("flat no-caps align=left dense").classes(cls)
-                    chapter_buttons[idx] = (btn, g_title)
+                    chapter_buttons[idx] = (btn, g_title, False)
                     continue
 
                 is_current_group = any(idx == state.chapter_idx for idx, _ in items)
-                with ui.expansion(g_title, value=is_current_group).props("dense switch-toggle-side").classes("w-full chapter-expansion") as exp:
-                    with ui.column().classes("w-full gap-0.5 pl-3 pb-1"):
+                p_start, p_end = items[0][0] + 1, items[-1][0] + 1
+                with ui.expansion(
+                    g_title,
+                    caption=f"pp. {p_start}–{p_end}",
+                    value=is_current_group,
+                ).props("dense switch-toggle-side").classes("w-full chapter-expansion") as exp:
+                    with ui.element("div").classes("page-chip-grid"):
                         for idx, ch in items:
                             is_active = idx == state.chapter_idx
-                            cls = "chapter-item active-chapter" if is_active else "chapter-item"
-                            btn = ui.button(_chapter_label(ch, ch.title), on_click=lambda i=idx: render_chapter(i))
-                            btn.props("flat no-caps align=left dense").classes(cls)
-                            chapter_buttons[idx] = (btn, ch.title)
+                            cls = "page-chip " + ("is-parsed" if ch.is_parsed else "is-unparsed")
+                            if is_active:
+                                cls += " active-chapter"
+                            label = str(idx + 1)
+                            btn = ui.button(label, on_click=lambda i=idx: render_chapter(i))
+                            btn.props("flat no-caps dense").classes(cls)
+                            chapter_buttons[idx] = (btn, label, True)
                             chapter_expansions[idx] = exp
 
     in_library = True

@@ -274,7 +274,11 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _FIGURE_MARKER_RE = re.compile(r"\[\[\s*FIGURE\s*\]\]", re.IGNORECASE)
 _WORD_TOKEN_RE = re.compile(r"\S+")
 _OUTER_FENCE_RE = re.compile(r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
-_DOT_LEADER_RE = re.compile(r"(?:\.\s*){4,}")
+_DOT_LEADER_RE = re.compile(r"(?:\.\s+){2,}\.?|\.{4,}")
+_TOC_LINE_RE = re.compile(
+    r"^([ \t]*)(?![#>*`|\-+]|\d+\.)(.+?)\s*(?:—|–|-)\s*(\d+|[ivxlcdm]{1,6})\s*$",
+    re.IGNORECASE,
+)
 _DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\s)([^\n$`]+?)(?<!\s)\$(?!\$|\d)")
 _CURRENCY_RE = re.compile(r"^\d[\d,.\s]*(?:[kKmMbB]|USD|EUR|GBP)?$")
@@ -409,6 +413,22 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
             bq["class"] = existing + [cls]
 
 
+def _direct_text_nodes(tag) -> list[NavigableString]:
+    """Return non-skipped text nodes whose nearest _BLOCK_TAGS ancestor is `tag` itself."""
+    out: list[NavigableString] = []
+    for node in tag.descendants:
+        if not isinstance(node, NavigableString) or _is_skipped_text_node(node):
+            continue
+        parent = node.parent
+        while parent is not None and parent is not tag:
+            if getattr(parent, "name", None) in _BLOCK_TAGS:
+                break
+            parent = parent.parent
+        else:
+            out.append(node)
+    return out
+
+
 def _wrap_soup_to_chapter(
     chapter_id: int,
     title: str,
@@ -426,7 +446,7 @@ def _wrap_soup_to_chapter(
     para_idx = 0
 
     for tag in target.find_all(_BLOCK_TAGS):
-        if tag.find(_BLOCK_TAGS) or tag.find_parent("pre"):
+        if tag.find_parent("pre"):
             continue
         if tag.name == "p":
             non_ws = [
@@ -436,12 +456,8 @@ def _wrap_soup_to_chapter(
             if len(non_ws) == 1 and getattr(non_ws[0], "name", None) == "code":
                 continue
 
-        text_parts = [
-            str(node)
-            for node in tag.descendants
-            if isinstance(node, NavigableString) and not _is_skipped_text_node(node)
-        ]
-        raw_text = _normalize_whitespace(" ".join(text_parts))
+        direct_nodes = _direct_text_nodes(tag)
+        raw_text = _normalize_whitespace(" ".join(str(node) for node in direct_nodes))
         if not raw_text or not any(ch.isalnum() for ch in raw_text):
             continue
 
@@ -474,9 +490,7 @@ def _wrap_soup_to_chapter(
         para_idx += 1
 
         q_idx = 0
-        for text_node in list(tag.descendants):
-            if not isinstance(text_node, NavigableString) or _is_skipped_text_node(text_node):
-                continue
+        for text_node in direct_nodes:
             src = str(text_node)
             if not src.strip():
                 continue
@@ -585,7 +599,41 @@ def _build_chapter_from_markdown(
             fixed_lines.append(_DOT_LEADER_RE.sub(" — ", ln))
         else:
             fixed_lines.append(ln)
-    cleaned_md = "\n".join(fixed_lines)
+    # Convert runs of 2+ un-bulleted Table of Contents lines ("Topic — 49") into a Markdown list
+    # so markdown2 doesn't collapse single newlines into one giant wall-of-text paragraph.
+    toc_fixed: list[str] = []
+    in_fence = False
+    i = 0
+    n_lines = len(fixed_lines)
+    while i < n_lines:
+        ln = fixed_lines[i]
+        if ln.strip().startswith("```"):
+            in_fence = not in_fence
+            toc_fixed.append(ln)
+            i += 1
+            continue
+        if not in_fence and _TOC_LINE_RE.match(ln):
+            run_end = i
+            while run_end < n_lines and not fixed_lines[run_end].strip().startswith("```") and _TOC_LINE_RE.match(fixed_lines[run_end]):
+                run_end += 1
+            if run_end - i >= 2:
+                if toc_fixed and toc_fixed[-1].strip() != "":
+                    toc_fixed.append("")
+                matches = [_TOC_LINE_RE.match(fixed_lines[k]) for k in range(i, run_end)]
+                min_indent = min(len(m.group(1).expandtabs(2)) for m in matches if m)
+                for m in matches:
+                    if not m:
+                        continue
+                    indent_len = len(m.group(1).expandtabs(2))
+                    prefix = "  - " if indent_len > min_indent else "- "
+                    toc_fixed.append(f"{prefix}{m.group(2).strip()} — {m.group(3)}")
+                if run_end < n_lines and fixed_lines[run_end].strip() != "":
+                    toc_fixed.append("")
+                i = run_end
+                continue
+        toc_fixed.append(ln)
+        i += 1
+    cleaned_md = "\n".join(toc_fixed)
 
     img_iter = iter(img_items)
 
@@ -693,7 +741,8 @@ async def _llm_parse_page_async(
         "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callout boxes.\n"
         "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks (with language name when obvious, e.g. ```python).\n"
         "- Use LaTeX math ($...$ inline, $$...$$ display) for mathematical equations and formulas.\n"
-        "- Omit running page headers, footers, standalone page numbers, and Table of Contents dot-leaders (`. . .`).\n"
+        "- For Tables of Contents or Indexes, format each entry as a Markdown bullet list item (nested for sub-items) with the page number separated by an em dash (e.g. `- Topic Name — 49`), omitting dot leaders.\n"
+        "- Omit running page headers, footers (such as section names or roman/arabic page numbers in the top/bottom margin), standalone page numbers, and dot-leaders.\n"
         f"- {translate_clause}\n"
         "- If the page is blank, output an empty string.\n"
         "- Output ONLY the raw Markdown—no commentary, and do NOT wrap the whole page in a ```markdown fence."
