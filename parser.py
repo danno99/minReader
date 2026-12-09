@@ -46,7 +46,44 @@ _cache_write_lock = threading.Lock()
 _preview_cache_lock = threading.Lock()
 _preview_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
 _PREVIEW_CACHE_MAX = 32
+_pdf_doc_lock = threading.Lock()
+_pdf_doc_cache: tuple[str, pymupdf.Document] | None = None
 _http_client: httpx.AsyncClient | None = None
+
+
+def _get_cached_pdf_doc(book_id: str, pdf_bytes: bytes | None = None) -> pymupdf.Document | None:
+    """Return a cached PyMuPDF Document handle (caller must hold _pdf_doc_lock)."""
+    global _pdf_doc_cache
+    if _pdf_doc_cache is not None and _pdf_doc_cache[0] == book_id:
+        return _pdf_doc_cache[1]
+    src_pdf = book_source_pdf_path(book_id)
+    if src_pdf.exists():
+        doc = pymupdf.open(str(src_pdf))
+    elif pdf_bytes:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    else:
+        return None
+    if _pdf_doc_cache is not None:
+        try:
+            _pdf_doc_cache[1].close()
+        except Exception:
+            pass
+    _pdf_doc_cache = (book_id, doc)
+    return doc
+
+
+def _close_cached_pdf_doc(book_id: str | None = None) -> None:
+    global _pdf_doc_cache
+    with _pdf_doc_lock:
+        if _pdf_doc_cache is not None and (book_id is None or _pdf_doc_cache[0] == book_id):
+            try:
+                _pdf_doc_cache[1].close()
+            except Exception:
+                pass
+            _pdf_doc_cache = None
+
+
+atexit.register(_close_cached_pdf_doc)
 
 
 def _get_http_client() -> httpx.AsyncClient:
@@ -159,7 +196,7 @@ def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Pat
 
 
 def render_pdf_page_image(book_id: str, page_idx: int, dpi: int = 150) -> bytes | None:
-    """Render a single page from a cached book's source.pdf to JPEG (with a 32-page in-memory LRU cache)."""
+    """Render a single page from a cached book's source.pdf to JPEG (reuses PyMuPDF handle + 32-page LRU)."""
     if not book_id or "/" in book_id or "\\" in book_id or ".." in book_id or page_idx < 0:
         return None
     cache_key = (book_id, page_idx, dpi)
@@ -168,16 +205,11 @@ def render_pdf_page_image(book_id: str, page_idx: int, dpi: int = 150) -> bytes 
         if hit is not None:
             _preview_cache.move_to_end(cache_key)
             return hit
-    src_pdf = book_source_pdf_path(book_id)
-    if not src_pdf.exists():
-        return None
-    doc = pymupdf.open(str(src_pdf))
-    try:
-        if page_idx >= len(doc):
+    with _pdf_doc_lock:
+        doc = _get_cached_pdf_doc(book_id)
+        if doc is None or page_idx >= len(doc):
             return None
         jpg = doc[page_idx].get_pixmap(dpi=dpi, alpha=False).tobytes("jpeg", jpg_quality=90)
-    finally:
-        doc.close()
     with _preview_cache_lock:
         _preview_cache[cache_key] = jpg
         _preview_cache.move_to_end(cache_key)
@@ -247,6 +279,7 @@ def delete_cached_book(sha256_hex: str) -> None:
         for key in [k for k in _pending_saves if k[0] == sha256_hex]:
             _b, _lang, timer = _pending_saves.pop(key)
             timer.cancel()
+    _close_cached_pdf_doc(sha256_hex)
     with _preview_cache_lock:
         for key in [k for k in _preview_cache if k[0] == sha256_hex]:
             _preview_cache.pop(key, None)
@@ -1124,20 +1157,18 @@ def _extract_page_images(
 def _render_and_extract_page(book: Book, page_idx: int) -> tuple[bytes | None, list[tuple[str, str]]]:
     """Render a PDF page to JPEG (at PDF_RENDER_DPI) and extract its embedded images (runs in worker thread).
 
-    Returns (None, []) for completely blank PDF pages so we skip the LLM call entirely.
+    Reuses the cached PyMuPDF Document handle and returns (None, []) for completely blank pages.
     """
-    if not book.pdf_bytes:
-        raise RuntimeError("PDF data is missing for on-demand parsing")
-    doc = pymupdf.open(stream=book.pdf_bytes, filetype="pdf")
-    try:
+    with _pdf_doc_lock:
+        doc = _get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
+        if doc is None:
+            raise RuntimeError("PDF data is missing for on-demand parsing")
         page = doc[page_idx]
         img_items = _extract_page_images(doc, page, book, page_idx)
         if not img_items and not page.get_text("text").strip() and not page.get_drawings():
             return None, []
         page_jpg = page.get_pixmap(dpi=PDF_RENDER_DPI, alpha=False).tobytes("jpeg", jpg_quality=85)
         return page_jpg, img_items
-    finally:
-        doc.close()
 
 
 async def parse_pdf_page_async(

@@ -57,12 +57,33 @@ class Sentence:
 
 @dataclass(slots=True)
 class MediaItem:
-    """An extracted image or picture from a PDF or EPUB."""
+    """An extracted image or picture from a PDF or EPUB (lazy-backed by disk when cached)."""
 
     media_id: str
     mime_type: str
-    data: bytes
+    _data: bytes = b""
     alt: str = ""
+    disk_path: Path | None = None
+
+    def __init__(
+        self,
+        media_id: str,
+        mime_type: str,
+        data: bytes = b"",
+        alt: str = "",
+        disk_path: Path | None = None,
+    ) -> None:
+        self.media_id = media_id
+        self.mime_type = mime_type
+        self._data = data
+        self.alt = alt
+        self.disk_path = disk_path
+
+    @property
+    def data(self) -> bytes:
+        if not self._data and self.disk_path is not None and self.disk_path.exists():
+            return self.disk_path.read_bytes()
+        return self._data
 
     def _extension(self) -> str:
         sub = self.mime_type.split("/")[-1].lower()
@@ -72,11 +93,14 @@ class MediaItem:
         if media_dir is not None:
             file_name = f"{self.media_id}.{self._extension()}"
             dest = media_dir / file_name
-            if not dest.exists():
-                media_dir.mkdir(parents=True, exist_ok=True)
-                tmp = dest.with_suffix(dest.suffix + ".tmp")
-                tmp.write_bytes(self.data)
-                tmp.replace(dest)
+            if self.disk_path != dest:
+                if not dest.exists():
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    tmp = dest.with_suffix(dest.suffix + ".tmp")
+                    tmp.write_bytes(self.data)
+                    tmp.replace(dest)
+                self.disk_path = dest
+                self._data = b""
             return {
                 "media_id": self.media_id,
                 "mime_type": self.mime_type,
@@ -92,14 +116,15 @@ class MediaItem:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], media_dir: Path | None = None) -> MediaItem:
-        data: bytes
         if "file_name" in d and media_dir is not None:
-            path = media_dir / str(d["file_name"])
-            data = path.read_bytes() if path.exists() else b""
-        elif "data_b64" in d:
-            data = base64.b64decode(d["data_b64"])
-        else:
-            data = b""
+            return cls(
+                media_id=str(d["media_id"]),
+                mime_type=str(d["mime_type"]),
+                data=b"",
+                alt=str(d.get("alt", "")),
+                disk_path=media_dir / str(d["file_name"]),
+            )
+        data = base64.b64decode(d["data_b64"]) if "data_b64" in d else b""
         return cls(
             media_id=str(d["media_id"]),
             mime_type=str(d["mime_type"]),
@@ -121,7 +146,10 @@ class Chapter:
 
     @property
     def word_count(self) -> int:
-        return sum(len(sentence.words) for sentence in self.sentences)
+        for sent in reversed(self.sentences):
+            if sent.words:
+                return sent.words[-1].word_id + 1
+        return 0
 
     def get_word(self, word_id: int) -> Word | None:
         lo, hi = 0, len(self.sentences) - 1

@@ -679,16 +679,33 @@
       if (el.dataset.obsAttached) return;
       el.dataset.obsAttached = '1';
       enhanceContent(el);
+      const pendingRoots = new Set();
       let rafPending = false;
-      const obs = new MutationObserver(() => {
-        if (el.classList.contains('lookup-body')) el.dataset.katex = '0';
+      const obs = new MutationObserver((mutations) => {
+        if (el.classList.contains('lookup-body')) {
+          el.dataset.katex = '0';
+          pendingRoots.add(el);
+        } else {
+          for (let i = 0; i < mutations.length; i++) {
+            const added = mutations[i].addedNodes;
+            for (let j = 0; j < added.length; j++) {
+              const node = added[j];
+              if (node.nodeType === 1) pendingRoots.add(node);
+            }
+          }
+          if (!pendingRoots.size) return;
+        }
         if (rafPending) return;
         rafPending = true;
         requestAnimationFrame(() => {
           rafPending = false;
+          const roots = Array.from(pendingRoots);
+          pendingRoots.clear();
           obs.disconnect();
           try {
-            enhanceContent(el);
+            for (let i = 0; i < roots.length; i++) {
+              if (roots[i].isConnected) enhanceContent(roots[i]);
+            }
           } finally {
             obs.observe(el, { childList: true, subtree: true });
           }

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import HTTPException
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from nicegui import app, ui
 
 from hardcover import (
@@ -185,10 +185,16 @@ async def get_audio(cache_key: str) -> Response:
 
 @app.get("/api/media/{media_id}")
 async def get_media(media_id: str) -> Response:
-    """Serve an extracted PDF/EPUB image."""
+    """Serve an extracted PDF/EPUB image (zero-copy from disk when cached)."""
     item = media_store.get(media_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Media item not found")
+    if item.disk_path is not None and item.disk_path.exists():
+        return FileResponse(
+            item.disk_path,
+            media_type=item.mime_type,
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
     return Response(
         content=item.data,
         media_type=item.mime_type,
@@ -880,6 +886,14 @@ async def reader_page() -> None:
         if not state.continuous_scroll:
             canvas_html.set_content(_render_chapter_html(ch))
             client.run_javascript("window.scrollTo({ top: 0, behavior: 'auto' });")
+            # Proactively parse the next PDF page in Page mode so turning pages feels instant.
+            if (
+                state.book.source_format == "pdf"
+                and not parse_paused
+                and chapter_idx + 1 < len(state.book.chapters)
+                and not state.book.chapters[chapter_idx + 1].is_parsed
+            ):
+                _schedule_batch(state.book, chapter_idx + 1)
 
         update_progress_label()
 
@@ -1164,6 +1178,9 @@ async def reader_page() -> None:
         pdf_preview_body.set_content(
             f'<img src="{src}" alt="Original PDF page {idx + 1}" class="pdf-preview-img" />'
         )
+        # Pre-warm the next page in the server LRU cache so flipping pages shows the PDF instantly.
+        if idx + 1 < len(state.book.chapters):
+            asyncio.create_task(asyncio.to_thread(render_pdf_page_image, state.book.book_id, idx + 1, 150))
 
     def _set_pdf_preview_open(open_state: bool) -> None:
         nonlocal pdf_preview_open, pdf_preview_shown
