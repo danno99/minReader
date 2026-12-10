@@ -361,7 +361,11 @@ _DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\s)([^\n$`]+?)(?<!\s)\$(?!\$|\d)")
 _CURRENCY_RE = re.compile(r"^\d[\d,.\s]*(?:[kKmMbB]|USD|EUR|GBP)?$")
 _CAPTION_PREFIX_RE = re.compile(r"^(?:figure|fig\.|table|listing|diagram)\s+\d", re.IGNORECASE)
-_CALLOUT_PREFIX_RE = re.compile(r"^(note|tip|hint|warning|caution|important)\b", re.IGNORECASE)
+_CALLOUT_PREFIX_RE = re.compile(
+    r"^(note|tip|hint|warning|caution|important|try it yourself|exercises?|practice|\d+-\d+\.?)\b",
+    re.IGNORECASE,
+)
+_EXERCISE_HEADING_RE = re.compile(r"^(?:try it yourself|exercises?)\s*:?$", re.IGNORECASE)
 _BLOCK_TAGS = frozenset({
     "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "td", "th", "figcaption", "dt", "dd",
 })
@@ -487,12 +491,32 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
         ):
             p.name = "h4"
 
-    # Tag callout blockquotes (Note / Tip / Warning / Caution / Important).
-    for bq in soup.find_all("blockquote"):
-        first_strong = bq.find(["strong", "b"])
-        if not first_strong:
+    # Wrap un-quoted "TRY IT YOURSELF" / "EXERCISES" headings and their following items in a callout box.
+    for h in list(soup.find_all(["h2", "h3", "h4"])):
+        if h.find_parent("blockquote"):
             continue
-        m = _CALLOUT_PREFIX_RE.match(_normalize_whitespace(first_strong.get_text(" ", strip=True)))
+        if not _EXERCISE_HEADING_RE.match(_normalize_whitespace(h.get_text(" ", strip=True))):
+            continue
+        siblings_to_wrap = []
+        sib = h.find_next_sibling()
+        while sib is not None:
+            if getattr(sib, "name", None) in ("h1", "h2", "h3", "hr", "blockquote", "figure"):
+                break
+            siblings_to_wrap.append(sib)
+            sib = sib.find_next_sibling()
+        if siblings_to_wrap:
+            box = soup.new_tag("blockquote", attrs={"class": ["callout-exercise"]})
+            h.replace_with(box)
+            box.append(h)
+            for s in siblings_to_wrap:
+                box.append(s.extract())
+
+    # Tag callout blockquotes (Note / Tip / Warning / Caution / Important / Try It Yourself / Exercise).
+    for bq in soup.find_all("blockquote"):
+        first_label = bq.find(["h1", "h2", "h3", "h4", "strong", "b"])
+        if not first_label:
+            continue
+        m = _CALLOUT_PREFIX_RE.match(_normalize_whitespace(first_label.get_text(" ", strip=True)))
         if not m:
             continue
         kind = m.group(1).lower()
@@ -500,6 +524,8 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
             cls = "callout-warning"
         elif kind in ("tip", "hint"):
             cls = "callout-tip"
+        elif kind.startswith(("try it yourself", "exercise", "practice")) or kind[0].isdigit():
+            cls = "callout-exercise"
         else:
             cls = "callout-note"
         existing = list(bq.get("class") or [])
@@ -836,7 +862,7 @@ async def _llm_parse_page_async(
         "You convert document pages into clean, faithful Markdown in top-to-bottom reading order.\n"
         "- Merge wrapped prose lines and de-hyphenate split words into smooth sentences.\n"
         "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections, `####` for minor bold/italic subheadings like `On Windows`) for every heading—never leave headings as plain or italic paragraphs.\n"
-        "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callout boxes.\n"
+        "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), bullet/numbered lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callouts and shaded exercise/sidebar boxes (such as TRY IT YOURSELF—keep the heading and all its exercise items inside the `>` blockquote).\n"
         "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks (with language name when obvious, e.g. ```python).\n"
         "- Use LaTeX math ($...$ inline, $$...$$ display) for mathematical equations and formulas.\n"
         "- For Tables of Contents or Indexes, format each entry as a Markdown bullet list item (nested for sub-items) with the page number separated by an em dash (e.g. `- Topic Name — 49`), omitting dot leaders.\n"
@@ -1046,20 +1072,25 @@ def _extract_page_images(
     page_area = max(1.0, pw * ph)
     page_text_len = len(page.get_text("text").strip())
 
-    # 1. Embedded raster images
+    # 1. Embedded raster images (only those actually drawn visibly on this page—ignores shared /Resources XObjects)
     for img_info in page.get_images(full=True):
         xref = img_info[0]
         smask = img_info[1] if len(img_info) > 1 else 0
         if xref in seen_xrefs:
             continue
         seen_xrefs.add(xref)
-        rects = page.get_image_rects(xref)
-        if rects:
-            img_rect = rects[0]
-            if (img_rect.get_area() / page_area) > 0.72:
-                clip_len = len(page.get_text("text", clip=img_rect).strip())
-                if clip_len >= 120 or (page_text_len >= 80 and clip_len >= page_text_len * 0.55):
-                    continue
+        rects = [
+            r
+            for r in page.get_image_rects(xref)
+            if not (r & page.rect).is_empty and r.width >= 16 and r.height >= 16
+        ]
+        if not rects:
+            continue
+        img_rect = rects[0]
+        if (img_rect.get_area() / page_area) > 0.72:
+            clip_len = len(page.get_text("text", clip=img_rect).strip())
+            if clip_len >= 120 or (page_text_len >= 80 and clip_len >= page_text_len * 0.55):
+                continue
         try:
             pix = pymupdf.Pixmap(doc, xref)
             if smask > 0:
@@ -1072,11 +1103,11 @@ def _extract_page_images(
             png_bytes = pix.tobytes("png")
         except Exception:
             continue
-        if rects:
-            raster_rects.extend(rects)
-        y0 = rects[0].y0 if rects else float(pic_counter)
-        x0 = rects[0].x0 if rects else 0.0
-        media_id = f"{book.book_id[:12]}-p{page_idx + 1}-img{pic_counter}"
+        raster_rects.extend(rects)
+        y0 = img_rect.y0
+        x0 = img_rect.x0
+        img_hash = hashlib.sha1(png_bytes).hexdigest()[:8]
+        media_id = f"{book.book_id[:12]}-p{page_idx + 1}-img{pic_counter}-{img_hash}"
         pic_counter += 1
         with _cache_write_lock:
             book.media[media_id] = MediaItem(
@@ -1139,7 +1170,8 @@ def _extract_page_images(
             png_bytes = page.get_pixmap(dpi=150, clip=pad_rect, alpha=False).tobytes("png")
         except Exception:
             continue
-        media_id = f"{book.book_id[:12]}-p{page_idx + 1}-vec{pic_counter}"
+        vec_hash = hashlib.sha1(png_bytes).hexdigest()[:8]
+        media_id = f"{book.book_id[:12]}-p{page_idx + 1}-vec{pic_counter}-{vec_hash}"
         pic_counter += 1
         with _cache_write_lock:
             book.media[media_id] = MediaItem(

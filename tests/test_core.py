@@ -138,18 +138,22 @@ class TestCore(unittest.TestCase):
             "[[FIGURE]]\n\n"
             "*Figure 1. Architecture overview.*\n\n"
             "*On Windows*\n\n"
+            "### TRY IT YOURSELF\n\n"
+            "- **4-1. Pizzas:** Think of three kinds of pizza.\n\n"
             "Next line."
         )
         ch = reader_parser._build_chapter_from_markdown(0, "Page 1", md, [("image", "fig-1")])
         texts = [s.text for s in ch.sentences]
         self.assertIn("Costs $100 and $200, while is math.", texts)
         self.assertIn("On Windows", texts)
+        self.assertIn("TRY IT YOURSELF", texts)
         self.assertIn("Next line.", texts)
         self.assertFalse(any("skip me" in t for t in texts))
         self.assertFalse(any("mc^2" in t for t in texts))
         self.assertIn('<span class="w" id="w0-0">Costs</span>', ch.rendered_html)
         self.assertIn('data-lang="python"', ch.rendered_html)
         self.assertIn('class="callout-note"', ch.rendered_html)
+        self.assertIn('class="callout-exercise"', ch.rendered_html)
         self.assertIn("<figcaption>", ch.rendered_html)
         self.assertIn("<h4><em>", ch.rendered_html)
         self.assertIn('class="reader-math"', ch.rendered_html)

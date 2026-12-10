@@ -1140,6 +1140,7 @@ async def reader_page() -> None:
             el.set_visibility(visible)
         if not visible:
             pdf_preview_btn.set_visibility(False)
+            reparse_page_btn.set_visibility(False)
             _set_pdf_preview_open(False)
         else:
             _update_pdf_preview_availability()
@@ -1159,6 +1160,7 @@ async def reader_page() -> None:
     def _update_pdf_preview_availability() -> None:
         avail = _has_source_pdf()
         pdf_preview_btn.set_visibility(avail)
+        reparse_page_btn.set_visibility(avail)
         if not avail and pdf_preview_open:
             _set_pdf_preview_open(False)
 
@@ -1207,6 +1209,27 @@ async def reader_page() -> None:
         else:
             pdf_preview_card.classes(remove="is-wide")
             pdf_preview_expand_btn.props("icon=open_in_full")
+
+    async def reparse_current_page() -> None:
+        if in_library or state.book.source_format != "pdf":
+            return
+        idx = state.chapter_idx
+        if not (0 <= idx < len(state.book.chapters)):
+            return
+        if idx in active_workers and not active_workers[idx].done():
+            return
+        if not state.book.pdf_bytes:
+            src_pdf = book_source_pdf_path(state.book.book_id)
+            if src_pdf.exists():
+                state.book.pdf_bytes = await asyncio.to_thread(src_pdf.read_bytes)
+        if not state.book.pdf_bytes:
+            ui.notify("Original PDF not found for re-parsing.", type="warning")
+            return
+        book = state.book
+        book.chapters[idx].is_parsed = False
+        await render_chapter(idx, preserve_scroll_dom=True)
+        if state.book is book and 0 <= idx < len(book.chapters) and book.chapters[idx].is_parsed:
+            ui.notify(f"Re-parsed {book.chapters[idx].title}", type="positive")
 
     def _hide_library() -> None:
         nonlocal in_library
@@ -2219,6 +2242,13 @@ async def reader_page() -> None:
                 on_click=toggle_pdf_preview,
             ).props("flat round dense size=sm").tooltip("Original PDF page (O)")
             pdf_preview_btn.set_visibility(False)
+
+            # Re-parse current PDF page on demand
+            reparse_page_btn = ui.button(
+                icon="refresh",
+                on_click=reparse_current_page,
+            ).props("flat round dense size=sm").tooltip("Re-parse current page")
+            reparse_page_btn.set_visibility(False)
 
             # Focus Mode toggle (F key)
             focus_btn = ui.button(

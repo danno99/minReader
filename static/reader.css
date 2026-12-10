@@ -556,8 +556,28 @@ html, body {
   padding: 0;
 }
 
+.reader-canvas ul {
+  list-style-type: disc;
+}
+
+.reader-canvas ul ul {
+  list-style-type: circle;
+}
+
+.reader-canvas ul ul ul {
+  list-style-type: square;
+}
+
+.reader-canvas ol {
+  list-style-type: decimal;
+}
+
 .reader-canvas li {
   margin-bottom: 0.4em;
+}
+
+.reader-canvas li::marker {
+  color: var(--text-secondary);
 }
 
 .reader-canvas li > p {
@@ -667,7 +687,8 @@ html, body {
 
 .reader-canvas blockquote.callout-note,
 .reader-canvas blockquote.callout-tip,
-.reader-canvas blockquote.callout-warning {
+.reader-canvas blockquote.callout-warning,
+.reader-canvas blockquote.callout-exercise {
   font-style: normal;
   background-color: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -677,6 +698,14 @@ html, body {
 .reader-canvas blockquote.callout-note { border-left-color: var(--accent); }
 .reader-canvas blockquote.callout-tip { border-left-color: #22c55e; }
 .reader-canvas blockquote.callout-warning { border-left-color: #ef4444; }
+.reader-canvas blockquote.callout-exercise { border-left-color: #38bdf8; }
+
+.reader-canvas blockquote > h1:first-child,
+.reader-canvas blockquote > h2:first-child,
+.reader-canvas blockquote > h3:first-child,
+.reader-canvas blockquote > h4:first-child {
+  margin-top: 0;
+}
 
 .reader-canvas blockquote p:last-child {
   margin-bottom: 0;
@@ -1517,6 +1546,14 @@ body.is-resizing-sidebar * {
 .lookup-body ol {
   margin: 0.35em 0 0.55em 1.2em;
   padding: 0;
+}
+
+.lookup-body ul {
+  list-style-type: disc;
+}
+
+.lookup-body ol {
+  list-style-type: decimal;
 }
 
 /* Unified reader stage + full-height clickable/touchable left/right Page-mode zones */
