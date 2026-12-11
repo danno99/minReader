@@ -130,6 +130,11 @@ def book_source_pdf_path(sha256_hex: str) -> Path:
     return book_cache_dir(sha256_hex) / "source.pdf"
 
 
+def has_pdf_source(book: Book) -> bool:
+    """Return True if a PDF book has raw PDF data on disk or in memory for parsing/preview."""
+    return bool(book.pdf_bytes) or (bool(book.book_id) and book_source_pdf_path(book.book_id).exists())
+
+
 def load_cached_book(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Book | None:
     """Load a previously parsed Book from ~/.cache/minreader/books/{sha256}/{lang}.json if present."""
     path = book_cache_path(sha256_hex, target_language=target_language)
@@ -138,20 +143,17 @@ def load_cached_book(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         book = Book.from_dict(data, media_dir=book_media_dir(sha256_hex))
-        if book.source_format == "pdf":
+        if book.source_format == "pdf" and not book.toc:
             src_pdf = book_source_pdf_path(sha256_hex)
             if src_pdf.exists():
-                if not all(c.is_parsed for c in book.chapters):
-                    book.pdf_bytes = src_pdf.read_bytes()
-                if not book.toc:
+                try:
+                    doc = pymupdf.open(str(src_pdf))
                     try:
-                        doc = pymupdf.open(str(src_pdf))
-                        try:
-                            book.toc = _extract_pdf_toc(doc)
-                        finally:
-                            doc.close()
-                    except Exception:
-                        pass
+                        book.toc = _extract_pdf_toc(doc)
+                    finally:
+                        doc.close()
+                except Exception:
+                    pass
         return book
     except Exception:
         return None
@@ -428,18 +430,6 @@ def _split_into_sentences(paragraph: str, max_words: int = 55) -> list[str]:
     return [s for s in sentences if s and any(ch.isalnum() for ch in s)]
 
 
-def _is_skipped_text_node(node: NavigableString) -> bool:
-    for parent in node.parents:
-        if parent is None:
-            break
-        if parent.name == "pre":
-            return True
-        cls = parent.get("class") or []
-        if "reader-math" in cls or "reader-inline-math" in cls:
-            return True
-    return False
-
-
 def _decorate_soup(soup: BeautifulSoup) -> None:
     """Enhance code language badges, figure captions, callout blockquotes, and external links in-place."""
     # Open external links in a new tab so clicking a link never navigates away from the reader.
@@ -534,18 +524,23 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
 
 
 def _direct_text_nodes(tag) -> list[NavigableString]:
-    """Return non-skipped text nodes whose nearest _BLOCK_TAGS ancestor is `tag` itself."""
+    """Return non-skipped direct text nodes of `tag`, pruning nested blocks, code, and math early."""
     out: list[NavigableString] = []
-    for node in tag.descendants:
-        if not isinstance(node, NavigableString) or _is_skipped_text_node(node):
-            continue
-        parent = node.parent
-        while parent is not None and parent is not tag:
-            if getattr(parent, "name", None) in _BLOCK_TAGS:
-                break
-            parent = parent.parent
-        else:
-            out.append(node)
+
+    def _walk(el) -> None:
+        for child in el.children:
+            if isinstance(child, NavigableString):
+                out.append(child)
+                continue
+            name = getattr(child, "name", None)
+            if not name or name in _BLOCK_TAGS or name == "pre":
+                continue
+            cls = child.get("class") or ()
+            if "reader-math" in cls or "reader-inline-math" in cls:
+                continue
+            _walk(child)
+
+    _walk(tag)
     return out
 
 
@@ -585,7 +580,7 @@ def _wrap_soup_to_chapter(
         if not sent_texts:
             continue
 
-        token_queue: list[tuple[int, int]] = []
+        block_word_start = word_id
         for s_text in sent_texts:
             tokens = s_text.split()
             if not tokens:
@@ -594,8 +589,6 @@ def _wrap_soup_to_chapter(
                 Word(word_id=word_id + i, sentence_id=sentence_id, text=tok)
                 for i, tok in enumerate(tokens)
             ]
-            for w in words:
-                token_queue.append((w.word_id, sentence_id))
             word_id += len(words)
             sentences.append(
                 Sentence(
@@ -609,7 +602,7 @@ def _wrap_soup_to_chapter(
             sentence_id += 1
         para_idx += 1
 
-        q_idx = 0
+        wid_cursor = block_word_start
         for text_node in direct_nodes:
             src = str(text_node)
             if not src.strip():
@@ -620,10 +613,9 @@ def _wrap_soup_to_chapter(
                 if m.start() > last:
                     parts.append(NavigableString(src[last : m.start()]))
                 tok = m.group(0)
-                if q_idx < len(token_queue):
-                    wid, _sid = token_queue[q_idx]
-                    q_idx += 1
-                    span = soup.new_tag("span", id=f"w{chapter_id}-{wid}", attrs={"class": "w"})
+                if wid_cursor < word_id:
+                    span = soup.new_tag("span", id=f"w{chapter_id}-{wid_cursor}", attrs={"class": "w"})
+                    wid_cursor += 1
                     span.string = tok
                     parts.append(span)
                 else:
@@ -1183,6 +1175,13 @@ def _extract_page_images(
         positioned.append((rect.y0, rect.x0, media_id))
 
     positioned.sort(key=lambda t: (t[0], t[1]))
+    kept_ids = {mid for _y0, _x0, mid in positioned}
+    page_prefix = f"{book.book_id[:12]}-p{page_idx + 1}-"
+    with _cache_write_lock:
+        for old_id in [k for k in book.media if k.startswith(page_prefix) and k not in kept_ids]:
+            old_item = book.media.pop(old_id, None)
+            if old_item is not None and old_item.disk_path is not None:
+                old_item.disk_path.unlink(missing_ok=True)
     return [("image", mid) for _y0, _x0, mid in positioned]
 
 
@@ -1420,9 +1419,9 @@ def parse_book_bytes(
     filename: str,
     target_language: str = DEFAULT_LANGUAGE,
 ) -> tuple[Book, bool]:
-    """Load a .pdf or .epub from SHA-256 cache if available, otherwise parse it.
+    """Load a .pdf or .epub from SHA-256 cache if available, otherwise parse and cache it.
 
-    Returns (book, from_cache). Never duplicates the source book file on disk.
+    Returns (book, from_cache). PDFs persist source.pdf on disk and avoid holding raw bytes in RAM.
     """
     suffix = Path(filename).suffix.lower()
     if suffix not in (".pdf", ".epub"):
@@ -1433,7 +1432,6 @@ def parse_book_bytes(
     cached = load_cached_book(sha256_hex, target_language=cache_lang)
     if cached is not None:
         if suffix == ".pdf":
-            cached.pdf_bytes = data
             src_pdf = book_source_pdf_path(sha256_hex)
             if not src_pdf.exists():
                 _atomic_write_bytes(src_pdf, data)
@@ -1443,6 +1441,7 @@ def parse_book_bytes(
         book = open_pdf_lazy(data, filename, book_id=sha256_hex)
         if book.chapters:
             _atomic_write_bytes(book_source_pdf_path(sha256_hex), data)
+            book.pdf_bytes = None
             save_cached_book(book, target_language=cache_lang)
         return book, False
 

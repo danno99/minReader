@@ -216,10 +216,11 @@ class TestCore(unittest.TestCase):
                 self.assertTrue(src_pdf.exists())
                 self.assertTrue((books_dir / book.book_id / "meta.json").exists())
 
-                # Reopening partial PDF from cache loads source.pdf automatically.
+                # Reopening partial PDF from cache keeps pdf_bytes out of RAM and reads source.pdf on demand.
                 reopened = reader_parser.load_cached_book(book.book_id)
                 self.assertIsNotNone(reopened)
-                self.assertEqual(reopened.pdf_bytes, pdf_bytes)
+                self.assertIsNone(reopened.pdf_bytes)
+                self.assertTrue(reader_parser.has_pdf_source(reopened))
 
                 # Library listing reports parsed progress cleanly.
                 listed = reader_parser.list_cached_books()

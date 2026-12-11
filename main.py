@@ -38,6 +38,7 @@ from parser import (
     delete_cached_book,
     explain_selection_async,
     flush_pending_saves,
+    has_pdf_source,
     list_cached_books,
     load_cached_book,
     parse_book_bytes,
@@ -53,7 +54,7 @@ logger = logging.getLogger(__name__)
 tts_engine = TTSEngine()
 # In-memory store for extracted PDF/EPUB images served via /api/media/{media_id}.
 media_store: dict[str, MediaItem] = {}
-# Max concurrent VLM page requests (matches llama-server --parallel slots).
+# Max concurrent LLM page requests (matches llama-server --parallel slots).
 LLM_PARALLEL = max(1, int(os.environ.get("MINREADER_LLM_PARALLEL", "1")))
 # Persisted UI preferences (never stores reading position).
 SETTINGS_PATH = Path(
@@ -313,7 +314,6 @@ async def reader_page() -> None:
         tts_engine.set_hf_token(state.hf_token)
     client = ui.context.client
     dark_mode = ui.dark_mode(value=state.theme not in LIGHT_THEMES)
-    voices = [state.voice]
 
     async def _load_voices_async() -> None:
         did_set_busy = not tts_engine.is_loaded
@@ -632,7 +632,7 @@ async def reader_page() -> None:
             pass
 
     def _cancel_all_work() -> None:
-        """Stop playback and cancel all queued/in-flight VLM tasks (httpx.AsyncClient closes sockets natively)."""
+        """Stop playback and cancel all queued/in-flight LLM tasks (httpx.AsyncClient closes sockets natively)."""
         state.is_playing = False
         state.loaded_synth = None
         state.synth_generation += 1
@@ -664,7 +664,7 @@ async def reader_page() -> None:
 
     def _pump_queue(book: Book) -> None:
         """Fill free LLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
-        if state.book is not book or book.source_format != "pdf" or not book.pdf_bytes:
+        if state.book is not book or book.source_format != "pdf" or not has_pdf_source(book):
             return
         while lookup_inflight == 0 and len(active_workers) < LLM_PARALLEL and pending_pages:
             if parse_paused:
@@ -687,19 +687,14 @@ async def reader_page() -> None:
         except Exception:
             pass
 
-    def _schedule_batch(book: Book, start_idx: int) -> list[int]:
+    def _schedule_batch(book: Book, start_idx: int) -> None:
         """Enqueue a LLM_PARALLEL-sized batch into the priority queue and pump workers."""
         if book.source_format != "pdf" or not (0 <= start_idx < len(book.chapters)):
-            return []
-        targets = [
-            i for i in range(start_idx, min(len(book.chapters), start_idx + LLM_PARALLEL))
-            if not book.chapters[i].is_parsed
-        ]
-        for i in targets:
-            if i not in active_workers:
+            return
+        for i in range(start_idx, min(len(book.chapters), start_idx + LLM_PARALLEL)):
+            if not book.chapters[i].is_parsed and i not in active_workers:
                 pending_pages.add(i)
         _pump_queue(book)
-        return targets
 
     def _enqueue_full_book(book: Book) -> None:
         """Enqueue all unparsed PDF pages into the priority queue and pump workers."""
@@ -851,7 +846,7 @@ async def reader_page() -> None:
             canvas_html.set_content(_render_chapter_html(ch))
 
         if not ch.is_parsed and state.book.source_format == "pdf":
-            if not state.book.pdf_bytes:
+            if not has_pdf_source(state.book):
                 if not state.continuous_scroll:
                     canvas_html.set_content(
                         f'<h1 class="reader-chapter-title">{html.escape(ch.title)}</h1>'
@@ -903,24 +898,24 @@ async def reader_page() -> None:
             next_page_zone.set_visibility(False)
             return
         total = len(state.book.chapters)
-        has_prev = state.chapter_idx > 0
-        has_next = state.chapter_idx + 1 < total
-        prev_page_zone.set_visibility(True)
-        next_page_zone.set_visibility(True)
-        if has_prev:
-            prev_page_zone.classes(remove="is-disabled")
-            prev_page_zone.props(f"title={json.dumps(state.book.chapters[state.chapter_idx - 1].title + ' ([)')}")
-        else:
-            prev_page_zone.classes(add="is-disabled")
-        if has_next:
-            next_page_zone.classes(remove="is-disabled")
-            next_page_zone.props(f"title={json.dumps(state.book.chapters[state.chapter_idx + 1].title + ' (])')}")
-        else:
-            next_page_zone.classes(add="is-disabled")
+        for zone, target_idx, key_hint in (
+            (prev_page_zone, state.chapter_idx - 1, "["),
+            (next_page_zone, state.chapter_idx + 1, "]"),
+        ):
+            zone.set_visibility(True)
+            if 0 <= target_idx < total:
+                zone.classes(remove="is-disabled")
+                zone.props(f"title={json.dumps(f'{state.book.chapters[target_idx].title} ({key_hint})')}")
+            else:
+                zone.classes(add="is-disabled")
+
+    last_queue_sig: tuple[str, str, bool] | None = None
 
     def _update_header_status(suffix: str = "") -> None:
+        nonlocal last_queue_sig
         total = len(state.book.chapters)
         if not state.book.book_id or total == 0:
+            last_queue_sig = None
             header_queue_html.set_content("")
             header_queue_bar.set_visibility(False)
             header_status_label.set_text("")
@@ -959,20 +954,6 @@ async def reader_page() -> None:
                     f'<span class="queue-progress-fill" style="width:{pct:.1f}%"></span>'
                     "</span>"
                 )
-                header_queue_html.set_content(strip_html)
-                header_queue_bar.set_visibility(True)
-                header_spinner.set_visibility(False)
-                if parse_paused:
-                    parse_pause_btn.set_text("Resume")
-                    parse_pause_btn.props("icon=play_arrow")
-                    parse_pause_btn.classes(add="is-paused")
-                else:
-                    parse_pause_btn.set_text("Pause")
-                    parse_pause_btn.props("icon=pause")
-                    parse_pause_btn.classes(remove="is-paused")
-                header_status_label.set_text("")
-                header_status_label.set_visibility(False)
-
                 tip_lines: list[str] = []
                 if parse_paused and not active:
                     tip_lines.append("Background parsing paused")
@@ -983,13 +964,33 @@ async def reader_page() -> None:
                     tip_extra = f" (+{len(queued) - 20} more)" if len(queued) > 20 else ""
                     tip_lines.append(f"Up next: {tip_shown}{tip_extra}")
                 tip_lines.append(f"Progress: {parsed}/{total} pages parsed")
-                header_queue_tooltip.set_text("\n".join(tip_lines))
+                tip_text = "\n".join(tip_lines)
+
+                sig = (strip_html, tip_text, parse_paused)
+                if sig != last_queue_sig:
+                    last_queue_sig = sig
+                    header_queue_html.set_content(strip_html)
+                    header_queue_tooltip.set_text(tip_text)
+                    if parse_paused:
+                        parse_pause_btn.set_text("Resume")
+                        parse_pause_btn.props("icon=play_arrow")
+                        parse_pause_btn.classes(add="is-paused")
+                    else:
+                        parse_pause_btn.set_text("Pause")
+                        parse_pause_btn.props("icon=pause")
+                        parse_pause_btn.classes(remove="is-paused")
+                header_queue_bar.set_visibility(True)
+                header_spinner.set_visibility(False)
+                header_status_label.set_text("")
+                header_status_label.set_visibility(False)
                 header_queue_tooltip.set_visibility(True)
                 return
 
             text = f"{parsed}/{total} parsed"
         else:
             text = f"{total} chapters"
+
+        last_queue_sig = None
 
         header_queue_html.set_content("")
         header_queue_bar.set_visibility(False)
@@ -1218,11 +1219,7 @@ async def reader_page() -> None:
             return
         if idx in active_workers and not active_workers[idx].done():
             return
-        if not state.book.pdf_bytes:
-            src_pdf = book_source_pdf_path(state.book.book_id)
-            if src_pdf.exists():
-                state.book.pdf_bytes = await asyncio.to_thread(src_pdf.read_bytes)
-        if not state.book.pdf_bytes:
+        if not has_pdf_source(state.book):
             ui.notify("Original PDF not found for re-parsing.", type="warning")
             return
         book = state.book
@@ -1441,14 +1438,10 @@ async def reader_page() -> None:
                 cached.pdf_bytes = state.book.pdf_bytes
                 media_store.update(cached.media)
                 state.book = cached
+            elif not has_pdf_source(state.book):
+                ui.notify("Drop the original PDF to translate into another language.", type="info")
+                return
             else:
-                if not state.book.pdf_bytes:
-                    src_pdf = book_source_pdf_path(state.book.book_id)
-                    if src_pdf.exists():
-                        state.book.pdf_bytes = await asyncio.to_thread(src_pdf.read_bytes)
-                if not state.book.pdf_bytes:
-                    ui.notify("Drop the original PDF to translate into another language.", type="info")
-                    return
                 for ch in state.book.chapters:
                     ch.is_parsed = False
             refresh_chapter_list()
@@ -1531,19 +1524,6 @@ async def reader_page() -> None:
         _save_settings(state)
         _apply_typography()
 
-    def _set_active_group(group: dict[str, ui.button], active_key: str) -> None:
-        for key, btn in group.items():
-            if key == active_key:
-                btn.classes(add="active-mode")
-            else:
-                btn.classes(remove="active-mode")
-
-    def _set_typography_opt(attr: str, val, group: dict[str, ui.button], active_key: str) -> None:
-        setattr(state, attr, val)
-        _set_active_group(group, active_key)
-        _save_settings(state)
-        _apply_typography()
-
     async def _jump_to_search_hit(ch_idx: int, word_id: int) -> None:
         if not (0 <= ch_idx < len(state.book.chapters)):
             return
@@ -1590,6 +1570,13 @@ async def reader_page() -> None:
             search_results_container.set_visibility(False)
             chapter_list_container.set_visibility(True)
             return
+        if len(query) < 2:
+            chapter_list_container.set_visibility(False)
+            search_results_container.set_visibility(True)
+            search_results_container.clear()
+            with search_results_container:
+                ui.label("Type at least 2 characters…").classes("subtle-meta px-2 py-2")
+            return
 
         q_lower = query.lower()
         hits: list[tuple[int, int, str, str]] = []
@@ -1598,6 +1585,7 @@ async def reader_page() -> None:
         for ch_idx, ch in enumerate(state.book.chapters):
             if not ch.is_parsed or not ch.sentences:
                 continue
+            label = f"{ch.group_title} · {ch.title}" if ch.group_title else ch.title
             for sent in ch.sentences:
                 if q_lower in sent.text.lower():
                     total_hits += 1
@@ -1607,7 +1595,6 @@ async def reader_page() -> None:
                             if q_lower in w.text.lower():
                                 first_wid = w.word_id
                                 break
-                        label = f"{ch.group_title} · {ch.title}" if ch.group_title else ch.title
                         hits.append((ch_idx, first_wid, label, sent.text))
 
         chapter_list_container.set_visibility(False)
@@ -2136,11 +2123,29 @@ async def reader_page() -> None:
                 )
 
             # Typography & Layout popover button (Aa)
-            width_btns: dict[str, ui.button] = {}
-            lh_btns: dict[str, ui.button] = {}
-            align_btns: dict[str, ui.button] = {}
-            para_btns: dict[str, ui.button] = {}
-            layout_btns: dict[str, ui.button] = {}
+            def _add_segmented_control(title: str, attr: str, options: tuple[tuple[str, object], ...]) -> None:
+                btns: list[tuple[object, ui.button]] = []
+
+                def _select(val: object) -> None:
+                    setattr(state, attr, val)
+                    for opt_val, b in btns:
+                        b.classes(add="active-mode") if opt_val == val else b.classes(remove="active-mode")
+                    _save_settings(state)
+                    _apply_typography()
+
+                current = getattr(state, attr)
+                with ui.column().classes("w-full gap-1"):
+                    ui.label(title).classes("aa-section-label")
+                    with ui.element("div").classes("control-pill w-full justify-between"):
+                        for label, val in options:
+                            is_active = (
+                                abs(current - val) < 0.01
+                                if isinstance(val, float) and isinstance(current, (int, float))
+                                else current == val
+                            )
+                            cls = "mode-btn flex-1 active-mode" if is_active else "mode-btn flex-1"
+                            btn = ui.button(label, on_click=lambda v=val: _select(v)).props("flat dense no-caps").classes(cls)
+                            btns.append((val, btn))
 
             with ui.button("Aa").props("flat dense no-caps").classes(
                 "control-pill px-3 py-1 text-xs font-semibold"
@@ -2177,55 +2182,11 @@ async def reader_page() -> None:
                                     "flat dense no-caps"
                                 ).classes("mode-btn")
 
-                        # Column width
-                        with ui.column().classes("w-full gap-1"):
-                            ui.label("Width").classes("aa-section-label")
-                            with ui.element("div").classes("control-pill w-full justify-between"):
-                                for label, val in (("Narrow", "50cqi"), ("Medium", "66cqi"), ("Wide", "82cqi"), ("Full", "98cqi")):
-                                    cls = "mode-btn flex-1 active-mode" if state.max_width == val else "mode-btn flex-1"
-                                    width_btns[val] = ui.button(
-                                        label, on_click=lambda v=val: _set_typography_opt("max_width", v, width_btns, v)
-                                    ).props("flat dense no-caps").classes(cls)
-
-                        # Line spacing
-                        with ui.column().classes("w-full gap-1"):
-                            ui.label("Line Spacing").classes("aa-section-label")
-                            with ui.element("div").classes("control-pill w-full justify-between"):
-                                for label, val in (("Compact", 1.5), ("Normal", 1.78), ("Airy", 2.05)):
-                                    cls = "mode-btn flex-1 active-mode" if abs(state.line_height - val) < 0.01 else "mode-btn flex-1"
-                                    lh_btns[str(val)] = ui.button(
-                                        label, on_click=lambda v=val: _set_typography_opt("line_height", v, lh_btns, str(v))
-                                    ).props("flat dense no-caps").classes(cls)
-
-                        # Text alignment
-                        with ui.column().classes("w-full gap-1"):
-                            ui.label("Alignment").classes("aa-section-label")
-                            with ui.element("div").classes("control-pill w-full justify-between"):
-                                for label, val in (("Left", "left"), ("Justify", "justify")):
-                                    cls = "mode-btn flex-1 active-mode" if state.text_align == val else "mode-btn flex-1"
-                                    align_btns[val] = ui.button(
-                                        label, on_click=lambda v=val: _set_typography_opt("text_align", v, align_btns, v)
-                                    ).props("flat dense no-caps").classes(cls)
-
-                        # Paragraph style
-                        with ui.column().classes("w-full gap-1"):
-                            ui.label("Paragraphs").classes("aa-section-label")
-                            with ui.element("div").classes("control-pill w-full justify-between"):
-                                for label, val in (("Spaced", "spaced"), ("Book Indent", "indented")):
-                                    cls = "mode-btn flex-1 active-mode" if state.para_style == val else "mode-btn flex-1"
-                                    para_btns[val] = ui.button(
-                                        label, on_click=lambda v=val: _set_typography_opt("para_style", v, para_btns, v)
-                                    ).props("flat dense no-caps").classes(cls)
-
-                        # Page layout (Single vs 2-Page Spread on wide screens)
-                        with ui.column().classes("w-full gap-1"):
-                            ui.label("Layout").classes("aa-section-label")
-                            with ui.element("div").classes("control-pill w-full justify-between"):
-                                for label, key, flag in (("Single", "single", False), ("2-Page Spread", "two", True)):
-                                    cls = "mode-btn flex-1 active-mode" if state.two_column == flag else "mode-btn flex-1"
-                                    layout_btns[key] = ui.button(
-                                        label, on_click=lambda f=flag, k=key: _set_typography_opt("two_column", f, layout_btns, k)
-                                    ).props("flat dense no-caps").classes(cls)
+                        _add_segmented_control("Width", "max_width", (("Narrow", "50cqi"), ("Medium", "66cqi"), ("Wide", "82cqi"), ("Full", "98cqi")))
+                        _add_segmented_control("Line Spacing", "line_height", (("Compact", 1.5), ("Normal", 1.78), ("Airy", 2.05)))
+                        _add_segmented_control("Alignment", "text_align", (("Left", "left"), ("Justify", "justify")))
+                        _add_segmented_control("Paragraphs", "para_style", (("Spaced", "spaced"), ("Book Indent", "indented")))
+                        _add_segmented_control("Layout", "two_column", (("Single", False), ("2-Page Spread", True)))
 
             # Hardcover.app progress sync popover (visible when token is configured & a book is open)
             with ui.button(
@@ -2284,21 +2245,15 @@ async def reader_page() -> None:
                                     theme_dots[t_name] = card
 
             # Settings popover (LLM API, Translation, Hardcover.app, Pocket TTS)
-            def _on_llm_url_change(e) -> None:
-                state.llm_url = (e.value or "").strip() or DEFAULT_LLM_URL
-                _save_settings(state)
+            def _bind_setting(attr: str, transform, after=None):
+                def _handler(e) -> None:
+                    setattr(state, attr, transform(e.value))
+                    _save_settings(state)
+                    if after:
+                        after()
+                return _handler
 
-            def _on_llm_model_change(e) -> None:
-                state.llm_model = (e.value or "").strip()
-                _save_settings(state)
-
-            def _on_llm_key_change(e) -> None:
-                state.llm_api_key = (e.value or "").strip()
-                _save_settings(state)
-
-            def _on_bg_parse_change(e) -> None:
-                state.background_parse = bool(e.value)
-                _save_settings(state)
+            def _after_bg_parse() -> None:
                 if not in_library and state.book.source_format == "pdf":
                     if state.background_parse:
                         _enqueue_full_book(state.book)
@@ -2306,14 +2261,9 @@ async def reader_page() -> None:
                         pending_pages.clear()
                         _update_header_status()
 
-            def _on_hc_token_change(e) -> None:
-                state.hardcover_token = (e.value or "").strip()
-                _save_settings(state)
-                _update_hc_visibility()
-
-            def _on_hc_auto_sync_change(e) -> None:
-                state.hardcover_auto_sync = bool(e.value)
-                _save_settings(state)
+            def _after_hf_token() -> None:
+                tts_engine.set_hf_token(state.hf_token)
+                state.loaded_synth = None
 
             async def _test_hc_token() -> None:
                 try:
@@ -2321,12 +2271,6 @@ async def reader_page() -> None:
                     ui.notify(f"Connected to Hardcover as @{username}", type="positive")
                 except Exception as exc:
                     ui.notify(f"Hardcover error: {exc}", type="negative")
-
-            def _on_hf_token_change(e) -> None:
-                state.hf_token = (e.value or "").strip()
-                _save_settings(state)
-                tts_engine.set_hf_token(state.hf_token)
-                state.loaded_synth = None
 
             async def _test_hf_token() -> None:
                 try:
@@ -2344,6 +2288,9 @@ async def reader_page() -> None:
                 except Exception as exc:
                     ui.notify(f"Hugging Face error: {exc}", type="negative")
 
+            def _strip(v) -> str:
+                return (v or "").strip()
+
             with ui.button(icon="tune").props("flat round dense size=sm").tooltip("Settings"):
                 with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu settings-menu"):
                     with ui.column().classes("w-full gap-2"):
@@ -2351,13 +2298,13 @@ async def reader_page() -> None:
                         ui.input(
                             label="Base URL",
                             value=state.llm_url,
-                            on_change=_on_llm_url_change,
+                            on_change=_bind_setting("llm_url", lambda v: _strip(v) or DEFAULT_LLM_URL),
                         ).props("dense outlined").classes("w-full text-xs")
 
                         ui.input(
                             label="Model (optional)",
                             value=state.llm_model,
-                            on_change=_on_llm_model_change,
+                            on_change=_bind_setting("llm_model", _strip),
                         ).props("dense outlined").classes("w-full text-xs")
 
                         ui.input(
@@ -2365,7 +2312,7 @@ async def reader_page() -> None:
                             value=state.llm_api_key,
                             password=True,
                             password_toggle_button=True,
-                            on_change=_on_llm_key_change,
+                            on_change=_bind_setting("llm_api_key", _strip),
                         ).props("dense outlined").classes("w-full text-xs")
 
                         ui.select(
@@ -2378,7 +2325,7 @@ async def reader_page() -> None:
                         ui.switch(
                             "Background-parse full book",
                             value=state.background_parse,
-                            on_change=_on_bg_parse_change,
+                            on_change=_bind_setting("background_parse", bool, _after_bg_parse),
                         ).props("dense size=xs color=primary").classes("text-xs opacity-85")
 
                         ui.separator().classes("my-1 opacity-20")
@@ -2390,7 +2337,7 @@ async def reader_page() -> None:
                                 value=state.hardcover_token,
                                 password=True,
                                 password_toggle_button=True,
-                                on_change=_on_hc_token_change,
+                                on_change=_bind_setting("hardcover_token", _strip, _update_hc_visibility),
                             ).props("dense outlined").classes("flex-1 text-xs")
                             ui.button("Test", on_click=_test_hc_token).props(
                                 "flat dense no-caps size=sm"
@@ -2399,7 +2346,7 @@ async def reader_page() -> None:
                         ui.switch(
                             "Auto-link & sync",
                             value=state.hardcover_auto_sync,
-                            on_change=_on_hc_auto_sync_change,
+                            on_change=_bind_setting("hardcover_auto_sync", bool),
                         ).props("dense size=xs color=primary").classes("text-xs opacity-85")
 
                         ui.separator().classes("my-1 opacity-20")
@@ -2411,7 +2358,7 @@ async def reader_page() -> None:
                                 value=state.hf_token,
                                 password=True,
                                 password_toggle_button=True,
-                                on_change=_on_hf_token_change,
+                                on_change=_bind_setting("hf_token", _strip, _after_hf_token),
                             ).props("dense outlined").classes("flex-1 text-xs")
                             ui.button("Test", on_click=_test_hf_token).props(
                                 "flat dense no-caps size=sm"
@@ -2489,7 +2436,7 @@ async def reader_page() -> None:
         ui.separator().props("vertical").classes("h-4 opacity-25")
 
         voice_select = ui.select(
-            options=voices,
+            options=[state.voice],
             value=state.voice,
             on_change=on_voice_change,
         ).props("dense borderless options-dense").classes("w-28 text-xs")

@@ -1,4 +1,5 @@
 :root, [data-theme="light"] {
+  --font-mono: "JetBrains Mono", "Fira Code", "Liberation Mono", ui-monospace, monospace;
   --bg-page: #fafaf8;
   --bg-surface: #ffffff;
   --bg-sidebar: #f4f3ef;
@@ -452,7 +453,7 @@ html, body {
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 0.7rem;
   font-weight: 500;
   letter-spacing: 0.08em;
@@ -595,7 +596,7 @@ html, body {
 }
 
 .reader-canvas code {
-  font-family: "JetBrains Mono", "Fira Code", "Liberation Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 0.86em;
   background-color: var(--bg-pill);
   padding: 0.1em 0.35em;
@@ -610,7 +611,7 @@ html, body {
   padding: 0.95rem 1.1rem;
   margin: 1.1em 0 1.4em 0;
   overflow-x: auto;
-  font-family: "JetBrains Mono", "Fira Code", "Liberation Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 0.84em;
   line-height: 1.55;
   text-align: left !important;
@@ -650,29 +651,10 @@ html, body {
 .hl-fn  { color: #7dd3fc; }
 .hl-dec { color: #c4b5fd; }
 
-[data-theme="light"] .hl-str,
-[data-theme="sepia"] .hl-str,
-[data-theme="gruvbox-light"] .hl-str,
-[data-theme="catppuccin-latte"] .hl-str,
-[data-theme="solarized-light"] .hl-str { color: #15803d; }
-
-[data-theme="light"] .hl-num,
-[data-theme="sepia"] .hl-num,
-[data-theme="gruvbox-light"] .hl-num,
-[data-theme="catppuccin-latte"] .hl-num,
-[data-theme="solarized-light"] .hl-num { color: #be185d; }
-
-[data-theme="light"] .hl-fn,
-[data-theme="sepia"] .hl-fn,
-[data-theme="gruvbox-light"] .hl-fn,
-[data-theme="catppuccin-latte"] .hl-fn,
-[data-theme="solarized-light"] .hl-fn { color: #0369a1; }
-
-[data-theme="light"] .hl-dec,
-[data-theme="sepia"] .hl-dec,
-[data-theme="gruvbox-light"] .hl-dec,
-[data-theme="catppuccin-latte"] .hl-dec,
-[data-theme="solarized-light"] .hl-dec { color: #6d28d9; }
+:is([data-theme="light"], [data-theme="sepia"], [data-theme="gruvbox-light"], [data-theme="catppuccin-latte"], [data-theme="solarized-light"]) .hl-str { color: #15803d; }
+:is([data-theme="light"], [data-theme="sepia"], [data-theme="gruvbox-light"], [data-theme="catppuccin-latte"], [data-theme="solarized-light"]) .hl-num { color: #be185d; }
+:is([data-theme="light"], [data-theme="sepia"], [data-theme="gruvbox-light"], [data-theme="catppuccin-latte"], [data-theme="solarized-light"]) .hl-fn  { color: #0369a1; }
+:is([data-theme="light"], [data-theme="sepia"], [data-theme="gruvbox-light"], [data-theme="catppuccin-latte"], [data-theme="solarized-light"]) .hl-dec { color: #6d28d9; }
 
 .reader-canvas blockquote {
   background-color: var(--bg-pill);
@@ -719,7 +701,7 @@ html, body {
 }
 
 .reader-canvas kbd {
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 0.78em;
   padding: 0.1em 0.42em;
   border-radius: 5px;
@@ -906,7 +888,7 @@ body.is-resizing-sidebar * {
 }
 
 .chapter-expansion .q-item__label--caption {
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 0.68rem;
   color: var(--text-secondary) !important;
   opacity: 0.72;
@@ -953,7 +935,7 @@ body.is-resizing-sidebar * {
 }
 
 .page-jump-input .q-field__native {
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 0.82rem;
   font-weight: 700;
   text-align: center;
@@ -1029,7 +1011,7 @@ body.is-resizing-sidebar * {
 
 .toc-row-page {
   flex: 0 0 auto;
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 0.7rem;
   color: var(--text-secondary);
   opacity: 0.65;
@@ -1214,7 +1196,7 @@ body.is-resizing-sidebar * {
   border: 1px solid var(--border-subtle);
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
   font-size: 0.72rem;
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-family: var(--font-mono);
   line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
@@ -1535,7 +1517,7 @@ body.is-resizing-sidebar * {
 }
 
 .lookup-body code {
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 0.84em;
   background-color: var(--bg-pill);
   padding: 0.08em 0.3em;
@@ -1617,7 +1599,7 @@ body.is-resizing-sidebar * {
 }
 
 .pdf-preview-title {
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: 0.74rem;
   font-weight: 600;
   color: var(--text-secondary);
