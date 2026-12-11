@@ -16,15 +16,12 @@ from typing import Any
 
 import httpx
 
-from models import CACHE_ROOT
+from models import CACHE_BOOKS_DIR
 
 logger = logging.getLogger(__name__)
 
 HARDCOVER_GRAPHQL_URL = "https://api.hardcover.app/v1/graphql"
 DEFAULT_HARDCOVER_TOKEN = os.environ.get("MINREADER_HARDCOVER_TOKEN", "")
-_CACHE_BOOKS_DIR = Path(
-    os.environ.get("MINREADER_CACHE_DIR", str(CACHE_ROOT / "books"))
-)
 
 _hc_client: httpx.AsyncClient | None = None
 
@@ -34,6 +31,14 @@ def _get_hc_client() -> httpx.AsyncClient:
     if _hc_client is None or _hc_client.is_closed:
         _hc_client = httpx.AsyncClient(timeout=20.0)
     return _hc_client
+
+
+async def close_hc_client_async() -> None:
+    """Close the shared Hardcover HTTP client cleanly on shutdown."""
+    global _hc_client
+    if _hc_client is not None and not _hc_client.is_closed:
+        await _hc_client.aclose()
+    _hc_client = None
 
 
 def _clean_token(token: str) -> str:
@@ -95,7 +100,7 @@ class HardcoverBook:
 
 
 def _link_path(book_sha: str) -> Path:
-    return _CACHE_BOOKS_DIR / book_sha / "hardcover.json"
+    return CACHE_BOOKS_DIR / book_sha / "hardcover.json"
 
 
 def load_hardcover_link(book_sha: str) -> HardcoverBook | None:
@@ -123,10 +128,8 @@ def save_hardcover_link(book_sha: str, hc_book: HardcoverBook) -> None:
 def delete_hardcover_link(book_sha: str) -> None:
     if not book_sha:
         return
-    path = _link_path(book_sha)
     try:
-        if path.exists():
-            path.unlink()
+        _link_path(book_sha).unlink(missing_ok=True)
     except Exception:
         pass
 

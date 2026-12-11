@@ -372,6 +372,12 @@
       focusInput('.page-jump-input input');
     },
 
+    copyLookupBody() {
+      const el = document.querySelector('.lookup-body');
+      if (!el) return;
+      copyToClipboard((el.innerText || el.textContent || '').trim());
+    },
+
     async loadLocalFonts(silentOnly) {
       if (typeof window.queryLocalFonts !== 'function') {
         return { supported: false, families: [] };
@@ -425,7 +431,66 @@
     }, 150);
   }, { passive: true });
 
-  // Floating "Explain" pill for text selection lookup.
+  const COPY_ICON_SVG = '<svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+  const CHECK_ICON_SVG = '<svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+
+  function copyToClipboard(text) {
+    if (!text) return Promise.resolve(false);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return navigator.clipboard.writeText(text).then(() => true).catch(() => fallbackCopy(text));
+    }
+    return Promise.resolve(fallbackCopy(text));
+  }
+
+  function fallbackCopy(text) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function attachCopyButton(el) {
+    if (!el || el.dataset.copy === '1') return;
+    el.dataset.copy = '1';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'block-copy-btn';
+    btn.title = 'Copy';
+    btn.setAttribute('aria-label', 'Copy');
+    btn.innerHTML = COPY_ICON_SVG;
+    btn.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      let txt = '';
+      if (el.tagName === 'PRE') {
+        const codeEl = el.querySelector('code');
+        txt = (codeEl ? (codeEl.textContent || '') : (el.textContent || '')).replace(/^\n+|\n+$/g, '');
+      } else {
+        txt = (el.innerText || el.textContent || '').trim();
+      }
+      copyToClipboard(txt).then((ok) => {
+        if (!ok) return;
+        btn.classList.add('is-copied');
+        btn.innerHTML = CHECK_ICON_SVG;
+        setTimeout(() => {
+          btn.classList.remove('is-copied');
+          btn.innerHTML = COPY_ICON_SVG;
+        }, 1400);
+      });
+    });
+    el.appendChild(btn);
+  }
+
+  // Floating "Copy | Explain" pill for text selection.
   let explainBtn = null;
   let pendingLookup = null;
 
@@ -436,16 +501,32 @@
 
   function ensureExplainBtn() {
     if (explainBtn) return explainBtn;
-    explainBtn = document.createElement('button');
-    explainBtn.type = 'button';
-    explainBtn.className = 'selection-explain-btn';
-    explainBtn.textContent = '✦ Explain';
+    explainBtn = document.createElement('div');
+    explainBtn.className = 'selection-pill';
     explainBtn.style.display = 'none';
     explainBtn.addEventListener('mousedown', function(ev) {
       ev.preventDefault();
       ev.stopPropagation();
     });
-    explainBtn.addEventListener('click', function(ev) {
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'selection-pill-btn';
+    copyBtn.innerHTML = COPY_ICON_SVG + '<span>Copy</span>';
+    copyBtn.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const txt = pendingLookup ? pendingLookup.text : '';
+      copyToClipboard(txt);
+      hideExplainBtn();
+      try { window.getSelection().removeAllRanges(); } catch (e) {}
+    });
+
+    const expBtn = document.createElement('button');
+    expBtn.type = 'button';
+    expBtn.className = 'selection-pill-btn is-accent';
+    expBtn.textContent = '✦ Explain';
+    expBtn.addEventListener('click', function(ev) {
       ev.preventDefault();
       ev.stopPropagation();
       if (pendingLookup && typeof emitEvent === 'function') {
@@ -454,6 +535,9 @@
       hideExplainBtn();
       try { window.getSelection().removeAllRanges(); } catch (e) {}
     });
+
+    explainBtn.appendChild(copyBtn);
+    explainBtn.appendChild(expBtn);
     document.body.appendChild(explainBtn);
     return explainBtn;
   }
@@ -491,7 +575,8 @@
       pendingLookup = { text: text, context: getBlockContext(anchorEl) };
       const btn = ensureExplainBtn();
       btn.style.display = 'inline-flex';
-      const left = Math.max(12, Math.min(window.innerWidth - 110, rect.left + rect.width / 2 - 44));
+      const pillW = btn.offsetWidth || 148;
+      const left = Math.max(12, Math.min(window.innerWidth - pillW - 12, rect.left + rect.width / 2 - pillW / 2));
       const top = Math.max(60, rect.top - 38);
       btn.style.left = left + 'px';
       btn.style.top = top + 'px';
@@ -605,24 +690,17 @@
     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
-  const PLAIN_LANGS = new Set(['text', 'txt', 'plain', 'plaintext', 'output', 'console', 'log']);
+  const PLAIN_LANGS = new Set(['text', 'txt', 'plain', 'plaintext', 'output', 'log']);
+  const SHELL_PROMPT_LINE_RE = /^(\s*(?:>>>|\.\.\.|[A-Za-z]:\\[^>]*>|(?:~|\/)[^\s$]*\$|\$)\s+)(.*)$/;
   const LOOKS_LIKE_CODE_RE = /(?:^>>>\s|\b(?:def|class|import|from|function|const|let|var|return|SELECT|CREATE|struct|impl)\b|[{}();=<>]{2,}|[A-Za-z_]\w*\([^)]*\))/m;
 
-  function highlightCodeBlock(codeEl) {
-    if (!codeEl || codeEl.dataset.hl === '1') return;
-    codeEl.dataset.hl = '1';
-    const raw = codeEl.textContent || '';
-    if (!raw || raw.length > 20000) return;
-    const pre = codeEl.parentElement;
-    const lang = (pre && pre.getAttribute('data-lang') || '').toLowerCase();
-    if (lang && PLAIN_LANGS.has(lang)) return;
-    if (!lang && !LOOKS_LIKE_CODE_RE.test(raw)) return;
+  function highlightTokens(src) {
     let out = '';
     let last = 0;
     CODE_TOKEN_RE.lastIndex = 0;
     let m;
-    while ((m = CODE_TOKEN_RE.exec(raw)) !== null) {
-      if (m.index > last) out += escapeHtml(raw.slice(last, m.index));
+    while ((m = CODE_TOKEN_RE.exec(src)) !== null) {
+      if (m.index > last) out += escapeHtml(src.slice(last, m.index));
       const g = m.groups;
       let cls = 'hl-kw';
       if (g.cmt) cls = 'hl-cmt';
@@ -633,8 +711,37 @@
       out += '<span class="' + cls + '">' + escapeHtml(m[0]) + '</span>';
       last = m.index + m[0].length;
     }
-    if (last < raw.length) out += escapeHtml(raw.slice(last));
-    codeEl.innerHTML = out;
+    if (last < src.length) out += escapeHtml(src.slice(last));
+    return out;
+  }
+
+  function highlightCodeBlock(codeEl) {
+    if (!codeEl || codeEl.dataset.hl === '1') return;
+    codeEl.dataset.hl = '1';
+    const raw = codeEl.textContent || '';
+    if (!raw || raw.length > 20000) return;
+    const pre = codeEl.parentElement;
+    const lang = (pre && pre.getAttribute('data-lang') || '').toLowerCase();
+    if (lang && PLAIN_LANGS.has(lang)) return;
+
+    // Terminal / Python REPL sessions: style prompts + bold commands, keep output lines plain.
+    const lines = raw.split('\n');
+    const hasPrompts = lines.some((ln) => SHELL_PROMPT_LINE_RE.test(ln));
+    if (hasPrompts) {
+      codeEl.innerHTML = lines.map((ln) => {
+        const pm = SHELL_PROMPT_LINE_RE.exec(ln);
+        if (!pm) return escapeHtml(ln);
+        const promptStr = pm[1];
+        const cmdStr = pm[2];
+        const isPyRepl = promptStr.trimStart().startsWith('>>>') || promptStr.trimStart().startsWith('...');
+        const cmdHtml = isPyRepl ? highlightTokens(cmdStr) : escapeHtml(cmdStr);
+        return '<span class="hl-prompt">' + escapeHtml(promptStr) + '</span><span class="hl-cmd">' + cmdHtml + '</span>';
+      }).join('\n');
+      return;
+    }
+
+    if (!lang && !LOOKS_LIKE_CODE_RE.test(raw)) return;
+    codeEl.innerHTML = highlightTokens(raw);
   }
 
   function renderMathIn(root) {
@@ -669,6 +776,13 @@
     const codes = root.querySelectorAll('pre > code:not([data-hl="1"])');
     for (let i = 0; i < codes.length; i++) {
       highlightCodeBlock(codes[i]);
+    }
+    const copyTargets = root.querySelectorAll('pre:not([data-copy="1"]), blockquote:not([data-copy="1"])');
+    for (let i = 0; i < copyTargets.length; i++) {
+      attachCopyButton(copyTargets[i]);
+    }
+    if (root.matches && root.matches('pre:not([data-copy="1"]), blockquote:not([data-copy="1"])')) {
+      attachCopyButton(root);
     }
     renderMathIn(root);
   }
@@ -773,6 +887,10 @@
       return;
     }
     if (e.key === 'Escape') {
+      if (closeLightbox()) {
+        e.preventDefault();
+        return;
+      }
       hideExplainBtn();
       if (typeof emitEvent === 'function') emitEvent('close-lookup', {});
       if (document.documentElement.getAttribute('data-focus') === '1') {
@@ -824,27 +942,64 @@
     }
   });
 
+  // Click-to-zoom lightbox for book figures and original PDF preview images
+  let lightboxEl = null;
+  function closeLightbox() {
+    if (!lightboxEl) return false;
+    lightboxEl.remove();
+    lightboxEl = null;
+    return true;
+  }
+
+  document.addEventListener('click', function(e) {
+    const img = e.target && e.target.closest ? e.target.closest('.reader-figure img, .pdf-preview-img') : null;
+    if (!img || !img.src) return;
+    e.preventDefault();
+    closeLightbox();
+    const overlay = document.createElement('div');
+    overlay.className = 'reader-lightbox';
+    const big = document.createElement('img');
+    big.src = img.src;
+    big.alt = img.alt || '';
+    overlay.appendChild(big);
+    const fig = img.closest('figure');
+    const cap = fig ? fig.querySelector('figcaption') : null;
+    if (cap && cap.textContent && cap.textContent.trim()) {
+      const capEl = document.createElement('div');
+      capEl.className = 'reader-lightbox-caption';
+      capEl.textContent = cap.textContent.trim();
+      overlay.appendChild(capEl);
+    }
+    overlay.addEventListener('click', closeLightbox);
+    document.body.appendChild(overlay);
+    lightboxEl = overlay;
+  });
+
   // Drag-to-resize handle on the right edge of the sidebar (persists via sidebar-resize event)
   let resizeDrag = null;
-  function applySidebarWidth(drawerEl, pageContainer, hasPush, widthPx) {
-    if (drawerEl) drawerEl.style.width = widthPx + 'px';
-    if (hasPush && pageContainer) pageContainer.style.paddingLeft = widthPx + 'px';
+  function getSidebarContext(handle) {
+    const drawerEl = handle.closest('.q-drawer');
+    if (!drawerEl) return null;
+    const pageContainer = document.querySelector('.q-page-container');
+    const hasPush = Boolean(pageContainer && parseFloat(getComputedStyle(pageContainer).paddingLeft) > 0);
+    return { drawerEl, pageContainer, hasPush };
+  }
+
+  function applySidebarWidth(ctx, widthPx) {
+    if (ctx.drawerEl) ctx.drawerEl.style.width = widthPx + 'px';
+    if (ctx.hasPush && ctx.pageContainer) ctx.pageContainer.style.paddingLeft = widthPx + 'px';
   }
 
   document.addEventListener('pointerdown', function(e) {
     const handle = e.target && e.target.closest ? e.target.closest('.sidebar-resizer') : null;
     if (!handle) return;
-    const drawerEl = handle.closest('.q-drawer');
-    if (!drawerEl) return;
+    const ctx = getSidebarContext(handle);
+    if (!ctx) return;
     e.preventDefault();
-    const pageContainer = document.querySelector('.q-page-container');
-    const hasPush = Boolean(pageContainer && parseFloat(getComputedStyle(pageContainer).paddingLeft) > 0);
-    const startW = drawerEl.getBoundingClientRect().width;
+    const startW = ctx.drawerEl.getBoundingClientRect().width;
     resizeDrag = {
       handle,
-      drawerEl,
-      pageContainer,
-      hasPush,
+      ctx,
       startX: e.clientX,
       startW,
       currentW: Math.round(startW),
@@ -861,7 +1016,7 @@
     const maxW = Math.max(320, Math.round(window.innerWidth * 0.55));
     const nextW = Math.round(Math.max(200, Math.min(maxW, resizeDrag.startW + (e.clientX - resizeDrag.startX))));
     resizeDrag.currentW = nextW;
-    applySidebarWidth(resizeDrag.drawerEl, resizeDrag.pageContainer, resizeDrag.hasPush, nextW);
+    applySidebarWidth(resizeDrag.ctx, nextW);
   });
 
   function finishSidebarResize() {
@@ -878,10 +1033,9 @@
   document.addEventListener('dblclick', function(e) {
     const handle = e.target && e.target.closest ? e.target.closest('.sidebar-resizer') : null;
     if (!handle) return;
-    const drawerEl = handle.closest('.q-drawer');
-    const pageContainer = document.querySelector('.q-page-container');
-    const hasPush = Boolean(pageContainer && parseFloat(getComputedStyle(pageContainer).paddingLeft) > 0);
-    applySidebarWidth(drawerEl, pageContainer, hasPush, 320);
+    const ctx = getSidebarContext(handle);
+    if (!ctx) return;
+    applySidebarWidth(ctx, 320);
     if (typeof emitEvent === 'function') emitEvent('sidebar-resize', { width: 320 });
   });
 })();

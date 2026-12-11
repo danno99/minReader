@@ -268,10 +268,13 @@ class TTSEngine:
         chapter_id: int,
         sentence: Sentence,
         voice: str = DEFAULT_VOICE,
+        *,
+        _spoken_text: str | None = None,
+        _cache_key: str | None = None,
     ) -> SynthesizedSentence:
         """Synthesize a single sentence at 1.0x (speed is applied via browser playbackRate)."""
-        spoken_text = _prepare_spoken_text(sentence.text)
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text)
+        spoken_text = _spoken_text if _spoken_text is not None else _prepare_spoken_text(sentence.text)
+        key = _cache_key or make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -329,11 +332,14 @@ class TTSEngine:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             self._executor,
-            self.synthesize_sentence,
-            book_id,
-            chapter_id,
-            sentence,
-            voice,
+            lambda: self.synthesize_sentence(
+                book_id,
+                chapter_id,
+                sentence,
+                voice=voice,
+                _spoken_text=spoken_text,
+                _cache_key=key,
+            ),
         )
 
     def prefetch_sentence(
@@ -359,7 +365,14 @@ class TTSEngine:
             try:
                 if epoch != self._prefetch_epoch:
                     return
-                self.synthesize_sentence(book_id, chapter_id, sentence, voice=voice)
+                self.synthesize_sentence(
+                    book_id,
+                    chapter_id,
+                    sentence,
+                    voice=voice,
+                    _spoken_text=spoken_text,
+                    _cache_key=key,
+                )
             except Exception as exc:
                 logger.warning("Prefetch failed for sentence %s: %s", sentence.sentence_id, exc)
             finally:
@@ -367,3 +380,8 @@ class TTSEngine:
                     self._in_flight.discard(key)
 
         self._executor.submit(_worker)
+
+    def shutdown(self) -> None:
+        """Stop the TTS worker thread cleanly on application shutdown."""
+        self._prefetch_epoch += 1
+        self._executor.shutdown(wait=False, cancel_futures=True)

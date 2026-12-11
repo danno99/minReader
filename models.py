@@ -11,6 +11,9 @@ from typing import Any
 CACHE_ROOT = Path(
     os.environ.get("MINREADER_DATA_DIR", str(Path.home() / ".cache" / "minreader"))
 )
+CACHE_BOOKS_DIR = Path(
+    os.environ.get("MINREADER_CACHE_DIR", str(CACHE_ROOT / "books"))
+)
 
 
 @dataclass(slots=True)
@@ -202,7 +205,7 @@ class Book:
     source_format: str  # "pdf" or "epub"
     chapters: list[Chapter] = field(default_factory=list)
     media: dict[str, MediaItem] = field(default_factory=dict)
-    toc: list[tuple[int, str, int]] = field(default_factory=list)  # (level 1..3, title, 0-based page_idx)
+    toc: list[tuple[int, str, int]] = field(default_factory=list)  # (level 1..2, title, 0-based page_idx)
     pdf_bytes: bytes | None = None  # In-memory only; never written to cache
 
     def to_dict(self, media_dir: Path | None = None) -> dict[str, Any]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import heapq
 import html
 import json
 import logging
@@ -18,6 +19,7 @@ from nicegui import app, ui
 from hardcover import (
     DEFAULT_HARDCOVER_TOKEN,
     HardcoverBook,
+    close_hc_client_async,
     delete_hardcover_link,
     fetch_user_book_state_async,
     load_hardcover_link,
@@ -34,7 +36,8 @@ from parser import (
     DEFAULT_LLM_API_KEY,
     DEFAULT_LLM_MODEL,
     DEFAULT_LLM_URL,
-    book_source_pdf_path,
+    _close_cached_pdf_doc,
+    close_http_client_async,
     delete_cached_book,
     explain_selection_async,
     flush_pending_saves,
@@ -160,6 +163,18 @@ LIGHT_THEMES: frozenset[str] = frozenset(k for k, _lbl, is_dark, *_rest in THEME
 
 STATIC_DIR = Path(__file__).parent / "static"
 app.add_static_files("/static", str(STATIC_DIR))
+
+
+async def _on_app_shutdown() -> None:
+    """Flush pending cache writes and close shared HTTP/PDF/TTS resources cleanly."""
+    flush_pending_saves()
+    _close_cached_pdf_doc()
+    await close_http_client_async()
+    await close_hc_client_async()
+    tts_engine.shutdown()
+
+
+app.on_shutdown(_on_app_shutdown)
 
 
 @app.get("/api/health")
@@ -302,12 +317,6 @@ async def reader_page() -> None:
     )
 
     saved = _load_settings()
-    _legacy_widths = {
-        "56ch": "50cqi", "68ch": "66cqi", "84ch": "82cqi",
-        "58cqi": "50cqi", "72cqi": "66cqi", "86cqi": "82cqi", "96cqi": "98cqi",
-    }
-    if saved.get("max_width") in _legacy_widths:
-        saved["max_width"] = _legacy_widths[saved["max_width"]]
     state = ReaderState(**{k: saved[k] for k in _SETTING_KEYS if k in saved})
     state.sidebar_width = max(200, min(900, int(state.sidebar_width or 320)))
     if state.hf_token.strip():
@@ -717,7 +726,9 @@ async def reader_page() -> None:
                 llm_model=state.llm_model,
                 llm_api_key=state.llm_api_key,
             )
-            media_store.update(book.media)
+            for mid, item in book.media.items():
+                if mid not in media_store:
+                    media_store[mid] = item
             if state.book is book:
                 _refresh_toc_parsed_state(book, page_idx)
                 if state.continuous_scroll and 0 <= page_idx < len(book.chapters):
@@ -926,26 +937,26 @@ async def reader_page() -> None:
         if state.book.source_format == "pdf":
             parsed = sum(1 for c in state.book.chapters if c.is_parsed)
             active = [p + 1 for p in active_workers]
-            queued = [
-                p + 1
-                for p in sorted(pending_pages, key=_queue_priority_key)
-                if 0 <= p < total and not state.book.chapters[p].is_parsed
+            queued_unparsed = [
+                p for p in pending_pages if 0 <= p < total and not state.book.chapters[p].is_parsed
             ]
-            if active or queued:
+            queued_count = len(queued_unparsed)
+            queued = [p + 1 for p in heapq.nsmallest(20, queued_unparsed, key=_queue_priority_key)]
+            if active or queued_count:
                 chips: list[str] = []
                 if parse_paused and not active:
                     chips.append('<span class="queue-paused">Paused</span>')
                 for p in active:
                     chips.append(f'<span class="queue-chip is-active">{p}</span>')
-                if active and queued:
+                if active and queued_count:
                     chips.append('<span class="queue-flow">‹‹</span>')
                 max_queued = 4
                 for idx, p in enumerate(queued[:max_queued]):
                     if idx > 0:
                         chips.append('<span class="queue-sep">‹</span>')
                     chips.append(f'<span class="queue-chip q-pos-{idx}">{p}</span>')
-                if len(queued) > max_queued:
-                    chips.append(f'<span class="queue-more">+{len(queued) - max_queued}</span>')
+                if queued_count > max_queued:
+                    chips.append(f'<span class="queue-more">+{queued_count - max_queued}</span>')
                 pct = (parsed / total * 100.0) if total else 0.0
                 strip_html = (
                     f'{"".join(chips)}'
@@ -960,8 +971,8 @@ async def reader_page() -> None:
                 if active:
                     tip_lines.append("Processing now: " + ", ".join(f"Page {p}" for p in active))
                 if queued:
-                    tip_shown = " → ".join(f"Page {p}" for p in queued[:20])
-                    tip_extra = f" (+{len(queued) - 20} more)" if len(queued) > 20 else ""
+                    tip_shown = " → ".join(f"Page {p}" for p in queued)
+                    tip_extra = f" (+{queued_count - len(queued)} more)" if queued_count > len(queued) else ""
                     tip_lines.append(f"Up next: {tip_shown}{tip_extra}")
                 tip_lines.append(f"Progress: {parsed}/{total} pages parsed")
                 tip_text = "\n".join(tip_lines)
@@ -1043,7 +1054,7 @@ async def reader_page() -> None:
                     pass
                 break
 
-    def refresh_chapter_list() -> None:
+    def _clear_toc_state() -> None:
         nonlocal active_toc_el, active_toc_exp
         chapter_list_container.clear()
         toc_entries.clear()
@@ -1051,6 +1062,9 @@ async def reader_page() -> None:
         toc_group_expansions.clear()
         active_toc_el = None
         active_toc_exp = None
+
+    def refresh_chapter_list() -> None:
+        _clear_toc_state()
 
         total_pages = len(state.book.chapters)
         is_pdf = state.book.source_format == "pdf"
@@ -1085,18 +1099,12 @@ async def reader_page() -> None:
                 for idx, ch in enumerate(state.book.chapters):
                     _add_toc_row(ch.title, idx)
             elif state.book.toc:
-                # Build clean 2-level collapsible Table of Contents, deduplicating same-page sub-entries.
                 groups: list[tuple[str, int, list[tuple[str, int]]]] = []
                 for lvl, title, page_idx in state.book.toc:
-                    if lvl > 2:
-                        continue
                     if lvl == 1 or not groups:
                         groups.append((title, page_idx, []))
                     else:
-                        prev_children = groups[-1][2]
-                        if prev_children and prev_children[-1][1] == page_idx:
-                            continue
-                        prev_children.append((title, page_idx))
+                        groups[-1][2].append((title, page_idx))
 
                 for g_idx, (g_title, g_page, children) in enumerate(groups):
                     next_g_page = groups[g_idx + 1][1] if g_idx + 1 < len(groups) else total_pages
@@ -1119,17 +1127,13 @@ async def reader_page() -> None:
                             for c_title, c_page in children:
                                 _add_toc_row(c_title, c_page, show_page=True, extra_cls="toc-sub", parent_exp=exp)
             else:
-                # Fallback for PDFs without an embedded outline: one clean row per chapter/section group.
-                seen_groups: list[tuple[str, int, int]] = []
+                # PDFs without an embedded outline: one clean row per section group.
+                last_group: str | None = None
                 for idx, ch in enumerate(state.book.chapters):
                     g_title = ch.group_title or f"Page {idx + 1}"
-                    if not seen_groups or seen_groups[-1][0] != g_title:
-                        seen_groups.append((g_title, idx, idx))
-                    else:
-                        prev_t, prev_s, _ = seen_groups[-1]
-                        seen_groups[-1] = (prev_t, prev_s, idx)
-                for g_title, p_start, _p_end in seen_groups:
-                    _add_toc_row(g_title, p_start, show_page=True)
+                    if g_title != last_group:
+                        last_group = g_title
+                        _add_toc_row(g_title, idx, show_page=True)
 
         _set_active_chapter_button(state.chapter_idx)
         _update_pdf_preview_availability()
@@ -1151,12 +1155,7 @@ async def reader_page() -> None:
     pdf_preview_shown: tuple[str, int] | None = None
 
     def _has_source_pdf() -> bool:
-        return (
-            not in_library
-            and state.book.source_format == "pdf"
-            and bool(state.book.book_id)
-            and book_source_pdf_path(state.book.book_id).exists()
-        )
+        return not in_library and state.book.source_format == "pdf" and has_pdf_source(state.book)
 
     def _update_pdf_preview_availability() -> None:
         avail = _has_source_pdf()
@@ -1313,7 +1312,7 @@ async def reader_page() -> None:
                                     ui.element("div").classes("library-progress-fill").style(f"width: {pct:.1f}%;")
 
     def show_library() -> None:
-        nonlocal in_library, book_generation, active_toc_el, active_toc_exp, parse_paused
+        nonlocal in_library, book_generation, parse_paused
         book_generation += 1
         parse_paused = False
         _cancel_all_work()
@@ -1327,18 +1326,11 @@ async def reader_page() -> None:
         media_store.clear()
         canvas_html.set_content("")
         search_input.set_value("")
-        chapter_list_container.clear()
-        toc_entries.clear()
-        toc_rows_by_page.clear()
-        toc_group_expansions.clear()
-        active_toc_el = None
-        active_toc_exp = None
+        _clear_toc_state()
         page_jump_box.set_visibility(False)
         _set_reader_chrome(False)
         hc_btn.set_visibility(False)
-        header_queue_bar.set_visibility(False)
-        header_status_label.set_visibility(False)
-        header_queue_tooltip.set_visibility(False)
+        _update_header_status()
         book_title_label.set_text("Library")
         library_view.set_visibility(True)
         refresh_library_grid()
@@ -1435,7 +1427,6 @@ async def reader_page() -> None:
                 load_cached_book, state.book.book_id, state.target_language
             )
             if cached is not None:
-                cached.pdf_bytes = state.book.pdf_bytes
                 media_store.update(cached.media)
                 state.book = cached
             elif not has_pdf_source(state.book):
@@ -1585,11 +1576,13 @@ async def reader_page() -> None:
         for ch_idx, ch in enumerate(state.book.chapters):
             if not ch.is_parsed or not ch.sentences:
                 continue
-            label = f"{ch.group_title} · {ch.title}" if ch.group_title else ch.title
+            label: str | None = None
             for sent in ch.sentences:
                 if q_lower in sent.text.lower():
                     total_hits += 1
                     if len(hits) < max_shown:
+                        if label is None:
+                            label = f"{ch.group_title} · {ch.title}" if ch.group_title else ch.title
                         first_wid = sent.words[0].word_id if sent.words else 0
                         for w in sent.words:
                             if q_lower in w.text.lower():
@@ -1634,8 +1627,16 @@ async def reader_page() -> None:
         nonlocal lookup_generation
         lookup_generation += 1
         lookup_card.set_visibility(False)
-        if pdf_preview_open:
+
+    def on_escape_key(_e=None) -> None:
+        if lookup_card.visible:
+            on_close_lookup()
+        elif pdf_preview_open:
             _set_pdf_preview_open(False)
+
+    def _copy_lookup() -> None:
+        client.run_javascript("window.minReader.copyLookupBody();")
+        ui.notify("Copied explanation", type="positive", timeout=1500)
 
     async def on_lookup_request(e) -> None:
         nonlocal lookup_generation, lookup_inflight
@@ -2049,9 +2050,15 @@ async def reader_page() -> None:
     ui.on("open-search", on_open_search)
     ui.on("open-page-jump", on_open_page_jump)
     ui.on("lookup-request", on_lookup_request)
-    ui.on("close-lookup", on_close_lookup)
+    ui.on("close-lookup", on_escape_key)
     ui.on("toggle-pdf-preview", toggle_pdf_preview)
     ui.on("sidebar-resize", on_sidebar_resize)
+
+    def _on_client_disconnect() -> None:
+        _cancel_parse_tasks()
+        flush_pending_saves()
+
+    client.on_disconnect(_on_client_disconnect)
 
     # --- Layout: Header, Collapsible Sidebar, Reading Canvas, Floating Controls ---
     with ui.left_drawer(value=False, fixed=True).props(f"width={state.sidebar_width}").classes("reader-drawer p-0") as drawer:
@@ -2191,7 +2198,7 @@ async def reader_page() -> None:
             # Hardcover.app progress sync popover (visible when token is configured & a book is open)
             with ui.button(
                 icon="bookmark_border",
-                on_click=lambda: _refresh_hc_menu(),
+                on_click=_refresh_hc_menu,
             ).props("flat round dense size=sm").tooltip("Hardcover.app Sync") as hc_btn:
                 with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu"):
                     hc_menu_container = ui.column().classes("w-full gap-2")
@@ -2416,7 +2423,12 @@ async def reader_page() -> None:
     with ui.column().classes("lookup-card gap-2") as lookup_card:
         with ui.row().classes("w-full items-start justify-between no-wrap gap-2"):
             lookup_title = ui.label("").classes("lookup-query flex-1")
-            ui.button(icon="close", on_click=on_close_lookup).props("flat round dense size=xs")
+            with ui.row().classes("items-center gap-0.5 no-wrap"):
+                ui.button(
+                    icon="content_copy",
+                    on_click=_copy_lookup,
+                ).props("flat round dense size=xs").tooltip("Copy")
+                ui.button(icon="close", on_click=on_close_lookup).props("flat round dense size=xs")
         with ui.row().classes("items-center gap-2") as lookup_loading_row:
             ui.spinner(size="xs", color="primary")
             ui.label("Asking model…").classes("subtle-meta")

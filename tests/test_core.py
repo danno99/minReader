@@ -133,8 +133,10 @@ class TestCore(unittest.TestCase):
         md = (
             "Costs $100 and $200, while $x_1 + x_2$ is math.\n\n"
             "$$E = mc^2$$\n\n"
+            "`hello_world.py`\n\n"
             "```python\nprint('skip me')\n```\n\n"
             "> **Note:** Keep this clean.\n\n"
+            "> **Summary**\n>\n> Titled sidebar box.\n\n"
             "[[FIGURE]]\n\n"
             "*Figure 1. Architecture overview.*\n\n"
             "*On Windows*\n\n"
@@ -152,8 +154,11 @@ class TestCore(unittest.TestCase):
         self.assertFalse(any("mc^2" in t for t in texts))
         self.assertIn('<span class="w" id="w0-0">Costs</span>', ch.rendered_html)
         self.assertIn('data-lang="python"', ch.rendered_html)
+        self.assertIn('class="code-block-wrap"', ch.rendered_html)
+        self.assertIn('<div class="code-block-title">hello_world.py</div>', ch.rendered_html)
         self.assertIn('class="callout-note"', ch.rendered_html)
         self.assertIn('class="callout-exercise"', ch.rendered_html)
+        self.assertEqual(ch.rendered_html.count('class="callout-note"'), 2)
         self.assertIn("<figcaption>", ch.rendered_html)
         self.assertIn("<h4><em>", ch.rendered_html)
         self.assertIn('class="reader-math"', ch.rendered_html)
@@ -256,13 +261,15 @@ class TestCore(unittest.TestCase):
             texts,
             [
                 "4 WORKING WITH LISTS 49",
-                "Looping Through an Entire List — 49",
-                "A Closer Look at Looping — 50",
-                "Doing More Work Within a for Loop — 51",
-                "Avoiding Indentation Errors — 53",
+                "Looping Through an Entire List 49",
+                "A Closer Look at Looping 50",
+                "Doing More Work Within a for Loop 51",
+                "Avoiding Indentation Errors 53",
             ],
         )
-        self.assertIn("<ul>", ch.rendered_html)
+        self.assertIn('class="reader-toc"', ch.rendered_html)
+        self.assertIn('class="toc-leader"', ch.rendered_html)
+        self.assertIn('class="toc-page"', ch.rendered_html)
         self.assertNotIn(". . .", ch.rendered_html)
         self.assertIn('<span class="w" id="w0-5">Looping</span>', ch.rendered_html)
 
@@ -291,6 +298,24 @@ class TestCore(unittest.TestCase):
                 (2, "Next Section", 3),
                 (1, "Chapter 2", 6),
             ],
+        )
+
+    def test_strip_thinking_handles_closed_orphan_and_truncated_blocks(self) -> None:
+        self.assertEqual(
+            reader_parser._strip_thinking("<think>Thinking Process:\n1. Step</think>\n\n**Output** is the reply."),
+            "**Output** is the reply.",
+        )
+        self.assertEqual(
+            reader_parser._strip_thinking("Thinking Process:\n1. Analyze\n</think>\nFinal definition."),
+            "Final definition.",
+        )
+        self.assertEqual(
+            reader_parser._strip_thinking("<|channel>thought\nScratchpad<channel|>\nDirect answer."),
+            "Direct answer.",
+        )
+        self.assertEqual(
+            reader_parser._strip_thinking("Plain answer without tags."),
+            "Plain answer without tags.",
         )
 
 
