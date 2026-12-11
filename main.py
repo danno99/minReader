@@ -1348,8 +1348,8 @@ async def reader_page() -> None:
 
     def remove_cached_book(book_id: str, title: str) -> None:
         delete_cached_book(book_id)
-        refresh_library_grid()
         ui.notify(f"Removed “{title}” from cache", type="info")
+        refresh_library_grid()
 
     async def _open_book(book: Book, from_cache: bool, expected_gen: int) -> None:
         nonlocal parse_paused
@@ -1814,8 +1814,8 @@ async def reader_page() -> None:
         state.hardcover_book = hc_book
         save_hardcover_link(state.book.book_id, hc_book)
         _update_hc_visibility()
-        _refresh_hc_menu()
         ui.notify(f"Linked to “{hc_book.title}” on Hardcover", type="positive")
+        _refresh_hc_menu()
 
     def _unlink_hc_book() -> None:
         delete_hardcover_link(state.book.book_id)
