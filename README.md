@@ -5,6 +5,23 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** power
 - **EPUBs** work completely offline with zero external services.
 - **PDFs & "Explain This" lookups** connect to any OpenAI-compatible `/v1/chat/completions` endpoint (a local [**llama.cpp**](https://github.com/ggml-org/llama.cpp) server, `llama-server` router, Gemini, OpenRouter, Groq, etc.).
 
+![minReader reading view with 60fps word highlight, syntax-highlighted code, callout card, collapsible TOC, and Pocket TTS bar](docs/screenshot-reader.png)
+
+<details>
+<summary><strong>More screenshots: Side-by-Side Original PDF + Notes &amp; Bookshelf Library</strong></summary>
+
+<br>
+
+**Side-by-Side Original PDF Preview, Inline Notes & Minimized TTS Pill**
+
+![minReader side-by-side original PDF preview with bookmarks, highlights, inline notes, and minimized TTS pill](docs/screenshot-pdf-preview.png)
+
+**Bookshelf Library with Search, Filter & Sort**
+
+![minReader Library view with cover thumbnails, search, status filter, and progress bars](docs/screenshot-library.png)
+
+</details>
+
 ---
 
 ## Features
