@@ -1,0 +1,353 @@
+"""OpenAI-compatible multimodal LLM client for PDF page parsing, lookups, follow-ups, and chapter recaps."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import re
+
+import httpx
+import markdown2
+
+from config import DEFAULT_LANGUAGE, DEFAULT_LLM_API_KEY, DEFAULT_LLM_MODEL, DEFAULT_LLM_URL
+from structured_pages import INDEX_LLM_SYSTEM_PROMPT, TOC_LLM_SYSTEM_PROMPT
+
+_http_client: httpx.AsyncClient | None = None
+_NO_THINKING_KWARGS_ENDPOINTS: set[str] = set()
+
+_THINK_BLOCK_RE = re.compile(
+    r"<(?:think|thought)>.*?</(?:think|thought)>\s*|<\|channel>thought.*?<channel\|>\s*",
+    re.DOTALL | re.IGNORECASE,
+)
+_ORPHAN_THINK_END_RE = re.compile(r"^.*?(?:</(?:think|thought)>|<channel\|>)\s*", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<(?:think|thought)>.*$", re.DOTALL | re.IGNORECASE)
+
+_LOOKUP_SYSTEM_PROMPT = (
+    "You are a concise reading assistant. Output ONLY the final definition or explanation "
+    "in clean Markdown—never show reasoning steps, scratchpad notes, or a 'Thinking Process' section."
+)
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Return a shared httpx.AsyncClient so TCP/TLS connections are reused across parallel pages."""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=300.0,
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+    return _http_client
+
+
+async def close_http_client_async() -> None:
+    """Close the shared LLM HTTP client cleanly on shutdown."""
+    global _http_client
+    if _http_client is not None and not _http_client.is_closed:
+        await _http_client.aclose()
+    _http_client = None
+
+
+def _chat_completions_url(base_url: str) -> str:
+    """Resolve any OpenAI-compatible base URL (llama.cpp, Gemini, OpenRouter, Groq, etc.) to /chat/completions."""
+    url = base_url.strip().rstrip("/")
+    if url.endswith("/chat/completions"):
+        return url
+    if url.endswith("/v1") or url.endswith("/openai"):
+        return f"{url}/chat/completions"
+    return f"{url}/v1/chat/completions"
+
+
+def strip_thinking(content: str) -> str:
+    """Remove model reasoning blocks (closed, prompt-prefilled closing-only, or truncated)."""
+    text = _THINK_BLOCK_RE.sub("", content)
+    text = _ORPHAN_THINK_END_RE.sub("", text)
+    text = _UNCLOSED_THINK_RE.sub("", text)
+    return text.strip()
+
+
+async def post_chat_completion_async(
+    llm_url: str,
+    payload: dict,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    error_prefix: str = "LLM API request failed",
+) -> str:
+    """POST to /chat/completions with thinking disabled, caching fallback if a cloud API rejects extra kwargs."""
+    endpoint = _chat_completions_url(llm_url)
+    body = dict(payload)
+    if llm_model and llm_model.strip():
+        body["model"] = llm_model.strip()
+    headers = {"Authorization": f"Bearer {llm_api_key.strip()}"} if llm_api_key and llm_api_key.strip() else {}
+    client = _get_http_client()
+    try:
+        if endpoint in _NO_THINKING_KWARGS_ENDPOINTS:
+            resp = await client.post(endpoint, json=body, headers=headers)
+        else:
+            req_payload = {
+                **body,
+                "chat_template_kwargs": {"enable_thinking": False},
+                "thinking_budget_tokens": 0,
+            }
+            resp = await client.post(endpoint, json=req_payload, headers=headers)
+            if resp.status_code == 400:
+                resp = await client.post(endpoint, json=body, headers=headers)
+                if resp.is_success:
+                    _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
+        resp.raise_for_status()
+        data = resp.json()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        detail = str(exc) or type(exc).__name__
+        raise RuntimeError(f"{error_prefix} at {endpoint}: {detail}") from exc
+    content = str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
+    return strip_thinking(content)
+
+
+async def post_vision_completion_async(
+    page_jpg: bytes,
+    system_prompt: str,
+    user_text: str,
+    *,
+    llm_url: str = DEFAULT_LLM_URL,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    temperature: float = 0.1,
+    frequency_penalty: float | None = None,
+) -> str:
+    """Send a base64 JPEG page image with system/user prompts to an OpenAI-compatible vision API."""
+    b64_img = base64.b64encode(page_jpg).decode("ascii")
+    payload: dict = {
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+                ],
+            },
+        ],
+        "temperature": temperature,
+        "max_tokens": 4096,
+    }
+    if frequency_penalty is not None:
+        payload["frequency_penalty"] = frequency_penalty
+    return await post_chat_completion_async(llm_url, payload, llm_model=llm_model, llm_api_key=llm_api_key)
+
+
+async def llm_parse_page_async(
+    page_jpg: bytes,
+    llm_url: str = DEFAULT_LLM_URL,
+    target_language: str = DEFAULT_LANGUAGE,
+    num_images: int = 0,
+    img_hints: list[str] | None = None,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+) -> str:
+    """Send a rendered PDF page image to an OpenAI-compatible multimodal LLM and return Markdown."""
+    translate_clause = (
+        f"Translate prose naturally into {target_language} (keep code blocks verbatim)."
+        if target_language and target_language.lower() != "original"
+        else "Keep the text in its original language."
+    )
+    # Keep instructions in a static system message so llama-server reuses the KV prompt cache across pages.
+    system_prompt = (
+        "You convert document pages into clean, faithful Markdown in top-to-bottom reading order.\n"
+        "- Merge wrapped prose lines and de-hyphenate split words into smooth sentences.\n"
+        "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections, `####` for minor bold/italic subheadings like `On Windows`) for every heading—never leave headings as plain or italic paragraphs.\n"
+        "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), bullet/numbered lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callouts and shaded exercise/sidebar boxes (such as TRY IT YOURSELF—keep the heading and all its exercise items inside the `>` blockquote).\n"
+        "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks (with language name when obvious, e.g. ```python).\n"
+        "- Use LaTeX math ($...$ inline, $$...$$ display) for mathematical equations and formulas.\n"
+        "- Omit running page headers, footers (such as section names or roman/arabic page numbers in the top/bottom margin), and standalone page numbers.\n"
+        f"- {translate_clause}\n"
+        "- If the page is blank, output an empty string.\n"
+        "- Output ONLY the raw Markdown—no commentary, and do NOT wrap the whole page in a ```markdown fence."
+    )
+    if num_images > 0:
+        hint_clause = f" ({'; '.join(img_hints)})" if img_hints else ""
+        user_text = (
+            f"Convert this page to Markdown. This page has {num_images} embedded image(s)/screenshot(s){hint_clause}: "
+            "output a standalone line [[FIGURE]] at the exact spot where each image appears (even at the very top of the page), "
+            "followed by its italicized caption if present. Do not transcribe text inside screenshots."
+        )
+    else:
+        user_text = "Convert this page to Markdown."
+
+    return await post_vision_completion_async(
+        page_jpg,
+        system_prompt,
+        user_text,
+        llm_url=llm_url,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        temperature=0.1,
+        frequency_penalty=0.2,
+    )
+
+
+async def llm_parse_structured_page_async(
+    page_jpg: bytes,
+    page_kind: str,
+    llm_url: str = DEFAULT_LLM_URL,
+    target_language: str = DEFAULT_LANGUAGE,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+) -> str:
+    """Extract a scanned or translated TOC/Index page using dedicated strict pipe-delimited prompts."""
+    base_prompt = TOC_LLM_SYSTEM_PROMPT if page_kind == "toc" else INDEX_LLM_SYSTEM_PROMPT
+    if target_language and target_language.lower() != "original":
+        system_prompt = (
+            f"{base_prompt}\n"
+            f"- Translate titles/terms naturally into {target_language} while preserving page numbers verbatim."
+        )
+    else:
+        system_prompt = base_prompt
+    user_text = (
+        "Extract this Table of Contents page into strict pipe-delimited lines."
+        if page_kind == "toc"
+        else "Extract this Back-of-Book Index page into strict pipe-delimited lines."
+    )
+    return await post_vision_completion_async(
+        page_jpg,
+        system_prompt,
+        user_text,
+        llm_url=llm_url,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        temperature=0.0,
+    )
+
+
+async def _complete_markdown_chat(
+    messages: list[dict[str, str]],
+    *,
+    llm_url: str,
+    llm_model: str,
+    llm_api_key: str,
+    temperature: float,
+    max_tokens: int,
+    error_prefix: str,
+    empty_html: str,
+) -> tuple[str, str, list[dict[str, str]]]:
+    """Run a chat completion and return (rendered_html, raw_markdown, updated_history)."""
+    raw_md = await post_chat_completion_async(
+        llm_url,
+        {"messages": messages, "temperature": temperature, "max_tokens": max_tokens},
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        error_prefix=error_prefix,
+    )
+    if not raw_md:
+        return empty_html, "", messages
+    history = [*messages, {"role": "assistant", "content": raw_md}]
+    return markdown2.markdown(raw_md, extras=["fenced-code-blocks"]), raw_md, history
+
+
+def _lang_clause(target_language: str) -> str:
+    if target_language and target_language.lower() != "original":
+        return f" Respond in {target_language}."
+    return ""
+
+
+async def explain_selection_async(
+    selection: str,
+    context: str = "",
+    llm_url: str = DEFAULT_LLM_URL,
+    target_language: str = DEFAULT_LANGUAGE,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+) -> tuple[str, str, list[dict[str, str]]]:
+    """Ask the LLM to define a word or explain a passage. Returns (html, raw_md, conversation_messages)."""
+    sel = selection.strip()[:1200]
+    ctx = context.strip()[:1500]
+    lang = _lang_clause(target_language)
+    if len(sel.split()) <= 3:
+        instruction = f"Define the term `{sel}` briefly (1–3 sentences) as used in this context.{lang} Be direct and skip filler."
+    else:
+        instruction = (
+            "Explain the following selected passage or code snippet clearly and concisely "
+            f"(2–4 sentences, or short bullets if helpful) in the context of the book.{lang} "
+            "Be direct and skip filler."
+        )
+    user_msg = f"{instruction}\n\nSelected text:\n{sel}"
+    if ctx and ctx != sel:
+        user_msg += f"\n\nSurrounding context:\n{ctx}"
+    messages = [
+        {"role": "system", "content": _LOOKUP_SYSTEM_PROMPT},
+        {"role": "user", "content": user_msg},
+    ]
+    return await _complete_markdown_chat(
+        messages,
+        llm_url=llm_url,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        temperature=0.2,
+        max_tokens=2048,
+        error_prefix="Lookup failed",
+        empty_html="<p>No response returned.</p>",
+    )
+
+
+async def ask_lookup_followup_async(
+    history: list[dict[str, str]],
+    question: str,
+    *,
+    page_context: str = "",
+    llm_url: str = DEFAULT_LLM_URL,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+) -> tuple[str, str, list[dict[str, str]]]:
+    """Continue a lookup conversation with a user follow-up question."""
+    q = question.strip()[:1000]
+    if not q:
+        return "", "", history
+    msgs = list(history) if history else [{"role": "system", "content": _LOOKUP_SYSTEM_PROMPT}]
+    user_content = q
+    if page_context and len(msgs) <= 2:
+        user_content += f"\n\nCurrent page excerpt:\n{page_context.strip()[:2000]}"
+    msgs.append({"role": "user", "content": user_content})
+    return await _complete_markdown_chat(
+        msgs,
+        llm_url=llm_url,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        temperature=0.25,
+        max_tokens=2048,
+        error_prefix="Follow-up failed",
+        empty_html="<p>No response returned.</p>",
+    )
+
+
+async def summarize_chapter_async(
+    chapter_title: str,
+    chapter_text: str,
+    *,
+    llm_url: str = DEFAULT_LLM_URL,
+    target_language: str = DEFAULT_LANGUAGE,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+) -> tuple[str, str, list[dict[str, str]]]:
+    """Summarize the current chapter's parsed text into a crisp bullet recap with follow-up history."""
+    body = chapter_text.strip()[:12000]
+    if not body:
+        return "<p>No parsed text in this chapter yet.</p>", "", []
+    user_msg = (
+        f'Summarize the chapter "{chapter_title or "Current Chapter"}" into 4–6 concise, high-signal bullet points '
+        f"covering the key concepts, takeaways, and any essential terms or commands.{_lang_clause(target_language)} "
+        f"Be direct and skip filler.\n\nChapter text:\n{body}"
+    )
+    messages = [
+        {"role": "system", "content": _LOOKUP_SYSTEM_PROMPT},
+        {"role": "user", "content": user_msg},
+    ]
+    return await _complete_markdown_chat(
+        messages,
+        llm_url=llm_url,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        temperature=0.2,
+        max_tokens=1536,
+        error_prefix="Chapter recap failed",
+        empty_html="<p>No recap returned.</p>",
+    )

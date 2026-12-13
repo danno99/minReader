@@ -15,13 +15,13 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** power
 - **Code- & Math-Aware Narration:** Fenced code blocks, standalone code lines, and LaTeX math are rendered cleanly on screen while being **automatically skipped by TTS**, so technical books read naturally without narrating raw syntax.
 - **Inline Figures, Vector Diagrams, Lightbox Zoom & Captions:** Extracts both embedded raster images and vector PDF diagrams/charts (via PyMuPDF drawing clustering) with vertical position hints for accurate placement, styled `<figcaption>` captions, and click-to-zoom lightbox viewing, while skipping full-page backgrounds, shared unused XObjects, and chapter-opener prose frames.
 - **Side-by-Side Original PDF Preview:** Press `O` (or click the header PDF icon) to toggle the original PDF page right beside the converted text—never leaves your spot or opens a new tab, auto-syncs as you turn pages or scroll, supports **drag-to-resize** on its left edge (persisted automatically), and uses an in-memory LRU render cache.
-- **Unified Sidebar Table of Contents, Notes & Resizable Sidebar:** Automatically builds a clean 2-level sidebar TOC (and synced `CHAPTER · PAGE` dividers) by normalizing PDF outlines (unwrapping single-root books, merging split chapter numbers, dropping duplicate subtitles, and flattening 1-child accordions) and automatically falling back to printed Table of Contents pages when a PDF's outline is missing or noisy. Includes live muted/crisp parsed status, per-chapter progress counts, auto-scroll tracking, a **Notes** tab for saved bookmarks and highlights with **Markdown export**, and a drag-to-resize sidebar edge (persisted automatically).
+- **Unified Sidebar Table of Contents, Notes & Resizable Sidebar:** Automatically builds a clean 2-level sidebar TOC (and synced `CHAPTER · PAGE` dividers) by normalizing PDF outlines (unwrapping single-root books, merging split chapter numbers, dropping duplicate subtitles, and flattening 1-child accordions) and automatically falling back to printed Table of Contents pages when a PDF's outline is missing or noisy. Includes live muted/crisp parsed status, per-chapter progress counts, auto-scroll tracking, a one-click **✦ Recap** chapter summary button, a **Notes** tab for saved bookmarks and highlights (with inline personal comments and **Markdown export**), and a drag-to-resize sidebar edge (persisted automatically).
 - **Live Priority Queue:** Parses pages via a priority queue (`MINREADER_LLM_PARALLEL`, default `1`) centered on your current reading position, with a compact header queue pill (`● 25/226`) showing full queue details on hover and an integrated **Pause / Resume** toggle. Navigating to an unparsed page or running a lookup automatically preempts speculative background pages so urgent requests run immediately. Includes an optional **Background-parse full book** toggle.
-- **Local Dictionary, "Explain This" & Follow-Up Q&A:** Double-click any word, `Alt + Click`, or drag-select any phrase or code snippet (`Highlight | Copy | ✦ Explain`) for an instant context-aware definition or explanation, then ask follow-up questions directly inside the card using the current page as context.
-- **Highlights, Bookmarks & Copy Buttons:** Highlight passages in 4 colors (`amber`, `green`, `blue`, `pink`), press `B` to bookmark pages, export all notes to `.md`, and copy any code block, terminal command, callout box, or explanation in one click.
-- **In-Book Search:** Press `/` or `Ctrl+K` to search across all parsed pages/chapters with highlighted snippets and jump straight to any match.
+- **Local Dictionary, "Explain This", Chapter Recap & Follow-Up Q&A:** Double-click any word, `Alt + Click`, or drag-select any phrase or code snippet (`Highlight | Copy | ✦ Explain`) for an instant context-aware definition or explanation, or click **✦ Recap** in the sidebar to summarize the current chapter into 4–6 key bullets—then ask follow-up questions directly inside the card.
+- **Highlights, Personal Notes, Bookmarks, Copy Buttons & Book Export:** Highlight passages in 4 colors (`amber`, `green`, `blue`, `pink`), attach inline personal notes to any highlight, press `B` to bookmark pages, export reading notes to `.md`, export any parsed book to clean **Markdown (`.md`)** or reflowable **EPUB (`.epub`)** from the Settings menu, and copy any code block, terminal command, callout box, or explanation in one click.
+- **In-Book Search & Jump History:** Press `/` or `Ctrl+K` to search across all parsed pages/chapters with highlighted snippets and jump straight to any match. Non-adjacent jumps (TOC/Index clicks, sidebar jumps, search hits, bookmarks, page jumps) are tracked in a **Back / Forward jump history** (`Alt + ←` / `Alt + →`, plus subtle header arrows when history exists).
 - **Built-In + Zero-Shot Cloned Voices:** Ships with Pocket TTS's 8 built-in voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) plus instant voice cloning from any `.wav` / `.mp3` / `.flac` / `.ogg` / `.safetensors` prompt in `~/.cache/minreader/voices/`.
-- **Calm Reading UI & Bookshelf Library:** Opens on a visual **Library** landing page with automatic **Page-1 PDF / EPUB cover thumbnails**, local **resume-where-you-left-off** tracking, and one-click cache removal. Includes a 2px reading-progress hairline, an **always-on auto-hiding header** (reveals on top-edge hover or scroll-up), a **collapsible bottom TTS & page-jump bar** (collapses in place to a compact corner pill with live `p. N / Total`, press `P` to jump from anywhere), unified **`Aa` Appearance** popover (**Typography** + **20 color schemes**), **Continuous Scroll** or **Page** view (with full-height left/right tap zones), fluid **2-Page Spread**, and a keyboard shortcuts cheat sheet (`?`).
+- **Calm Reading UI & Bookshelf Library:** Opens on a visual **Library** landing page with automatic **Page-1 PDF / EPUB cover thumbnails**, instant **search, status filtering (`All | Reading | Finished`), and sorting (`Recent | Title | Progress`)**, local **resume-where-you-left-off** tracking, and one-click cache removal. Includes a 2px reading-progress hairline, an **always-on auto-hiding header** (reveals on top-edge hover or scroll-up), a **collapsible bottom TTS & page-jump bar** (collapses in place to a compact corner pill with live `p. N / Total`, press `P` to jump from anywhere), unified **`Aa` Appearance** popover (**Typography** + **20 color schemes**), **Continuous Scroll** or **Page** view (with full-height left/right tap zones), fluid **2-Page Spread**, and a keyboard shortcuts cheat sheet (`?`).
 - **Optional Hardcover.app Sync:** Auto-link books on open, auto-resume to your saved Hardcover page, and sync reading progress on pause, page/chapter advance, or manual **Sync Now** (zero API calls while scrolling).
 
 ---
@@ -147,6 +147,7 @@ find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
 | `←` / `→` | Step highlight & playback to previous / next word |
 | `Shift + ←` / `Shift + →` | Jump to previous / next sentence |
 | `[` / `]` | Previous / next page or chapter |
+| `Alt + ←` / `Alt + →` | Back / Forward jump history (after TOC, Index, search, or page jumps) |
 | `P` | Jump to a specific PDF page (type page number + `Enter`) |
 | `O` | Toggle side-by-side **Original PDF** page preview (drag left edge to resize) |
 | `B` | Bookmark / unbookmark current page or chapter |
@@ -197,9 +198,20 @@ All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\m
 
 ```text
 .
-├── main.py                  # NiceGUI web app, playback state, priority parse queue, settings, HTTP routes
-├── parser.py                # PDF (structured TOC/Index + multimodal LLM → Markdown + PyMuPDF images), EPUB, SHA-256 cache
-├── structured_pages.py      # Deterministic PDF TOC & 2-column Index classifier, geometry extractors, page-jump resolver & renderers
+├── main.py                  # Thin CLI entrypoint & NiceGUI runner
+├── config.py                # Theme/font/speed presets, ReaderState, and settings.json persistence
+├── routes.py                # Shared TTS/media singletons, FastAPI /api/* endpoints, and shutdown hook
+├── reader_ui/               # Modular class-based NiceGUI reader UI
+│   ├── session.py           # ReaderSession: TTS playback, chapter rendering, jump history, events, layout
+│   ├── parse_queue.py       # Priority PDF parse queue, preemption, and header status strip
+│   ├── library.py           # Library view, search/filter/sort, upload, and book open/close
+│   ├── annotations.py       # Sidebar TOC, in-book search, bookmarks, highlights, inline notes, exports
+│   └── panels.py            # Lookup/Recap card, Hardcover popover, PDF preview, Appearance & Settings
+├── parser.py                # PDF & EPUB ingestion, PyMuPDF image extraction, and Markdown/HTML word wrapping
+├── structured_pages.py      # Deterministic PDF TOC & 2-column Index classifier, geometry extractors & renderers
+├── storage.py               # SHA-256 disk cache, meta.json, covers, annotations, debounced saves & PDF render LRU
+├── llm.py                   # OpenAI-compatible async vision/chat client (parsing, lookups, follow-ups, chapter recap)
+├── exporter.py              # Markdown (.md) and reflowable EPUB (.epub) book & notes exporters
 ├── tts.py                   # Kyutai Pocket TTS wrapper, voice-state caching, word timings, in-memory LRU cache
 ├── hardcover.py             # Optional async Hardcover.app GraphQL client (linking & progress sync)
 ├── models.py                # Dataclasses & compact JSON serialization
@@ -207,7 +219,7 @@ All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\m
 │   ├── reader.css           # 20 color schemes, fluid Markdown & typography styles, tap zones & floating controls
 │   └── reader.js            # 60fps word highlight sync, O(log N) lazy scroll, auto-hide header, lookup triggers
 ├── tests/
-│   └── test_core.py         # Unit tests for serialization, chapter grouping, caching, Markdown spans, and TTS rules
+│   └── test_core.py         # Unit tests for models, parsing, caching, exports, LLM helpers, UI logic, and TTS rules
 ├── .github/workflows/
 │   └── test.yml             # GitHub Actions CI (ruff lint, syntax/unit tests, Docker build check)
 ├── Dockerfile               # Container image using uv layer caching

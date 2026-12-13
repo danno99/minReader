@@ -31,7 +31,7 @@ jobs:
       - name: Lint & syntax checks
         run: |
           .venv/bin/ruff check .
-          .venv/bin/python -m py_compile main.py parser.py tts.py models.py hardcover.py
+          .venv/bin/python -m py_compile config.py exporter.py hardcover.py llm.py main.py models.py parser.py routes.py storage.py structured_pages.py tts.py reader_ui/*.py tests/*.py
           node --check static/reader.js
 
       - name: Run unit tests

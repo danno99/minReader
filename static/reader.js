@@ -277,6 +277,17 @@
       } catch (e) {}
     },
 
+    downloadUrl(url) {
+      try {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = '';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } catch (e) {}
+    },
+
     checkVisibleUnparsed() {
       if (performance.now() < state.suppressObserverUntil) return;
       if (!state.sections || !state.sections.length) return;
@@ -1070,7 +1081,7 @@
     }
   }, { passive: true });
 
-  // Keyboard shortcuts: Space, ArrowLeft/Right, Shift+ArrowLeft/Right, [ / ], P, O, B, / or Ctrl+K, ?, Esc.
+  // Keyboard shortcuts: Space, ArrowLeft/Right, Shift+ArrowLeft/Right, Alt+ArrowLeft/Right, [ / ], P, O, B, / or Ctrl+K, ?, Esc.
   document.addEventListener('keydown', function(e) {
     const inLibrary = isInLibrary();
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -1107,6 +1118,12 @@
     if (e.code === 'Space') {
       e.preventDefault();
       emit('reader-key', { action: 'toggle' });
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'ArrowLeft') {
+      e.preventDefault();
+      emit('reader-key', { action: 'nav-back' });
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'ArrowRight') {
+      e.preventDefault();
+      emit('reader-key', { action: 'nav-forward' });
     } else if (e.code === 'ArrowRight') {
       e.preventDefault();
       emit('reader-key', { action: e.shiftKey ? 'next-sentence' : 'next-word' });

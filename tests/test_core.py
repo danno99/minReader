@@ -11,9 +11,15 @@ from unittest.mock import AsyncMock, patch
 import pymupdf
 from ebooklib import epub
 
+import config
+import exporter
+import llm
 import parser as reader_parser
+import storage
 import structured_pages
 from models import Book, Chapter, MediaItem, Sentence
+from reader_ui.annotations import highlight_snippet
+from reader_ui.library import compute_book_display, filter_and_sort_books
 from tts import _SPACED_DASH_RE, _prepare_spoken_text
 
 
@@ -110,7 +116,7 @@ class TestCore(unittest.TestCase):
             epub.write_epub(str(ep_path), eb)
             ep_bytes = ep_path.read_bytes()
 
-            with patch.object(reader_parser, "CACHE_BOOKS_DIR", cache_dir):
+            with patch.object(storage, "CACHE_BOOKS_DIR", cache_dir):
                 book1, cached1 = reader_parser.parse_book_bytes(ep_bytes, "sample.epub")
                 self.assertFalse(cached1)
                 self.assertTrue((cache_dir / book1.book_id / "original.json").exists())
@@ -192,9 +198,9 @@ class TestCore(unittest.TestCase):
                 media={media.media_id: media},
             )
 
-            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
-                orig_path = reader_parser.save_cached_book(book, target_language="Original")
-                en_path = reader_parser.save_cached_book(book, target_language="English")
+            with patch.object(storage, "CACHE_BOOKS_DIR", books_dir):
+                orig_path = storage.save_cached_book(book, target_language="Original")
+                en_path = storage.save_cached_book(book, target_language="English")
 
                 self.assertEqual(orig_path, books_dir / "sha256test" / "original.json")
                 self.assertEqual(en_path, books_dir / "sha256test" / "english.json")
@@ -202,7 +208,7 @@ class TestCore(unittest.TestCase):
                 # Book JSON should reference the external file, not embed base64 bytes.
                 self.assertNotIn("data_b64", orig_path.read_text(encoding="utf-8"))
 
-                loaded = reader_parser.load_cached_book("sha256test", target_language="English")
+                loaded = storage.load_cached_book("sha256test", target_language="English")
                 self.assertIsNotNone(loaded)
                 self.assertEqual(loaded.media[media.media_id].data, b"\x89PNG\r\n\x1a\nexternal-bytes")
 
@@ -216,21 +222,21 @@ class TestCore(unittest.TestCase):
             pdf_bytes = doc.tobytes()
             doc.close()
 
-            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+            with patch.object(storage, "CACHE_BOOKS_DIR", books_dir):
                 book, from_cache = reader_parser.parse_book_bytes(pdf_bytes, "test.pdf")
                 self.assertFalse(from_cache)
-                src_pdf = reader_parser.book_source_pdf_path(book.book_id)
+                src_pdf = storage.book_source_pdf_path(book.book_id)
                 self.assertTrue(src_pdf.exists())
                 self.assertTrue((books_dir / book.book_id / "meta.json").exists())
 
                 # Reopening partial PDF from cache keeps pdf_bytes out of RAM and reads source.pdf on demand.
-                reopened = reader_parser.load_cached_book(book.book_id)
+                reopened = storage.load_cached_book(book.book_id)
                 self.assertIsNotNone(reopened)
                 self.assertIsNone(reopened.pdf_bytes)
-                self.assertTrue(reader_parser.has_pdf_source(reopened))
+                self.assertTrue(storage.has_pdf_source(reopened))
 
                 # Library listing reports parsed progress cleanly.
-                listed = reader_parser.list_cached_books()
+                listed = storage.list_cached_books()
                 self.assertEqual(len(listed), 1)
                 self.assertEqual(listed[0]["parsed_chapters"], 0)
                 self.assertEqual(listed[0]["total_chapters"], 2)
@@ -238,16 +244,16 @@ class TestCore(unittest.TestCase):
                 # Even once 100% parsed, source.pdf is kept for original PDF side-by-side preview.
                 for ch in book.chapters:
                     ch.is_parsed = True
-                reader_parser.save_cached_book(book)
+                storage.save_cached_book(book)
                 self.assertTrue(src_pdf.exists())
-                self.assertIsNotNone(reader_parser.render_pdf_page_image(book.book_id, 0, dpi=72))
-                self.assertEqual(reader_parser.list_cached_books()[0]["parsed_chapters"], 2)
+                self.assertIsNotNone(storage.render_pdf_page_image(book.book_id, 0, dpi=72))
+                self.assertEqual(storage.list_cached_books()[0]["parsed_chapters"], 2)
 
                 # Deleting cancels pending debounced saves and removes the folder.
-                reader_parser.schedule_save_cached_book(book, delay=10.0)
-                reader_parser.delete_cached_book(book.book_id)
+                storage.schedule_save_cached_book(book, delay=10.0)
+                storage.delete_cached_book(book.book_id)
                 self.assertFalse((books_dir / book.book_id).exists())
-                self.assertEqual(reader_parser.list_cached_books(), [])
+                self.assertEqual(storage.list_cached_books(), [])
 
     def test_nested_list_word_wrapping(self) -> None:
         md = (
@@ -315,12 +321,12 @@ class TestCore(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             books_dir = pathlib.Path(tmpdir) / "books"
-            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+            with patch.object(storage, "CACHE_BOOKS_DIR", books_dir):
                 book, _ = reader_parser.parse_book_bytes(pdf_bytes, "toc_test.pdf")
                 book.chapters[1].group_title = "Table of Contents"
                 book.chapters[2].group_title = "Table of Contents"
-                with patch.object(reader_parser, "_llm_parse_page_async", new_callable=AsyncMock) as mock_prose, patch.object(
-                    reader_parser, "_llm_parse_structured_page_async", new_callable=AsyncMock
+                with patch.object(reader_parser, "llm_parse_page_async", new_callable=AsyncMock) as mock_prose, patch.object(
+                    reader_parser, "llm_parse_structured_page_async", new_callable=AsyncMock
                 ) as mock_struct:
                     ch = asyncio.run(reader_parser.parse_pdf_page_async(book, 1))
                     ch_cont = asyncio.run(reader_parser.parse_pdf_page_async(book, 2))
@@ -347,7 +353,7 @@ class TestCore(unittest.TestCase):
                 # Italic row preserved & footer omitted
                 self.assertIn("is-italic", ch.rendered_html)
                 self.assertNotIn(">ii<", ch.rendered_html)
-                reader_parser.delete_cached_book(book.book_id)
+                storage.delete_cached_book(book.book_id)
 
     def test_structured_index_extraction_two_column_and_jumps(self) -> None:
         doc = pymupdf.open()
@@ -391,11 +397,11 @@ class TestCore(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             books_dir = pathlib.Path(tmpdir) / "books"
-            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+            with patch.object(storage, "CACHE_BOOKS_DIR", books_dir):
                 book, _ = reader_parser.parse_book_bytes(pdf_bytes, "idx_test.pdf")
                 book.chapters[16].group_title = "Index"
-                with patch.object(reader_parser, "_llm_parse_page_async", new_callable=AsyncMock) as mock_prose, patch.object(
-                    reader_parser, "_llm_parse_structured_page_async", new_callable=AsyncMock
+                with patch.object(reader_parser, "llm_parse_page_async", new_callable=AsyncMock) as mock_prose, patch.object(
+                    reader_parser, "llm_parse_structured_page_async", new_callable=AsyncMock
                 ) as mock_struct:
                     ch = asyncio.run(reader_parser.parse_pdf_page_async(book, 16))
                     mock_prose.assert_not_called()
@@ -416,7 +422,7 @@ class TestCore(unittest.TestCase):
                 # Printed page 1 -> PDF page 3 (pdf_idx 2), range 3-5 -> PDF pages 5–7 (pdf_idx 4)
                 self.assertIn('class="idx-page-link" data-jump-page="2" title="Jump to PDF page 3">3</a>', ch.rendered_html)
                 self.assertIn('class="idx-page-link" data-jump-page="4" title="Jump to PDF page 5">5–7</a>', ch.rendered_html)
-                reader_parser.delete_cached_book(book.book_id)
+                storage.delete_cached_book(book.book_id)
 
     def test_prose_page_and_scanned_fallback_parsers(self) -> None:
         doc = pymupdf.open()
@@ -450,18 +456,18 @@ class TestCore(unittest.TestCase):
         # End-to-end check: blank verso page under "Table of Contents" makes 0 LLM calls
         with tempfile.TemporaryDirectory() as tmpdir:
             books_dir = pathlib.Path(tmpdir) / "books"
-            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+            with patch.object(storage, "CACHE_BOOKS_DIR", books_dir):
                 book, _ = reader_parser.parse_book_bytes(pdf_bytes, "blank_verso.pdf")
                 book.chapters[1].group_title = "Table of Contents"
-                with patch.object(reader_parser, "_llm_parse_page_async", new_callable=AsyncMock) as mock_prose, patch.object(
-                    reader_parser, "_llm_parse_structured_page_async", new_callable=AsyncMock
+                with patch.object(reader_parser, "llm_parse_page_async", new_callable=AsyncMock) as mock_prose, patch.object(
+                    reader_parser, "llm_parse_structured_page_async", new_callable=AsyncMock
                 ) as mock_struct:
                     ch_blank = asyncio.run(reader_parser.parse_pdf_page_async(book, 1))
                     mock_prose.assert_not_called()
                     mock_struct.assert_not_called()
                 self.assertTrue(ch_blank.is_parsed)
                 self.assertEqual(ch_blank.sentences, [])
-                reader_parser.delete_cached_book(book.book_id)
+                storage.delete_cached_book(book.book_id)
 
     def test_tracked_toc_heading_strict_roman_and_index_alignment(self) -> None:
         # Strict Roman validation rejects non-numerals like "IL" and empty strings
@@ -672,19 +678,19 @@ class TestCore(unittest.TestCase):
 
     def test_strip_thinking_handles_closed_orphan_and_truncated_blocks(self) -> None:
         self.assertEqual(
-            reader_parser._strip_thinking("<think>Thinking Process:\n1. Step</think>\n\n**Output** is the reply."),
+            llm.strip_thinking("<think>Thinking Process:\n1. Step</think>\n\n**Output** is the reply."),
             "**Output** is the reply.",
         )
         self.assertEqual(
-            reader_parser._strip_thinking("Thinking Process:\n1. Analyze\n</think>\nFinal definition."),
+            llm.strip_thinking("Thinking Process:\n1. Analyze\n</think>\nFinal definition."),
             "Final definition.",
         )
         self.assertEqual(
-            reader_parser._strip_thinking("<|channel>thought\nScratchpad<channel|>\nDirect answer."),
+            llm.strip_thinking("<|channel>thought\nScratchpad<channel|>\nDirect answer."),
             "Direct answer.",
         )
         self.assertEqual(
-            reader_parser._strip_thinking("Plain answer without tags."),
+            llm.strip_thinking("Plain answer without tags."),
             "Plain answer without tags.",
         )
 
@@ -698,21 +704,18 @@ class TestCore(unittest.TestCase):
             pdf_bytes = doc.tobytes()
             doc.close()
 
-            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+            with patch.object(storage, "CACHE_BOOKS_DIR", books_dir):
                 book, from_cache = reader_parser.parse_book_bytes(pdf_bytes, "guide.pdf")
                 self.assertFalse(from_cache)
-                # Page-1 cover thumbnail is automatically persisted and advertised in library listing.
-                self.assertTrue(reader_parser.book_cover_path(book.book_id).exists())
-                listed = reader_parser.list_cached_books()
+                self.assertTrue(storage.book_cover_path(book.book_id).exists())
+                listed = storage.list_cached_books()
                 self.assertTrue(listed[0].get("local_cover"))
 
-                # Saved reading position persists even after background page cache writes.
-                reader_parser.save_reading_position(book.book_id, 2, 4)
-                self.assertEqual(reader_parser.load_reading_position(book.book_id), (2, 4))
-                reader_parser.save_cached_book(book)
-                self.assertEqual(reader_parser.load_reading_position(book.book_id), (2, 4))
+                storage.save_reading_position(book.book_id, 2, 4)
+                self.assertEqual(storage.load_reading_position(book.book_id), (2, 4))
+                storage.save_cached_book(book)
+                self.assertEqual(storage.load_reading_position(book.book_id), (2, 4))
 
-                # Bookmarks and highlights round-trip and export cleanly to Markdown.
                 notes = {
                     "bookmarks": [{"chapter_idx": 1, "label": "Chapter 1 · Page 2"}],
                     "highlights": [
@@ -724,17 +727,126 @@ class TestCore(unittest.TestCase):
                             "label": "Chapter 1 · Page 3",
                             "text": "Important takeaway line.",
                             "color": "amber",
+                            "note": "Revisit this formula before chapter 4.",
                         }
                     ],
                 }
-                reader_parser.save_annotations(book.book_id, notes)
-                loaded = reader_parser.load_annotations(book.book_id)
+                storage.save_annotations(book.book_id, notes)
+                loaded = storage.load_annotations(book.book_id)
                 self.assertEqual(len(loaded["bookmarks"]), 1)
                 self.assertEqual(len(loaded["highlights"]), 1)
-                md = reader_parser.export_annotations_markdown("Guide", loaded)
+                self.assertEqual(loaded["highlights"][0]["note"], "Revisit this formula before chapter 4.")
+                md = exporter.export_annotations_markdown("Guide", loaded)
                 self.assertIn("# Guide", md)
                 self.assertIn("- Chapter 1 · Page 2", md)
                 self.assertIn("> Important takeaway line.", md)
+                self.assertIn("Revisit this formula before chapter 4.", md)
+
+    def test_export_book_markdown_and_epub_roundtrip(self) -> None:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False)
+        pix.clear_with(180)
+        png_bytes = pix.tobytes("png")
+        media = MediaItem(media_id="exp-fig1", mime_type="image/png", data=png_bytes)
+
+        md_p1 = (
+            "## Overview\n\n"
+            "This paragraph has **bold**, *italic*, and `inline_code` plus $x^2 + 1$.\n\n"
+            "`demo.py`\n\n"
+            "```python\ndef greet(name):\n    return f'Hi {name}'\n```\n\n"
+            "> **Note:** Keep exports clean.\n\n"
+            "- First bullet\n"
+            "- Second bullet\n\n"
+            "| Key | Value |\n"
+            "| --- | --- |\n"
+            "| mode | fast |\n\n"
+            "[[FIGURE]]\n\n"
+            "*Figure 1. Export diagram.*"
+        )
+        ch0 = reader_parser._build_chapter_from_markdown(0, "Page 1", md_p1, [("image", "exp-fig1")])
+        ch0.group_title = "Chapter 1: Intro"
+        ch1 = reader_parser._build_chapter_from_markdown(1, "Page 2", "Second page continuation.", [])
+        ch1.group_title = "Chapter 1: Intro"
+        ch2 = Chapter(chapter_id=2, title="Page 3", is_parsed=False, group_title="Chapter 2: Unparsed")
+
+        book = Book(
+            book_id="export123456",
+            title="Exportable Guide",
+            source_format="pdf",
+            chapters=[ch0, ch1, ch2],
+            media={"exp-fig1": media},
+        )
+
+        md_out = exporter.export_book_markdown(book)
+        self.assertIn("# Exportable Guide", md_out)
+        self.assertIn("## Chapter 1: Intro", md_out)
+        self.assertIn("**bold**", md_out)
+        self.assertIn("*italic*", md_out)
+        self.assertIn("`inline_code`", md_out)
+        self.assertIn("`demo.py`", md_out)
+        self.assertIn("```python\ndef greet(name):\n    return f'Hi {name}'\n```", md_out)
+        self.assertIn("> **Note:** Keep exports clean.", md_out)
+        self.assertIn("- First bullet", md_out)
+        self.assertIn("| Key | Value |", md_out)
+        self.assertIn("*Figure 1. Export diagram.*", md_out)
+        self.assertIn("Second page continuation.", md_out)
+        self.assertNotIn("Chapter 2: Unparsed", md_out)
+        self.assertNotIn('class="w"', md_out)
+
+        epub_bytes = exporter.export_book_epub(book)
+        self.assertTrue(epub_bytes.startswith(b"PK\x03\x04"))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = pathlib.Path(tmpdir) / "exported.epub"
+            out_path.write_bytes(epub_bytes)
+            with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir) / "books"):
+                reparsed = reader_parser.parse_epub(out_path)
+        self.assertEqual(reparsed.title, "Exportable Guide")
+        self.assertEqual(len(reparsed.chapters), 1)
+        self.assertEqual(reparsed.chapters[0].title, "Chapter 1: Intro")
+        self.assertTrue(any("Second page continuation." in s.text for s in reparsed.chapters[0].sentences))
+        self.assertEqual(len(reparsed.media), 1)
+
+    def test_summarize_chapter_async(self) -> None:
+        with patch.object(llm, "post_chat_completion_async", new_callable=AsyncMock) as mock_chat:
+            ans_html, raw_md, hist = asyncio.run(llm.summarize_chapter_async("Empty Chapter", "   "))
+            mock_chat.assert_not_called()
+            self.assertEqual(raw_md, "")
+            self.assertEqual(hist, [])
+            self.assertIn("No parsed text", ans_html)
+
+        canned = "- **Agents** plan and invoke tools.\n- **Memory** persists across turns."
+        with patch.object(llm, "post_chat_completion_async", new_callable=AsyncMock, return_value=canned) as mock_chat:
+            ans_html, raw_md, hist = asyncio.run(
+                llm.summarize_chapter_async("Chapter 1: Agents", "Agents plan actions and maintain state.")
+            )
+            mock_chat.assert_awaited_once()
+            self.assertEqual(raw_md, canned)
+            self.assertIn("<li>", ans_html)
+            self.assertIn("<strong>Agents</strong>", ans_html)
+            self.assertEqual([m["role"] for m in hist], ["system", "user", "assistant"])
+            self.assertIn("Chapter 1: Agents", hist[1]["content"])
+
+    def test_library_filter_sort_and_ui_helpers(self) -> None:
+        books = [
+            {"book_id": "a", "title": "Zebra Guide", "source_format": "pdf", "total_chapters": 100, "parsed_chapters": 50, "last_chapter_idx": 49, "updated_at": 100.0},
+            {"book_id": "b", "title": "Alpha Manual", "source_format": "epub", "total_chapters": 10, "parsed_chapters": 10, "hc_status_id": 3, "updated_at": 50.0},
+            {"book_id": "c", "title": "Beta Primer", "authors": "Ada Lovelace", "source_format": "pdf", "total_chapters": 20, "parsed_chapters": 0, "last_chapter_idx": 0, "updated_at": 200.0},
+        ]
+        self.assertEqual(compute_book_display(books[0])[5], "reading")
+        self.assertEqual(compute_book_display(books[1])[5], "finished")
+        self.assertEqual(compute_book_display(books[2])[5], "unread")
+
+        by_title = [m["book_id"] for m, _ in filter_and_sort_books(books, sort_by="title")]
+        self.assertEqual(by_title, ["b", "c", "a"])
+        by_progress = [m["book_id"] for m, _ in filter_and_sort_books(books, sort_by="progress")]
+        self.assertEqual(by_progress, ["b", "a", "c"])
+        only_reading = [m["book_id"] for m, _ in filter_and_sort_books(books, status_filter="reading")]
+        self.assertEqual(only_reading, ["a"])
+        by_author = [m["book_id"] for m, _ in filter_and_sort_books(books, query="lovelace")]
+        self.assertEqual(by_author, ["c"])
+
+        self.assertIn("<mark>Python</mark>", highlight_snippet("Learning Python today!", "python"))
+        self.assertEqual(config.safe_filename_slug("Café: Python 3!", ascii_only=True), "Caf_Python_3")
+        self.assertEqual(config.safe_filename_slug("!!!", fallback="book"), "book")
 
 
 if __name__ == "__main__":

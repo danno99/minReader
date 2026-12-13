@@ -1,45 +1,51 @@
-"""Document parser: PDF via OpenAI-compatible multimodal LLM API + PyMuPDF images, EPUB via ebooklib.
-
-Includes SHA-256 parsed-book caching in ~/.cache/minreader/books/{sha256}/
-and chapter grouping for both EPUB and PDF.
-"""
+"""Document parser: PDF (deterministic TOC/Index + multimodal LLM + PyMuPDF images) and EPUB (ebooklib)."""
 
 from __future__ import annotations
 
 import asyncio
-import atexit
-import base64
 import hashlib
 import html
-import json
 import mimetypes
 import os
 import posixpath
 import re
-import shutil
 import tempfile
-import threading
-import time
-from collections import OrderedDict
 from pathlib import Path
 
 import ebooklib
-import httpx
 import markdown2
 import pymupdf
 from bs4 import BeautifulSoup, NavigableString
 from ebooklib import epub
 
-from models import CACHE_BOOKS_DIR, Book, Chapter, MediaItem, Sentence
+from config import (
+    DEFAULT_LANGUAGE,
+    DEFAULT_LLM_API_KEY,
+    DEFAULT_LLM_MODEL,
+    DEFAULT_LLM_URL,
+    PDF_RENDER_DPI,
+    chapter_divider_label,
+)
+from llm import llm_parse_page_async, llm_parse_structured_page_async
+from models import Book, Chapter, MediaItem, Sentence
+from storage import (
+    atomic_write_bytes,
+    book_source_pdf_path,
+    cache_write_lock,
+    get_cached_pdf_doc,
+    get_page_lock,
+    load_cached_book,
+    pdf_doc_lock,
+    save_cached_book,
+    save_cover_from_image_bytes,
+    schedule_save_cached_book,
+)
 from structured_pages import (
-    INDEX_LLM_SYSTEM_PROMPT,
-    TOC_LLM_SYSTEM_PROMPT,
     PageResolver,
     build_page_resolver,
     build_sidebar_toc,
     classify_pdf_page,
     collect_page_spans,
-    evict_page_resolver,
     extract_index_from_pdf_page,
     extract_toc_from_pdf_page,
     parse_index_llm_output,
@@ -47,423 +53,6 @@ from structured_pages import (
     render_index_chapter,
     render_toc_chapter,
 )
-
-DEFAULT_LLM_URL = os.environ.get("MINREADER_LLM_URL", "http://localhost:8080")
-DEFAULT_LLM_MODEL = os.environ.get("MINREADER_LLM_MODEL", "")
-DEFAULT_LLM_API_KEY = os.environ.get("MINREADER_LLM_API_KEY", "")
-DEFAULT_LANGUAGE = "Original"
-PDF_RENDER_DPI = max(72, int(os.environ.get("MINREADER_PDF_DPI", "144")))
-
-_page_locks: dict[tuple[str, int], asyncio.Lock] = {}
-_cache_write_lock = threading.Lock()
-_preview_cache_lock = threading.Lock()
-_preview_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
-_PREVIEW_CACHE_MAX = 32
-_pdf_doc_lock = threading.Lock()
-_pdf_doc_cache: tuple[str, pymupdf.Document] | None = None
-_http_client: httpx.AsyncClient | None = None
-
-
-def _get_cached_pdf_doc(book_id: str, pdf_bytes: bytes | None = None) -> pymupdf.Document | None:
-    """Return a cached PyMuPDF Document handle (caller must hold _pdf_doc_lock)."""
-    global _pdf_doc_cache
-    if _pdf_doc_cache is not None and _pdf_doc_cache[0] == book_id:
-        return _pdf_doc_cache[1]
-    src_pdf = book_source_pdf_path(book_id)
-    if src_pdf.exists():
-        doc = pymupdf.open(str(src_pdf))
-    elif pdf_bytes:
-        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-    else:
-        return None
-    if _pdf_doc_cache is not None:
-        try:
-            _pdf_doc_cache[1].close()
-        except Exception:
-            pass
-    _pdf_doc_cache = (book_id, doc)
-    return doc
-
-
-def _close_cached_pdf_doc(book_id: str | None = None) -> None:
-    global _pdf_doc_cache
-    with _pdf_doc_lock:
-        if _pdf_doc_cache is not None and (book_id is None or _pdf_doc_cache[0] == book_id):
-            try:
-                _pdf_doc_cache[1].close()
-            except Exception:
-                pass
-            _pdf_doc_cache = None
-    evict_page_resolver(book_id)
-
-
-atexit.register(_close_cached_pdf_doc)
-
-
-def _get_http_client() -> httpx.AsyncClient:
-    """Return a shared httpx.AsyncClient so TCP/TLS connections are reused across parallel pages."""
-    global _http_client
-    if _http_client is None or _http_client.is_closed:
-        _http_client = httpx.AsyncClient(
-            timeout=300.0,
-            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
-        )
-    return _http_client
-
-
-async def close_http_client_async() -> None:
-    """Close the shared LLM HTTP client cleanly on shutdown."""
-    global _http_client
-    if _http_client is not None and not _http_client.is_closed:
-        await _http_client.aclose()
-    _http_client = None
-
-
-def _get_page_lock(book_id: str, page_idx: int) -> asyncio.Lock:
-    key = (book_id, page_idx)
-    lock = _page_locks.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _page_locks[key] = lock
-    return lock
-
-
-_LANG_SLUG_RE = re.compile(r"[^a-z0-9]+")
-
-
-def _lang_slug(target_language: str) -> str:
-    slug = _LANG_SLUG_RE.sub("_", (target_language or DEFAULT_LANGUAGE).strip().lower()).strip("_")
-    return slug or "original"
-
-
-def book_cache_dir(sha256_hex: str) -> Path:
-    return CACHE_BOOKS_DIR / sha256_hex
-
-
-def book_media_dir(sha256_hex: str) -> Path:
-    return book_cache_dir(sha256_hex) / "media"
-
-
-def book_cache_path(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Path:
-    return book_cache_dir(sha256_hex) / f"{_lang_slug(target_language)}.json"
-
-
-def book_source_pdf_path(sha256_hex: str) -> Path:
-    return book_cache_dir(sha256_hex) / "source.pdf"
-
-
-def book_cover_path(sha256_hex: str) -> Path:
-    return book_cache_dir(sha256_hex) / "cover.jpg"
-
-
-def book_annotations_path(sha256_hex: str) -> Path:
-    return book_cache_dir(sha256_hex) / "annotations.json"
-
-
-def _save_cover_from_image_bytes(sha256_hex: str, img_bytes: bytes, filetype: str) -> None:
-    """Save a crisp <= 280px wide JPEG thumbnail to cover.jpg (ignores errors on corrupt images)."""
-    if not img_bytes or not _is_safe_book_id(sha256_hex):
-        return
-    try:
-        doc = pymupdf.open(stream=img_bytes, filetype=filetype)
-        try:
-            if len(doc) == 0:
-                return
-            page = doc[0]
-            scale = min(1.0, 280.0 / max(1.0, page.rect.width))
-            jpg = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).tobytes("jpeg", jpg_quality=82)
-            _atomic_write_bytes(book_cover_path(sha256_hex), jpg)
-        finally:
-            doc.close()
-    except Exception:
-        pass
-
-
-def has_pdf_source(book: Book) -> bool:
-    """Return True if a PDF book has raw PDF data on disk or in memory for parsing/preview."""
-    return bool(book.pdf_bytes) or (bool(book.book_id) and book_source_pdf_path(book.book_id).exists())
-
-
-def load_cached_book(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Book | None:
-    """Load a previously parsed Book from ~/.cache/minreader/books/{sha256}/{lang}.json if present."""
-    path = book_cache_path(sha256_hex, target_language=target_language)
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return Book.from_dict(data, media_dir=book_media_dir(sha256_hex))
-    except Exception:
-        return None
-
-
-def _atomic_write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    tmp.replace(path)
-
-
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
-
-
-def _write_book_meta(book: Book) -> None:
-    """Write a tiny meta.json sidecar (preserving saved reading position) for instant Library loading."""
-    meta_path = book_cache_dir(book.book_id) / "meta.json"
-    existing: dict = {}
-    if meta_path.exists():
-        try:
-            existing = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            existing = {}
-    payload = {
-        "book_id": book.book_id,
-        "title": book.title,
-        "source_format": book.source_format,
-        "total_chapters": len(book.chapters),
-        "parsed_chapters": sum(1 for c in book.chapters if c.is_parsed),
-        "updated_at": time.time(),
-    }
-    for key in ("last_chapter_idx", "last_sentence_idx"):
-        if key in existing:
-            payload[key] = existing[key]
-    _atomic_write_json(meta_path, payload)
-
-
-def load_reading_position(sha256_hex: str) -> tuple[int, int]:
-    """Return saved (chapter_idx, sentence_idx) for a cached book, or (0, 0) if unset."""
-    if not _is_safe_book_id(sha256_hex):
-        return 0, 0
-    meta_path = book_cache_dir(sha256_hex) / "meta.json"
-    if not meta_path.exists():
-        return 0, 0
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        return max(0, int(meta.get("last_chapter_idx") or 0)), max(0, int(meta.get("last_sentence_idx") or 0))
-    except Exception:
-        return 0, 0
-
-
-def save_reading_position(sha256_hex: str, chapter_idx: int, sentence_idx: int = 0) -> None:
-    """Persist the user's current chapter/page and sentence into the book's meta.json."""
-    if not _is_safe_book_id(sha256_hex):
-        return
-    meta_path = book_cache_dir(sha256_hex) / "meta.json"
-    with _cache_write_lock:
-        if not meta_path.exists():
-            return
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta["last_chapter_idx"] = max(0, int(chapter_idx))
-            meta["last_sentence_idx"] = max(0, int(sentence_idx))
-            meta["updated_at"] = time.time()
-            _atomic_write_json(meta_path, meta)
-        except Exception:
-            pass
-
-
-def load_annotations(sha256_hex: str) -> dict:
-    """Load saved bookmarks and highlights for a book from annotations.json."""
-    empty = {"bookmarks": [], "highlights": []}
-    if not _is_safe_book_id(sha256_hex):
-        return empty
-    path = book_annotations_path(sha256_hex)
-    if not path.exists():
-        return empty
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return {
-            "bookmarks": list(data.get("bookmarks") or []),
-            "highlights": list(data.get("highlights") or []),
-        }
-    except Exception:
-        return empty
-
-
-def save_annotations(sha256_hex: str, data: dict) -> None:
-    """Persist a book's bookmarks and highlights atomically."""
-    if not _is_safe_book_id(sha256_hex):
-        return
-    with _cache_write_lock:
-        _atomic_write_json(
-            book_annotations_path(sha256_hex),
-            {
-                "bookmarks": list(data.get("bookmarks") or []),
-                "highlights": list(data.get("highlights") or []),
-            },
-        )
-
-
-def export_annotations_markdown(book_title: str, annotations: dict) -> str:
-    """Render a book's bookmarks and highlights as a clean Markdown document."""
-    lines: list[str] = [f"# {book_title or 'Reading Notes'}", ""]
-    bookmarks = sorted(annotations.get("bookmarks") or [], key=lambda b: int(b.get("chapter_idx", 0)))
-    highlights = sorted(
-        annotations.get("highlights") or [],
-        key=lambda h: (int(h.get("chapter_idx", 0)), int(h.get("start_wid", 0))),
-    )
-    if bookmarks:
-        lines.append("## Bookmarks")
-        lines.append("")
-        for bm in bookmarks:
-            label = str(bm.get("label") or f"Section {int(bm.get('chapter_idx', 0)) + 1}")
-            lines.append(f"- {label}")
-        lines.append("")
-    if highlights:
-        lines.append("## Highlights")
-        lines.append("")
-        for hl in highlights:
-            loc = str(hl.get("label") or f"Section {int(hl.get('chapter_idx', 0)) + 1}")
-            quote = str(hl.get("text") or "").strip().replace("\n", "\n> ")
-            lines.append(f"### {loc}")
-            lines.append("")
-            lines.append(f"> {quote}")
-            note = str(hl.get("note") or "").strip()
-            if note:
-                lines.append("")
-                lines.append(note)
-            lines.append("")
-    if not bookmarks and not highlights:
-        lines.append("_No bookmarks or highlights saved yet._")
-    return "\n".join(lines).rstrip() + "\n"
-
-
-def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Path:
-    """Persist a parsed Book to ~/.cache/minreader/books/{sha256}/{lang}.json (thread-safe atomic write)."""
-    with _cache_write_lock:
-        dest = book_cache_path(book.book_id, target_language=target_language)
-        _atomic_write_json(dest, book.to_dict(media_dir=book_media_dir(book.book_id)))
-        _write_book_meta(book)
-        return dest
-
-
-def _is_safe_book_id(book_id: str) -> bool:
-    return bool(book_id) and "/" not in book_id and "\\" not in book_id and ".." not in book_id
-
-
-def render_pdf_page_image(book_id: str, page_idx: int, dpi: int = 150) -> bytes | None:
-    """Render a single page from a cached book's source.pdf to JPEG (reuses PyMuPDF handle + 32-page LRU)."""
-    if not _is_safe_book_id(book_id) or page_idx < 0:
-        return None
-    cache_key = (book_id, page_idx, dpi)
-    with _preview_cache_lock:
-        hit = _preview_cache.get(cache_key)
-        if hit is not None:
-            _preview_cache.move_to_end(cache_key)
-            return hit
-    with _pdf_doc_lock:
-        doc = _get_cached_pdf_doc(book_id)
-        if doc is None or page_idx >= len(doc):
-            return None
-        jpg = doc[page_idx].get_pixmap(dpi=dpi, alpha=False).tobytes("jpeg", jpg_quality=90)
-    with _preview_cache_lock:
-        _preview_cache[cache_key] = jpg
-        _preview_cache.move_to_end(cache_key)
-        while len(_preview_cache) > _PREVIEW_CACHE_MAX:
-            _preview_cache.popitem(last=False)
-    return jpg
-
-
-def list_cached_books() -> list[dict]:
-    """Return lightweight metadata for all cached books, sorted by most recently updated."""
-    if not CACHE_BOOKS_DIR.exists():
-        return []
-    entries: list[dict] = []
-    for folder in CACHE_BOOKS_DIR.iterdir():
-        meta_path = folder / "meta.json"
-        if not folder.is_dir() or not meta_path.exists():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        hc_path = folder / "hardcover.json"
-        if hc_path.exists():
-            try:
-                hc = json.loads(hc_path.read_text(encoding="utf-8"))
-                meta["authors"] = str(hc.get("authors") or "")
-                meta["hc_pages"] = hc.get("pages")
-                meta["hc_progress_pages"] = hc.get("progress_pages")
-                meta["hc_status_id"] = hc.get("status_id")
-                meta["cover_url"] = str(hc.get("cover_url") or "")
-            except Exception:
-                pass
-        if (folder / "cover.jpg").exists():
-            meta["local_cover"] = True
-        entries.append(meta)
-    entries.sort(key=lambda m: float(m.get("updated_at") or 0), reverse=True)
-    return entries
-
-
-def delete_cached_book(sha256_hex: str) -> None:
-    """Cancel any pending debounced saves and remove a cached book directory completely."""
-    if not _is_safe_book_id(sha256_hex):
-        return
-    with _pending_saves_lock:
-        for key in [k for k in _pending_saves if k[0] == sha256_hex]:
-            _b, _lang, timer = _pending_saves.pop(key)
-            timer.cancel()
-    _close_cached_pdf_doc(sha256_hex)
-    with _preview_cache_lock:
-        for key in [k for k in _preview_cache if k[0] == sha256_hex]:
-            _preview_cache.pop(key, None)
-    for key in [k for k in _page_locks if k[0] == sha256_hex]:
-        _page_locks.pop(key, None)
-    target = book_cache_dir(sha256_hex)
-    if target.exists() and target.is_dir():
-        shutil.rmtree(target, ignore_errors=True)
-
-
-_pending_saves_lock = threading.Lock()
-_pending_saves: dict[tuple[str, str], tuple[Book, str, threading.Timer]] = {}
-
-
-def schedule_save_cached_book(
-    book: Book,
-    target_language: str = DEFAULT_LANGUAGE,
-    delay: float = 2.5,
-) -> None:
-    """Debounce full-book JSON cache writes so rapid parallel page parses batch into one flush."""
-    key = (book.book_id, _lang_slug(target_language))
-
-    def _flush() -> None:
-        with _pending_saves_lock:
-            entry = _pending_saves.pop(key, None)
-        if entry is not None:
-            b, lang, _t = entry
-            try:
-                save_cached_book(b, target_language=lang)
-            except Exception:
-                pass
-
-    with _pending_saves_lock:
-        old = _pending_saves.get(key)
-        if old is not None:
-            old[2].cancel()
-        timer = threading.Timer(delay, _flush)
-        timer.daemon = True
-        _pending_saves[key] = (book, target_language, timer)
-        timer.start()
-
-
-def flush_pending_saves() -> None:
-    """Flush any debounced book cache writes synchronously (called on clean shutdown)."""
-    with _pending_saves_lock:
-        items = list(_pending_saves.values())
-        _pending_saves.clear()
-    for b, lang, timer in items:
-        timer.cancel()
-        try:
-            save_cached_book(b, target_language=lang)
-        except Exception:
-            pass
-
-
-atexit.register(flush_pending_saves)
-
 
 # Common abbreviations that should not trigger a sentence break.
 _ABBREVIATIONS = frozenset({
@@ -478,6 +67,9 @@ _SUB_SENTENCE_SPLIT_RE = re.compile(r"(?<=[;:—])\s+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _FIGURE_MARKER_RE = re.compile(r"\[\[\s*FIGURE\s*\]\]", re.IGNORECASE)
 _WORD_TOKEN_RE = re.compile(r"\S+")
+_WORD_SLOT_RE = re.compile(r"\x00W(\d+)\x00")
+_FENCE_SPLIT_RE = re.compile(r"(```.*?```)", re.DOTALL)
+_INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
 _OUTER_FENCE_RE = re.compile(r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
 _DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\s)([^\n$`]+?)(?<!\s)\$(?!\$|\d)")
@@ -532,8 +124,7 @@ def _split_into_sentences(paragraph: str, max_words: int = 55) -> list[str]:
             sentences.append(part)
             continue
 
-        sub_parts = _SUB_SENTENCE_SPLIT_RE.split(part)
-        for sub in sub_parts:
+        for sub in _SUB_SENTENCE_SPLIT_RE.split(part):
             sub_words = sub.split()
             if len(sub_words) <= max_words:
                 if sub.strip():
@@ -562,7 +153,6 @@ def _non_ws_children(tag) -> list[object]:
 
 def _decorate_soup(soup: BeautifulSoup) -> None:
     """Enhance code language badges, figure captions, callout blockquotes, and external links in-place."""
-    # Open external links in a new tab so clicking a link never navigates away from the reader.
     for a in soup.find_all("a"):
         href = str(a.get("href") or "").strip()
         if href.startswith(("http://", "https://")):
@@ -571,7 +161,6 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
         else:
             a.unwrap()
 
-    # Tag <pre> blocks with data-lang for syntax highlighting & language badge.
     for pre in soup.find_all("pre"):
         code = pre.find("code")
         if code:
@@ -581,7 +170,6 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
                     pre["data-lang"] = lang.lower()
                     break
 
-    # Attach italicized / "Figure N..." caption paragraphs directly inside their preceding <figure>.
     for fig in list(soup.find_all("figure")):
         if fig.find("figcaption"):
             continue
@@ -595,7 +183,6 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
             sib.name = "figcaption"
             fig.append(sib.extract())
 
-    # Promote standalone short bold/italic subheading paragraphs (e.g. "*On Windows*") to <h4>.
     for p in list(soup.find_all("p")):
         if p.find_parent(["blockquote", "li", "td", "th", "figure"]):
             continue
@@ -611,7 +198,6 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
         ):
             p.name = "h4"
 
-    # Attach short filename / "Listing N.M" headers directly to the top of their following <pre> block.
     for pre in list(soup.find_all("pre")):
         parent = pre.parent
         code_box = (
@@ -632,7 +218,6 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
         wrap.append(title_div)
         wrap.append(code_box.extract())
 
-    # Merge empty wrapper <li> elements whose only child is a nested <ul>/<ol> into their preceding <li>.
     for li in list(soup.find_all("li")):
         non_ws = _non_ws_children(li)
         if len(non_ws) == 1 and getattr(non_ws[0], "name", None) in ("ul", "ol"):
@@ -648,7 +233,6 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
                     prev_li.append(nested_list.extract())
                 li.decompose()
 
-    # Wrap un-quoted "TRY IT YOURSELF" / "EXERCISES" headings and their following items in a callout box.
     for h in list(soup.find_all(["h2", "h3", "h4"])):
         if h.find_parent("blockquote"):
             continue
@@ -668,7 +252,6 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
             for s in siblings_to_wrap:
                 box.append(s.extract())
 
-    # Tag callout blockquotes (Note / Tip / Warning / Exercise, plus any titled sidebar box).
     for bq in soup.find_all("blockquote"):
         cls: str | None = None
         first_label = bq.find(["h1", "h2", "h3", "h4", "strong", "b"])
@@ -685,7 +268,6 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
                 else:
                     cls = "callout-note"
         if cls is None:
-            # Any blockquote starting with a heading or leading bold title renders as a non-italic callout card.
             bq_children = _non_ws_children(bq)
             first_child = bq_children[0] if bq_children else None
             if first_child is not None:
@@ -720,9 +302,6 @@ def _direct_text_nodes(tag) -> list[NavigableString]:
 
     _walk(tag)
     return out
-
-
-_WORD_SLOT_RE = re.compile(r"\x00W(\d+)\x00")
 
 
 def _wrap_soup_to_chapter(
@@ -810,10 +389,6 @@ def _wrap_soup_to_chapter(
     )
 
 
-_FENCE_SPLIT_RE = re.compile(r"(```.*?```)", re.DOTALL)
-_INLINE_CODE_SPLIT_RE = re.compile(r"(`[^`\n]+`)")
-
-
 def _protect_markdown_math(md: str) -> tuple[str, dict[str, str]]:
     """Protect $$...$$ and $...$ math outside code blocks so markdown2 doesn't mangle LaTeX."""
     math_slots: dict[str, str] = {}
@@ -827,7 +402,6 @@ def _protect_markdown_math(md: str) -> tuple[str, dict[str, str]]:
             math_slots[key] = f'<span class="reader-inline-math">${escaped}$</span>'
         return key
 
-    # Split around fenced code blocks so $ inside code is untouched.
     segments = _FENCE_SPLIT_RE.split(md)
     out_segments: list[str] = []
     for idx, seg in enumerate(segments):
@@ -835,7 +409,6 @@ def _protect_markdown_math(md: str) -> tuple[str, dict[str, str]]:
             out_segments.append(seg)
             continue
         seg = _DISPLAY_MATH_RE.sub(lambda m: _stash(m.group(1).strip(), True), seg)
-        # Split around inline `code` spans before matching inline $...$.
         inline_parts = _INLINE_CODE_SPLIT_RE.split(seg)
         for j, part in enumerate(inline_parts):
             if j % 2 == 1:
@@ -864,8 +437,6 @@ def _build_chapter_from_markdown(
     if outer_fence:
         cleaned_md = outer_fence.group(1).strip()
 
-    # Ensure fenced code blocks have blank lines around them (markdown2 requires a blank line before ```),
-    # capture each fence's language for data-lang badges, and escape un-fenced Python REPL prompts ('>>>').
     fixed_lines: list[str] = []
     fence_langs: list[str] = []
     in_fence = False
@@ -920,274 +491,6 @@ def _build_chapter_from_markdown(
     return _wrap_soup_to_chapter(chapter_id, title, soup)
 
 
-def _chat_completions_url(base_url: str) -> str:
-    """Resolve any OpenAI-compatible base URL (llama.cpp, Gemini, OpenRouter, Groq, etc.) to /chat/completions."""
-    url = base_url.strip().rstrip("/")
-    if url.endswith("/chat/completions"):
-        return url
-    if url.endswith("/v1") or url.endswith("/openai"):
-        return f"{url}/chat/completions"
-    return f"{url}/v1/chat/completions"
-
-
-_THINK_BLOCK_RE = re.compile(
-    r"<(?:think|thought)>.*?</(?:think|thought)>\s*|<\|channel>thought.*?<channel\|>\s*",
-    re.DOTALL | re.IGNORECASE,
-)
-_ORPHAN_THINK_END_RE = re.compile(r"^.*?(?:</(?:think|thought)>|<channel\|>)\s*", re.DOTALL | re.IGNORECASE)
-_UNCLOSED_THINK_RE = re.compile(r"<(?:think|thought)>.*$", re.DOTALL | re.IGNORECASE)
-_NO_THINKING_KWARGS_ENDPOINTS: set[str] = set()
-
-
-def _strip_thinking(content: str) -> str:
-    """Remove model reasoning blocks (closed, prompt-prefilled closing-only, or truncated)."""
-    text = _THINK_BLOCK_RE.sub("", content)
-    text = _ORPHAN_THINK_END_RE.sub("", text)
-    text = _UNCLOSED_THINK_RE.sub("", text)
-    return text.strip()
-
-
-async def _post_chat_completion_async(
-    llm_url: str,
-    payload: dict,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
-    error_prefix: str = "LLM API request failed",
-) -> str:
-    """POST to /chat/completions with thinking disabled, caching fallback if a cloud API rejects extra kwargs."""
-    endpoint = _chat_completions_url(llm_url)
-    body = dict(payload)
-    if llm_model and llm_model.strip():
-        body["model"] = llm_model.strip()
-    headers = {"Authorization": f"Bearer {llm_api_key.strip()}"} if llm_api_key and llm_api_key.strip() else {}
-    client = _get_http_client()
-    try:
-        if endpoint in _NO_THINKING_KWARGS_ENDPOINTS:
-            resp = await client.post(endpoint, json=body, headers=headers)
-        else:
-            req_payload = {
-                **body,
-                "chat_template_kwargs": {"enable_thinking": False},
-                "thinking_budget_tokens": 0,
-            }
-            resp = await client.post(endpoint, json=req_payload, headers=headers)
-            if resp.status_code == 400:
-                resp = await client.post(endpoint, json=body, headers=headers)
-                if resp.is_success:
-                    _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
-        resp.raise_for_status()
-        data = resp.json()
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        detail = str(exc) or type(exc).__name__
-        raise RuntimeError(f"{error_prefix} at {endpoint}: {detail}") from exc
-    content = str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
-    return _strip_thinking(content)
-
-
-async def _post_vision_completion_async(
-    page_jpg: bytes,
-    system_prompt: str,
-    user_text: str,
-    *,
-    llm_url: str = DEFAULT_LLM_URL,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
-    temperature: float = 0.1,
-    frequency_penalty: float | None = None,
-) -> str:
-    """Send a base64 JPEG page image with system/user prompts to an OpenAI-compatible vision API."""
-    b64_img = base64.b64encode(page_jpg).decode("ascii")
-    payload: dict = {
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": user_text},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
-                ],
-            },
-        ],
-        "temperature": temperature,
-        "max_tokens": 4096,
-    }
-    if frequency_penalty is not None:
-        payload["frequency_penalty"] = frequency_penalty
-    return await _post_chat_completion_async(llm_url, payload, llm_model=llm_model, llm_api_key=llm_api_key)
-
-
-async def _llm_parse_page_async(
-    page_jpg: bytes,
-    llm_url: str = DEFAULT_LLM_URL,
-    target_language: str = DEFAULT_LANGUAGE,
-    num_images: int = 0,
-    img_hints: list[str] | None = None,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
-) -> str:
-    """Send a rendered PDF page image to an OpenAI-compatible multimodal LLM and return Markdown."""
-    translate_clause = (
-        f"Translate prose naturally into {target_language} (keep code blocks verbatim)."
-        if target_language and target_language.lower() != "original"
-        else "Keep the text in its original language."
-    )
-    # Keep instructions in a static system message so llama-server reuses the KV prompt cache across pages.
-    system_prompt = (
-        "You convert document pages into clean, faithful Markdown in top-to-bottom reading order.\n"
-        "- Merge wrapped prose lines and de-hyphenate split words into smooth sentences.\n"
-        "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections, `####` for minor bold/italic subheadings like `On Windows`) for every heading—never leave headings as plain or italic paragraphs.\n"
-        "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), bullet/numbered lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callouts and shaded exercise/sidebar boxes (such as TRY IT YOURSELF—keep the heading and all its exercise items inside the `>` blockquote).\n"
-        "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks (with language name when obvious, e.g. ```python).\n"
-        "- Use LaTeX math ($...$ inline, $$...$$ display) for mathematical equations and formulas.\n"
-        "- Omit running page headers, footers (such as section names or roman/arabic page numbers in the top/bottom margin), and standalone page numbers.\n"
-        f"- {translate_clause}\n"
-        "- If the page is blank, output an empty string.\n"
-        "- Output ONLY the raw Markdown—no commentary, and do NOT wrap the whole page in a ```markdown fence."
-    )
-    if num_images > 0:
-        hint_clause = f" ({'; '.join(img_hints)})" if img_hints else ""
-        user_text = (
-            f"Convert this page to Markdown. This page has {num_images} embedded image(s)/screenshot(s){hint_clause}: "
-            "output a standalone line [[FIGURE]] at the exact spot where each image appears (even at the very top of the page), "
-            "followed by its italicized caption if present. Do not transcribe text inside screenshots."
-        )
-    else:
-        user_text = "Convert this page to Markdown."
-
-    return await _post_vision_completion_async(
-        page_jpg,
-        system_prompt,
-        user_text,
-        llm_url=llm_url,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
-        temperature=0.1,
-        frequency_penalty=0.2,
-    )
-
-
-async def _llm_parse_structured_page_async(
-    page_jpg: bytes,
-    page_kind: str,
-    llm_url: str = DEFAULT_LLM_URL,
-    target_language: str = DEFAULT_LANGUAGE,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
-) -> str:
-    """Extract a scanned or translated TOC/Index page using dedicated strict pipe-delimited prompts."""
-    base_prompt = TOC_LLM_SYSTEM_PROMPT if page_kind == "toc" else INDEX_LLM_SYSTEM_PROMPT
-    if target_language and target_language.lower() != "original":
-        system_prompt = (
-            f"{base_prompt}\n"
-            f"- Translate titles/terms naturally into {target_language} while preserving page numbers verbatim."
-        )
-    else:
-        system_prompt = base_prompt
-    user_text = (
-        "Extract this Table of Contents page into strict pipe-delimited lines."
-        if page_kind == "toc"
-        else "Extract this Back-of-Book Index page into strict pipe-delimited lines."
-    )
-    return await _post_vision_completion_async(
-        page_jpg,
-        system_prompt,
-        user_text,
-        llm_url=llm_url,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
-        temperature=0.0,
-    )
-
-
-_LOOKUP_SYSTEM_PROMPT = (
-    "You are a concise reading assistant. Output ONLY the final definition or explanation "
-    "in clean Markdown—never show reasoning steps, scratchpad notes, or a 'Thinking Process' section."
-)
-
-
-async def explain_selection_async(
-    selection: str,
-    context: str = "",
-    llm_url: str = DEFAULT_LLM_URL,
-    target_language: str = DEFAULT_LANGUAGE,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
-) -> tuple[str, str, list[dict[str, str]]]:
-    """Ask the LLM to define a word or explain a passage. Returns (html, raw_md, conversation_messages)."""
-    sel = selection.strip()[:1200]
-    ctx = context.strip()[:1500]
-    word_count = len(sel.split())
-    lang_clause = (
-        f" Respond in {target_language}."
-        if target_language and target_language.lower() != "original"
-        else ""
-    )
-    if word_count <= 3:
-        instruction = (
-            f"Define the term `{sel}` briefly (1–3 sentences) as used in this context."
-            f"{lang_clause} Be direct and skip filler."
-        )
-    else:
-        instruction = (
-            "Explain the following selected passage or code snippet clearly and concisely "
-            f"(2–4 sentences, or short bullets if helpful) in the context of the book.{lang_clause} "
-            "Be direct and skip filler."
-        )
-    user_msg = f"{instruction}\n\nSelected text:\n{sel}"
-    if ctx and ctx != sel:
-        user_msg += f"\n\nSurrounding context:\n{ctx}"
-
-    messages = [
-        {"role": "system", "content": _LOOKUP_SYSTEM_PROMPT},
-        {"role": "user", "content": user_msg},
-    ]
-    payload: dict = {"messages": messages, "temperature": 0.2, "max_tokens": 2048}
-    raw_md = await _post_chat_completion_async(
-        llm_url,
-        payload,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
-        error_prefix="Lookup failed",
-    )
-    if not raw_md:
-        return "<p>No response returned.</p>", "", messages
-    history = messages + [{"role": "assistant", "content": raw_md}]
-    return markdown2.markdown(raw_md, extras=["fenced-code-blocks"]), raw_md, history
-
-
-async def ask_lookup_followup_async(
-    history: list[dict[str, str]],
-    question: str,
-    *,
-    page_context: str = "",
-    llm_url: str = DEFAULT_LLM_URL,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
-) -> tuple[str, str, list[dict[str, str]]]:
-    """Continue a lookup conversation with a user follow-up question."""
-    q = question.strip()[:1000]
-    if not q:
-        return "", "", history
-    msgs = list(history) if history else [{"role": "system", "content": _LOOKUP_SYSTEM_PROMPT}]
-    user_content = q
-    if page_context and len(msgs) <= 2:
-        user_content += f"\n\nCurrent page excerpt:\n{page_context.strip()[:2000]}"
-    msgs.append({"role": "user", "content": user_content})
-    raw_md = await _post_chat_completion_async(
-        llm_url,
-        {"messages": msgs, "temperature": 0.25, "max_tokens": 2048},
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
-        error_prefix="Follow-up failed",
-    )
-    if not raw_md:
-        return "<p>No response returned.</p>", "", msgs
-    msgs.append({"role": "assistant", "content": raw_md})
-    return markdown2.markdown(raw_md, extras=["fenced-code-blocks"]), raw_md, msgs
-
-
 def _build_pdf_chapter_groups(
     sidebar_toc: list[tuple[int, str, int]],
     num_pages: int,
@@ -1231,12 +534,7 @@ def _build_pdf_chapter_groups(
                 page_groups[p] = label
 
     return [
-        Chapter(
-            chapter_id=p,
-            title=f"Page {p + 1}",
-            is_parsed=False,
-            group_title=page_groups[p],
-        )
+        Chapter(chapter_id=p, title=f"Page {p + 1}", is_parsed=False, group_title=page_groups[p])
         for p in range(num_pages)
     ]
 
@@ -1268,7 +566,7 @@ def _purge_page_media(book: Book, page_idx: int, keep_ids: set[str] | None = Non
     """Remove stale media entries (and their disk files) for a given PDF page."""
     kept = keep_ids or set()
     page_prefix = f"{book.book_id[:12]}-p{page_idx + 1}-"
-    with _cache_write_lock:
+    with cache_write_lock:
         for old_id in [k for k in book.media if k.startswith(page_prefix) and k not in kept]:
             old_item = book.media.pop(old_id, None)
             if old_item is not None and old_item.disk_path is not None:
@@ -1298,11 +596,10 @@ def _extract_page_images(
         img_hash = hashlib.sha1(png_bytes).hexdigest()[:8]
         media_id = f"{book.book_id[:12]}-p{page_idx + 1}-{kind}{pic_counter}-{img_hash}"
         pic_counter += 1
-        with _cache_write_lock:
+        with cache_write_lock:
             book.media[media_id] = MediaItem(media_id=media_id, mime_type="image/png", data=png_bytes)
         positioned.append((rect.y0, rect.x0, rect.y1, media_id))
 
-    # 1. Embedded raster images (only those actually drawn visibly on this page—ignores shared /Resources XObjects)
     for img_info in page.get_images(full=True):
         xref = img_info[0]
         smask = img_info[1] if len(img_info) > 1 else 0
@@ -1338,7 +635,6 @@ def _extract_page_images(
         raster_rects.extend(rects)
         _store_image("img", png_bytes, img_rect)
 
-    # 2. Vector diagrams / charts via PyMuPDF drawing clustering (skips rules, borders, and dense text boxes)
     try:
         drawings = page.get_drawings()
         clusters = page.cluster_drawings(drawings=drawings, x_tolerance=8, y_tolerance=8) if drawings else []
@@ -1352,19 +648,16 @@ def _extract_page_images(
             continue
         if rect.width > pw * 0.90 and rect.height > ph * 0.85:
             continue
-        # Skip clusters overlapping an already-extracted raster image.
         overlaps_raster = False
         for r in raster_rects:
             inter = rect & r
             if not inter.is_empty:
-                inter_area = inter.get_area()
                 min_area = min(rect.get_area(), r.get_area())
-                if min_area > 0 and inter_area / min_area > 0.45:
+                if min_area > 0 and inter.get_area() / min_area > 0.45:
                     overlaps_raster = True
                     break
         if overlaps_raster:
             continue
-        # Require at least 6 vector paths to be a diagram/chart (filters out 1-4 path callout/code frames).
         x0, y0, x1, y1 = rect.x0 - 1, rect.y0 - 1, rect.x1 + 1, rect.y1 + 1
         path_count = 0
         for dr in drawing_rects:
@@ -1374,9 +667,7 @@ def _extract_page_images(
                     break
         if path_count < 6:
             continue
-        # Skip prose/table boxes and page-spanning chapter openers (diagrams have sparse labels, not body text).
-        clip_text = page.get_text("text", clip=rect).strip()
-        clip_len = len(clip_text)
+        clip_len = len(page.get_text("text", clip=rect).strip())
         rect_area = rect.get_area()
         area_ratio = rect_area / page_area
         if rect_area > 0 and (clip_len / rect_area) > 0.006:
@@ -1413,18 +704,12 @@ def _prepare_pdf_page(
     group_title: str,
     target_language: str,
 ) -> tuple[str, Chapter | None, bytes | None, list[tuple[str, str]], list[str], PageResolver | None]:
-    """Classify a PDF page, run deterministic TOC/Index extraction when possible, or render for LLM.
-
-    Runs in a worker thread while holding _pdf_doc_lock.
-    Returns (mode, direct_chapter, page_jpg, img_items, img_hints, resolver) where mode is
-    'direct' | 'toc' | 'index' | 'prose' | 'blank'.
-    """
-    with _pdf_doc_lock:
-        doc = _get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
+    """Classify a PDF page, run deterministic TOC/Index extraction when possible, or render for LLM."""
+    with pdf_doc_lock:
+        doc = get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
         if doc is None:
             raise RuntimeError("PDF data is missing for on-demand parsing")
         page = doc[page_idx]
-        # Extract text spans once and reuse them for blank check, classification, TOC/Index extraction, and image filtering.
         spans = collect_page_spans(page)
         page_text_len = sum(len(s[4].strip()) for s in spans)
         if not spans and not page.get_images(full=True) and not page.get_drawings():
@@ -1438,26 +723,11 @@ def _prepare_pdf_page(
                 if page_kind == "toc":
                     heading, items = extract_toc_from_pdf_page(doc, page, book.book_id, outline_toc=book.toc, spans=spans)
                     if items:
-                        return (
-                            "direct",
-                            render_toc_chapter(page_idx, title, group_title, heading, items),
-                            None,
-                            [],
-                            [],
-                            None,
-                        )
+                        return "direct", render_toc_chapter(page_idx, title, group_title, heading, items), None, [], [], None
                 else:
                     heading, entries = extract_index_from_pdf_page(doc, page, book.book_id, spans=spans)
                     if entries:
-                        return (
-                            "direct",
-                            render_index_chapter(page_idx, title, group_title, heading, entries),
-                            None,
-                            [],
-                            [],
-                            None,
-                        )
-                # Digital page with text layer yielded 0 TOC/Index entries (e.g. header-only separator page)
+                        return "direct", render_index_chapter(page_idx, title, group_title, heading, entries), None, [], [], None
                 return "blank", None, None, [], [], None
             resolver = build_page_resolver(doc, book.book_id)
             page_jpg = page.get_pixmap(dpi=PDF_RENDER_DPI, alpha=False).tobytes("jpeg", jpg_quality=85)
@@ -1482,7 +752,7 @@ async def parse_pdf_page_async(
     if not (0 <= page_idx < len(book.chapters)):
         raise IndexError(f"Page index {page_idx} out of range")
 
-    async with _get_page_lock(book.book_id, page_idx):
+    async with get_page_lock(book.book_id, page_idx):
         existing = book.chapters[page_idx]
         if existing.is_parsed:
             return existing
@@ -1497,7 +767,7 @@ async def parse_pdf_page_async(
         )
         chapter: Chapter | None = direct_chapter if mode == "direct" else None
         if chapter is None and mode in ("toc", "index") and page_jpg is not None:
-            raw_structured = await _llm_parse_structured_page_async(
+            raw_structured = await llm_parse_structured_page_async(
                 page_jpg,
                 mode,
                 llm_url=llm_url,
@@ -1518,7 +788,7 @@ async def parse_pdf_page_async(
             md_text = (
                 ""
                 if page_jpg is None
-                else await _llm_parse_page_async(
+                else await llm_parse_page_async(
                     page_jpg,
                     llm_url=llm_url,
                     target_language=target_language,
@@ -1528,11 +798,7 @@ async def parse_pdf_page_async(
                     llm_api_key=llm_api_key,
                 )
             )
-            header_title = (
-                f"{existing.group_title} · {existing.title}"
-                if existing.group_title and existing.group_title != existing.title
-                else existing.title
-            )
+            header_title = chapter_divider_label(existing)
             chapter = await asyncio.to_thread(
                 _build_chapter_from_markdown,
                 page_idx,
@@ -1611,7 +877,6 @@ def _prepare_epub_soup(
                     del tag.attrs[attr]
             continue
         if tag.name == "code":
-            # Keep language-* class for syntax highlighting, drop publisher layout classes.
             langs = [c for c in (tag.get("class") or []) if c.startswith("language-")]
             tag.attrs = {"class": langs} if langs else {}
             continue
@@ -1619,7 +884,6 @@ def _prepare_epub_soup(
             if attr in _EPUB_STRIP_ATTRS or attr.startswith("on") or attr.startswith("epub:"):
                 del tag.attrs[attr]
 
-    # Convert leaf <div> blocks containing bare prose (common in older EPUBs) into <p> so TTS wraps them.
     for div in body.find_all("div"):
         if not div.find(_BLOCK_TAGS) and not div.find(["pre", "figure", "table", "ul", "ol", "div"]):
             if _normalize_whitespace(div.get_text(" ", strip=True)):
@@ -1650,11 +914,7 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
         mime = mime or "image/png"
         img_bytes = img_item.get_content()
         media_id = f"{book_id[:12]}-epub-img{idx}"
-        media[media_id] = MediaItem(
-            media_id=media_id,
-            mime_type=mime,
-            data=img_bytes,
-        )
+        media[media_id] = MediaItem(media_id=media_id, mime_type=mime, data=img_bytes)
         ext = Path(name).suffix.lstrip(".").lower() or "png"
         if first_image is None and len(img_bytes) > 2048:
             first_image = (img_bytes, ext)
@@ -1672,7 +932,7 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
             break
     chosen_cover = cover_candidate or first_image
     if chosen_cover is not None:
-        _save_cover_from_image_bytes(book_id, chosen_cover[0], chosen_cover[1])
+        save_cover_from_image_bytes(book_id, chosen_cover[0], chosen_cover[1])
 
     toc_titles: dict[str, str] = {}
 
@@ -1703,9 +963,7 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
     chapter_id = 0
     for item in ordered_items:
         item_name = item.get_name()
-        heading_title, soup, body, has_content = _prepare_epub_soup(
-            item.get_content(), item_name, href_to_media_id
-        )
+        heading_title, soup, body, has_content = _prepare_epub_soup(item.get_content(), item_name, href_to_media_id)
         if not has_content:
             continue
 
@@ -1715,7 +973,6 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
             or heading_title
             or f"Chapter {chapter_id + 1}"
         )
-        # Avoid repeating the chapter title if the EPUB already starts with a matching heading.
         first_h = body.find(["h1", "h2"])
         include_header = not (
             first_h is not None
@@ -1726,13 +983,7 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
             chapters.append(chapter)
             chapter_id += 1
 
-    return Book(
-        book_id=book_id,
-        title=title,
-        source_format="epub",
-        chapters=chapters,
-        media=media,
-    )
+    return Book(book_id=book_id, title=title, source_format="epub", chapters=chapters, media=media)
 
 
 def parse_book_bytes(
@@ -1740,10 +991,7 @@ def parse_book_bytes(
     filename: str,
     target_language: str = DEFAULT_LANGUAGE,
 ) -> tuple[Book, bool]:
-    """Load a .pdf or .epub from SHA-256 cache if available, otherwise parse and cache it.
-
-    Returns (book, from_cache). PDFs persist source.pdf on disk and avoid holding raw bytes in RAM.
-    """
+    """Load a .pdf or .epub from SHA-256 cache if available, otherwise parse and cache it."""
     suffix = Path(filename).suffix.lower()
     if suffix not in (".pdf", ".epub"):
         raise ValueError(f"Unsupported file format: {suffix}. Please upload a .pdf or .epub file.")
@@ -1757,8 +1005,8 @@ def parse_book_bytes(
     if suffix == ".pdf":
         book = open_pdf_lazy(data, filename, book_id=sha256_hex)
         if book.chapters:
-            _atomic_write_bytes(book_source_pdf_path(sha256_hex), data)
-            _save_cover_from_image_bytes(sha256_hex, data, "pdf")
+            atomic_write_bytes(book_source_pdf_path(sha256_hex), data)
+            save_cover_from_image_bytes(sha256_hex, data, "pdf")
             book.pdf_bytes = None
             save_cached_book(book, target_language=cache_lang)
         return book, False

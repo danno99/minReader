@@ -1,0 +1,551 @@
+"""Sidebar TOC, in-book search, bookmarks, highlights, inline personal notes, and exports."""
+
+from __future__ import annotations
+
+import html
+import json
+import time
+import uuid
+from urllib.parse import quote
+
+from nicegui import ui
+
+from config import chapter_divider_label, safe_filename_slug
+from exporter import export_annotations_markdown
+from models import Book
+from storage import flush_pending_saves, save_annotations
+
+_HL_COLORS = ("amber", "green", "blue", "pink")
+
+
+def highlight_snippet(text: str, query: str) -> str:
+    """Return an HTML-escaped snippet around the first match of query wrapped in <mark>."""
+    lo = text.lower()
+    q_lo = query.lower()
+    pos = lo.find(q_lo)
+    if pos < 0:
+        return html.escape(text[:140])
+    start = max(0, pos - 42)
+    end = min(len(text), pos + len(query) + 78)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(text) else ""
+    before = html.escape(text[start:pos])
+    match = html.escape(text[pos : pos + len(query)])
+    after = html.escape(text[pos + len(query) : end])
+    return f"{prefix}{before}<mark>{match}</mark>{after}{suffix}"
+
+
+def group_progress_caption(book: Book, p_start: int, p_end: int) -> tuple[str, bool]:
+    """Build a sidebar accordion caption showing start page and parsed progress."""
+    total = max(1, p_end - p_start)
+    parsed = sum(1 for c in book.chapters[p_start:p_end] if c.is_parsed)
+    if parsed == 0:
+        return f"p. {p_start + 1}", False
+    if parsed >= total:
+        return f"p. {p_start + 1} · ✓", True
+    return f"p. {p_start + 1} · {parsed}/{total}", True
+
+
+class AnnotationsMixin:
+    """Manages sidebar TOC, in-book search, bookmarks, highlights, inline notes, and exports."""
+
+    def _build_sidebar(self) -> None:
+        with ui.left_drawer(value=False, fixed=True).props(f"width={self.state.sidebar_width}").classes(
+            "reader-drawer p-0"
+        ) as self.drawer:
+            ui.element("div").classes("sidebar-resizer").props('title="Drag to resize (double-click to reset)"')
+            with ui.column().classes("sidebar-shell w-full p-3.5 gap-2.5"):
+                with ui.row().classes("w-full items-center justify-between gap-2 no-wrap"):
+                    with ui.element("div").classes("control-pill"):
+                        self.contents_tab_btn = ui.button(
+                            "Contents", on_click=lambda: self.set_sidebar_tab("contents")
+                        ).props("flat dense no-caps").classes("mode-btn active-mode")
+                        self.notes_tab_btn = ui.button(
+                            "Notes", on_click=lambda: self.set_sidebar_tab("notes")
+                        ).props("flat dense no-caps").classes("mode-btn")
+                    ui.button("✦ Recap", on_click=self.on_recap_chapter).props(
+                        "flat dense no-caps size=sm"
+                    ).classes("recap-btn").tooltip("Summarize current chapter")
+
+                self.search_input = (
+                    ui.input(placeholder="Search book… (/)", on_change=self.on_search_change)
+                    .props("dense outlined clearable debounce=160")
+                    .classes("w-full text-xs book-search-input")
+                )
+
+                with ui.element("div").classes("sidebar-scroll w-full"):
+                    self.search_results_container = ui.column().classes("w-full gap-1 pb-6")
+                    self.search_results_container.set_visibility(False)
+                    self.chapter_list_container = ui.column().classes("w-full gap-0.5 pb-6")
+                    with ui.column().classes("w-full gap-2 pb-6") as self.notes_panel_container:
+                        with ui.row().classes("w-full items-center gap-1.5 no-wrap"):
+                            ui.button("Bookmark", icon="bookmark_add", on_click=self.toggle_bookmark).props(
+                                "flat dense no-caps size=sm"
+                            ).classes("control-pill flex-1 text-xs")
+                            ui.button("Export .md", icon="download", on_click=self._export_notes_md).props(
+                                "flat dense no-caps size=sm"
+                            ).classes("control-pill flex-1 text-xs")
+                        self.notes_list_container = ui.column().classes("w-full gap-1.5")
+                    self.notes_panel_container.set_visibility(False)
+
+    def _set_active_chapter_button(self, idx: int) -> None:
+        try:
+            self._sync_page_jump(idx)
+        except Exception:
+            pass
+        self._update_reading_progress(idx)
+        self._update_bookmark_btn()
+        self._sync_pdf_preview(idx)
+        if not self.toc_entries:
+            return
+        chosen = self.toc_entries[0]
+        best_page = -1
+        for entry in self.toc_entries:
+            if best_page < entry[0] <= idx:
+                best_page = entry[0]
+                chosen = entry
+        _page, new_el, new_exp = chosen
+        if self.active_toc_el is not None and self.active_toc_el is not new_el:
+            try:
+                self.active_toc_el.classes(remove="active-chapter")
+            except Exception:
+                pass
+        prev_exp = self.active_toc_exp
+        self.active_toc_el = new_el
+        self.active_toc_exp = new_exp
+        try:
+            new_el.classes(add="active-chapter")
+        except Exception:
+            pass
+        opened_new_group = new_exp is not None and new_exp is not prev_exp
+        if new_exp is not None:
+            try:
+                new_exp.open()
+            except Exception:
+                pass
+        delay_ms = 220 if opened_new_group else 30
+        self.js(f"window.minReader.scrollSidebarToActive({delay_ms});")
+
+    def _refresh_toc_parsed_state(self, book: Book, page_idx: int) -> None:
+        if book.source_format != "pdf":
+            return
+        for row in self.toc_rows_by_page.get(page_idx, ()):
+            try:
+                row.classes(remove="is-unparsed", add="is-parsed")
+            except Exception:
+                pass
+        for p_start, p_end, exp in self.toc_group_expansions:
+            if p_start <= page_idx < p_end:
+                cap, any_parsed = group_progress_caption(book, p_start, p_end)
+                try:
+                    exp.props(f'caption="{cap}"')
+                    if any_parsed:
+                        exp.classes(remove="is-unparsed", add="is-parsed")
+                except Exception:
+                    pass
+                break
+
+    def _clear_toc_state(self) -> None:
+        self.chapter_list_container.clear()
+        self.toc_entries.clear()
+        self.toc_rows_by_page.clear()
+        self.toc_group_expansions.clear()
+        self.active_toc_el = None
+        self.active_toc_exp = None
+
+    def refresh_chapter_list(self) -> None:
+        self._clear_toc_state()
+        total_pages = len(self.state.book.chapters)
+        is_pdf = self.state.book.source_format == "pdf"
+
+        def _add_toc_row(
+            label: str,
+            page_idx: int,
+            *,
+            show_page: bool = False,
+            extra_cls: str = "",
+            parent_exp: ui.expansion | None = None,
+        ) -> None:
+            parsed_cls = ""
+            if is_pdf and 0 <= page_idx < total_pages:
+                parsed_cls = "is-parsed" if self.state.book.chapters[page_idx].is_parsed else "is-unparsed"
+            cls = f"toc-row {extra_cls} {parsed_cls}".strip()
+            row = ui.element("div").classes(cls)
+            row.on("click", lambda _e, i=page_idx: self.render_chapter(i))
+            with row:
+                ui.label(label).classes("toc-row-title")
+                if show_page:
+                    ui.label(str(page_idx + 1)).classes("toc-row-page")
+            self.toc_entries.append((page_idx, row, parent_exp))
+            if is_pdf:
+                self.toc_rows_by_page.setdefault(page_idx, []).append(row)
+
+        with self.chapter_list_container:
+            if not is_pdf:
+                for idx, ch in enumerate(self.state.book.chapters):
+                    _add_toc_row(ch.title, idx)
+            elif self.state.book.toc:
+                groups: list[tuple[str, int, list[tuple[str, int]]]] = []
+                for lvl, title, page_idx in self.state.book.toc:
+                    if lvl == 1 or not groups:
+                        groups.append((title, page_idx, []))
+                    else:
+                        groups[-1][2].append((title, page_idx))
+
+                for g_idx, (g_title, g_page, children) in enumerate(groups):
+                    next_g_page = groups[g_idx + 1][1] if g_idx + 1 < len(groups) else total_pages
+                    p_end = max(g_page + 1, next_g_page)
+                    if len(children) < 2:
+                        _add_toc_row(g_title, g_page, show_page=True)
+                        continue
+                    is_current_group = g_page <= self.state.chapter_idx < p_end
+                    cap, any_parsed = group_progress_caption(self.state.book, g_page, p_end)
+                    exp_cls = "w-full chapter-expansion " + ("is-parsed" if any_parsed else "is-unparsed")
+                    with ui.expansion(
+                        g_title,
+                        caption=cap,
+                        value=is_current_group,
+                    ).props("dense switch-toggle-side").classes(exp_cls) as exp:
+                        self.toc_group_expansions.append((g_page, p_end, exp))
+                        with ui.column().classes("w-full gap-0.5 pl-2 pb-1"):
+                            if children[0][1] > g_page:
+                                _add_toc_row(
+                                    "Overview",
+                                    g_page,
+                                    show_page=True,
+                                    extra_cls="toc-sub toc-overview",
+                                    parent_exp=exp,
+                                )
+                            for c_title, c_page in children:
+                                _add_toc_row(c_title, c_page, show_page=True, extra_cls="toc-sub", parent_exp=exp)
+            else:
+                last_group: str | None = None
+                for idx, ch in enumerate(self.state.book.chapters):
+                    g_title = ch.group_title or f"Page {idx + 1}"
+                    if g_title != last_group:
+                        last_group = g_title
+                        _add_toc_row(g_title, idx, show_page=True)
+
+        self._set_active_chapter_button(self.state.chapter_idx)
+        self._update_pdf_preview_availability()
+
+    async def _jump_to_search_hit(self, ch_idx: int, word_id: int) -> None:
+        if not (0 <= ch_idx < len(self.state.book.chapters)):
+            return
+        ch = self.state.book.chapters[ch_idx]
+        sent_id = ch.find_sentence_for_word(word_id)
+        target_wid = word_id if sent_id is not None else 0
+        target_sent = sent_id if sent_id is not None else 0
+
+        if not self.state.continuous_scroll:
+            await self.render_chapter(ch_idx)
+        else:
+            self._record_nav_jump(self.state.chapter_idx, ch_idx)
+            self.state.chapter_idx = ch_idx
+            self._stop_playback()
+            self._set_active_chapter_button(ch_idx)
+
+        self.state.sentence_idx = target_sent
+        self.state.word_id = target_wid
+        self._sync_page_jump()
+        self.js(f"window.minReader.jumpToWord({ch_idx}, {target_wid});")
+
+    def on_search_change(self, e) -> None:
+        query = (e.value or "").strip()
+        if not query:
+            self.search_results_container.clear()
+            self.search_results_container.set_visibility(False)
+            self.chapter_list_container.set_visibility(True)
+            return
+        if len(query) < 2:
+            self.chapter_list_container.set_visibility(False)
+            self.search_results_container.set_visibility(True)
+            self.search_results_container.clear()
+            with self.search_results_container:
+                ui.label("Type at least 2 characters…").classes("subtle-meta px-2 py-2")
+            return
+
+        q_lower = query.lower()
+        hits: list[tuple[int, int, str, str]] = []
+        total_hits = 0
+        max_shown = 50
+        for ch_idx, ch in enumerate(self.state.book.chapters):
+            if not ch.is_parsed or not ch.sentences:
+                continue
+            label: str | None = None
+            for sent in ch.sentences:
+                if q_lower in sent.text.lower():
+                    total_hits += 1
+                    if len(hits) < max_shown:
+                        if label is None:
+                            label = chapter_divider_label(ch)
+                        first_wid = sent.w0
+                        for i, tok in enumerate(sent.text.split()):
+                            if q_lower in tok.lower():
+                                first_wid = sent.w0 + i
+                                break
+                        hits.append((ch_idx, first_wid, label, sent.text))
+
+        self.chapter_list_container.set_visibility(False)
+        self.search_results_container.set_visibility(True)
+        self.search_results_container.clear()
+        with self.search_results_container:
+            if not hits:
+                ui.label("No matches in parsed pages.").classes("subtle-meta px-2 py-2")
+                return
+            summary = f"{total_hits} match{'es' if total_hits != 1 else ''}"
+            if total_hits > max_shown:
+                summary += f" (showing first {max_shown})"
+            ui.label(summary).classes("subtle-meta px-2 pb-1")
+            for ch_idx, wid, label, sent_text in hits:
+                snippet = highlight_snippet(sent_text, query)
+                with ui.element("div").classes("search-result-item").on(
+                    "click", lambda _ev, c=ch_idx, w=wid: self._jump_to_search_hit(c, w)
+                ):
+                    ui.label(label).classes("search-result-meta")
+                    ui.html(f'<div class="search-result-snippet">{snippet}</div>', sanitize=False)
+
+    def on_open_search(self, _e=None) -> None:
+        if self.in_library:
+            return
+        self.set_sidebar_tab("contents")
+        self.drawer.show()
+        self.js("window.minReader.focusSearchInput();")
+
+    def _current_location_label(self, ch_idx: int) -> str:
+        if 0 <= ch_idx < len(self.state.book.chapters):
+            return chapter_divider_label(self.state.book.chapters[ch_idx])
+        return f"Page {ch_idx + 1}"
+
+    def _is_bookmarked(self, ch_idx: int) -> bool:
+        return any(int(b.get("chapter_idx", -1)) == ch_idx for b in self.book_annotations["bookmarks"])
+
+    def _update_bookmark_btn(self) -> None:
+        if self.in_library or not self.state.book.book_id:
+            return
+        active = self._is_bookmarked(self.state.chapter_idx)
+        try:
+            self.bookmark_btn.props(f'icon={"bookmark" if active else "bookmark_add"}')
+            self._set_toggle_cls(self.bookmark_btn, active, "is-active-toggle")
+        except Exception:
+            pass
+
+    def _push_highlights_to_client(self) -> None:
+        self.js(f"window.minReader.applyHighlights({json.dumps(self.book_annotations['highlights'])});")
+
+    def set_sidebar_tab(self, tab: str) -> None:
+        self.sidebar_tab = tab
+        is_contents = tab == "contents"
+        self._set_toggle_cls(self.contents_tab_btn, is_contents)
+        self._set_toggle_cls(self.notes_tab_btn, not is_contents)
+        self.search_input.set_visibility(is_contents)
+        self.notes_panel_container.set_visibility(not is_contents)
+        if is_contents:
+            has_q = bool((self.search_input.value or "").strip())
+            self.search_results_container.set_visibility(has_q)
+            self.chapter_list_container.set_visibility(not has_q)
+        else:
+            self.search_results_container.set_visibility(False)
+            self.chapter_list_container.set_visibility(False)
+
+    def _save_and_refresh_notes(self) -> None:
+        if self.state.book.book_id:
+            save_annotations(self.state.book.book_id, self.book_annotations)
+        self._update_bookmark_btn()
+        self._push_highlights_to_client()
+        self._refresh_notes_panel()
+
+    def toggle_bookmark(self, _e=None) -> None:
+        if self.in_library or not self.state.book.book_id or not self.state.book.chapters:
+            return
+        idx = self.state.chapter_idx
+        bms = self.book_annotations["bookmarks"]
+        if any(int(b.get("chapter_idx", -1)) == idx for b in bms):
+            self.book_annotations["bookmarks"] = [b for b in bms if int(b.get("chapter_idx", -1)) != idx]
+            ui.notify("Bookmark removed", type="info", timeout=1400)
+        else:
+            lbl = self._current_location_label(idx)
+            bms.append({"chapter_idx": idx, "label": lbl, "created_at": time.time()})
+            ui.notify(f"Bookmarked {lbl}", type="positive", timeout=1600)
+        self._save_and_refresh_notes()
+
+    def on_add_highlight(self, e) -> None:
+        if self.in_library or not self.state.book.book_id:
+            return
+        text = str(e.args.get("text") or "").strip()
+        if not text:
+            return
+        ch_idx = e.args.get("chapter_idx")
+        ch_idx = int(ch_idx) if isinstance(ch_idx, int) else self.state.chapter_idx
+        start_wid = e.args.get("start_wid")
+        end_wid = e.args.get("end_wid")
+        self.book_annotations["highlights"].append({
+            "id": uuid.uuid4().hex[:10],
+            "chapter_idx": ch_idx,
+            "start_wid": int(start_wid) if isinstance(start_wid, int) else None,
+            "end_wid": int(end_wid) if isinstance(end_wid, int) else None,
+            "label": self._current_location_label(ch_idx),
+            "text": text[:2000],
+            "color": str(e.args.get("color") or "amber"),
+            "created_at": time.time(),
+        })
+        self._save_and_refresh_notes()
+        ui.notify("Highlight saved", type="positive", timeout=1400)
+
+    def _delete_bookmark(self, ch_idx: int) -> None:
+        self.book_annotations["bookmarks"] = [
+            b for b in self.book_annotations["bookmarks"] if int(b.get("chapter_idx", -1)) != ch_idx
+        ]
+        self._save_and_refresh_notes()
+
+    def _delete_highlight(self, hl_id: str) -> None:
+        if self.editing_highlight_id == hl_id:
+            self.editing_highlight_id = None
+        self.book_annotations["highlights"] = [
+            h for h in self.book_annotations["highlights"] if h.get("id") != hl_id
+        ]
+        self._save_and_refresh_notes()
+
+    def _edit_highlight_note(self, hl_id: str | None) -> None:
+        self.editing_highlight_id = hl_id
+        self._refresh_notes_panel()
+
+    def _save_highlight_note(self, hl_id: str, text: str) -> None:
+        cleaned = (text or "").strip()
+        for h in self.book_annotations["highlights"]:
+            if h.get("id") == hl_id:
+                if cleaned:
+                    h["note"] = cleaned
+                else:
+                    h.pop("note", None)
+                break
+        self.editing_highlight_id = None
+        self._save_and_refresh_notes()
+
+    def _cycle_highlight_color(self, hl_id: str) -> None:
+        for h in self.book_annotations["highlights"]:
+            if h.get("id") == hl_id:
+                cur = str(h.get("color") or "amber")
+                idx = _HL_COLORS.index(cur) if cur in _HL_COLORS else 0
+                h["color"] = _HL_COLORS[(idx + 1) % len(_HL_COLORS)]
+                break
+        self._save_and_refresh_notes()
+
+    def _export_notes_md(self) -> None:
+        if not self.state.book.book_id:
+            return
+        md = export_annotations_markdown(self.state.book.title, self.book_annotations)
+        fname = f"{safe_filename_slug(self.state.book.title, fallback='notes')}_notes.md"
+        self.js(f"window.minReader.downloadTextFile({json.dumps(fname)}, {json.dumps(md)});")
+        ui.notify(f"Exported {fname}", type="positive", timeout=1800)
+
+    def _export_current_book(self, fmt: str) -> None:
+        if self.in_library or not self.state.book.book_id:
+            return
+        parsed_cnt = sum(1 for c in self.state.book.chapters if c.is_parsed)
+        if parsed_cnt == 0:
+            ui.notify("No parsed pages to export yet.", type="warning")
+            return
+        flush_pending_saves()
+        url = f"/api/export/{quote(self.state.book.book_id)}/{fmt}?lang={quote(self.state.target_language)}"
+        self.js(f"window.minReader.downloadUrl({json.dumps(url)});")
+        total_cnt = len(self.state.book.chapters)
+        if self.state.book.source_format == "pdf" and parsed_cnt < total_cnt:
+            ui.notify(f"Exporting {parsed_cnt}/{total_cnt} parsed pages as .{fmt}", type="info", timeout=2400)
+        else:
+            ui.notify(f"Exporting book as .{fmt}", type="positive", timeout=1800)
+
+    def _refresh_notes_panel(self) -> None:
+        bms = sorted(self.book_annotations["bookmarks"], key=lambda b: int(b.get("chapter_idx", 0)))
+        hls = sorted(
+            self.book_annotations["highlights"],
+            key=lambda h: (int(h.get("chapter_idx", 0)), int(h.get("start_wid") or 0)),
+        )
+        total_notes = len(bms) + len(hls)
+        self.notes_tab_btn.set_text(f"Notes ({total_notes})" if total_notes else "Notes")
+        self.notes_list_container.clear()
+        with self.notes_list_container:
+            if not bms and not hls:
+                ui.label(
+                    "No bookmarks or highlights yet. Press B to bookmark a page or select text → Highlight."
+                ).classes("subtle-meta text-xs w-full leading-relaxed py-4 px-1")
+                return
+            if bms:
+                ui.label("Bookmarks").classes("aa-section-label mt-1")
+                for bm in bms:
+                    ch_i = int(bm.get("chapter_idx", 0))
+                    lbl = str(bm.get("label") or self._current_location_label(ch_i))
+                    with ui.element("div").classes("note-card").on("click", lambda _e, c=ch_i: self.render_chapter(c)):
+                        with ui.row().classes("w-full items-center justify-between no-wrap gap-1"):
+                            ui.label(lbl).classes("text-xs font-medium truncate flex-1")
+                            del_b = ui.button(icon="close").props("flat round dense size=xs").classes("opacity-60")
+                            del_b.on("click.stop", lambda _e, c=ch_i: self._delete_bookmark(c))
+            if hls:
+                ui.label("Highlights").classes("aa-section-label mt-2")
+                for hl in hls:
+                    hid = str(hl.get("id") or "")
+                    ch_i = int(hl.get("chapter_idx", 0))
+                    wid = hl.get("start_wid")
+                    col = str(hl.get("color") or "amber")
+                    note_txt = str(hl.get("note") or "").strip()
+                    lbl = str(hl.get("label") or self._current_location_label(ch_i))
+                    card_cls = f"note-card hl-{col}" if col != "amber" else "note-card"
+                    jump_fn = (
+                        (lambda _e, c=ch_i, w=int(wid): self._jump_to_search_hit(c, w))
+                        if isinstance(wid, int)
+                        else (lambda _e, c=ch_i: self.render_chapter(c))
+                    )
+                    with ui.element("div").classes(card_cls).on("click", jump_fn):
+                        with ui.row().classes("w-full items-center justify-between no-wrap gap-1 mb-0.5"):
+                            ui.label(lbl).classes("search-result-meta m-0 truncate flex-1")
+                            with ui.row().classes("items-center gap-0.5 no-wrap"):
+                                note_b = (
+                                    ui.button(icon="edit_note")
+                                    .props("flat round dense size=xs")
+                                    .classes("opacity-60")
+                                    .tooltip("Edit note" if note_txt else "Add note")
+                                )
+                                note_b.on(
+                                    "click.stop",
+                                    lambda _e, h_id=hid: self._edit_highlight_note(
+                                        None if self.editing_highlight_id == h_id else h_id
+                                    ),
+                                )
+                                col_b = (
+                                    ui.button(icon="palette")
+                                    .props("flat round dense size=xs")
+                                    .classes("opacity-60")
+                                    .tooltip("Cycle color")
+                                )
+                                col_b.on("click.stop", lambda _e, h_id=hid: self._cycle_highlight_color(h_id))
+                                del_h = ui.button(icon="close").props("flat round dense size=xs").classes("opacity-60")
+                                del_h.on("click.stop", lambda _e, h_id=hid: self._delete_highlight(h_id))
+                        ui.label(str(hl.get("text") or "")).classes("note-card-quote")
+                        if self.editing_highlight_id == hid:
+                            with ui.element("div").classes("w-full note-edit-input").on("click.stop", lambda: None):
+                                inp = (
+                                    ui.input(value=note_txt, placeholder="Add a note… (Enter to save)")
+                                    .props("dense outlined autofocus")
+                                    .classes("w-full text-xs")
+                                )
+                                done_flag = [False]
+
+                                def _commit_note(_e=None, _hid=hid, _inp=inp, _flag=done_flag) -> None:
+                                    if _flag[0]:
+                                        return
+                                    _flag[0] = True
+                                    self._save_highlight_note(_hid, str(_inp.value or ""))
+
+                                def _cancel_note(_e=None, _flag=done_flag) -> None:
+                                    if _flag[0]:
+                                        return
+                                    _flag[0] = True
+                                    self._edit_highlight_note(None)
+
+                                inp.on("keydown.enter", _commit_note)
+                                inp.on("blur", _commit_note)
+                                inp.on("keydown.escape", _cancel_note)
+                        elif note_txt:
+                            ui.label(note_txt).classes("note-card-comment").on(
+                                "click.stop", lambda _e, h_id=hid: self._edit_highlight_note(h_id)
+                            ).tooltip("Click to edit note")

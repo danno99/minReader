@@ -1,0 +1,229 @@
+"""Shared configuration constants, persisted UI settings, and per-client ReaderState."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from hardcover import DEFAULT_HARDCOVER_TOKEN, HardcoverBook
+from models import CACHE_ROOT, Book, Chapter
+from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_LLM_URL = os.environ.get("MINREADER_LLM_URL", "http://localhost:8080")
+DEFAULT_LLM_MODEL = os.environ.get("MINREADER_LLM_MODEL", "")
+DEFAULT_LLM_API_KEY = os.environ.get("MINREADER_LLM_API_KEY", "")
+DEFAULT_LANGUAGE = "Original"
+PDF_RENDER_DPI = max(72, int(os.environ.get("MINREADER_PDF_DPI", "144")))
+LLM_PARALLEL = max(1, int(os.environ.get("MINREADER_LLM_PARALLEL", "1")))
+
+SETTINGS_PATH = Path(
+    os.environ.get("MINREADER_SETTINGS_PATH", str(CACHE_ROOT / "settings.json"))
+)
+
+_SETTING_KEYS = (
+    "voice",
+    "speed",
+    "theme",
+    "font_name",
+    "font_size",
+    "max_width",
+    "line_height",
+    "text_align",
+    "para_style",
+    "two_column",
+    "continuous_scroll",
+    "llm_url",
+    "llm_model",
+    "llm_api_key",
+    "target_language",
+    "background_parse",
+    "hardcover_token",
+    "hardcover_auto_sync",
+    "hf_token",
+    "sidebar_width",
+    "pdf_preview_width_vw",
+    "tts_bar_collapsed",
+)
+
+SPEED_OPTIONS = {
+    0.75: "0.75x",
+    1.0: "1.0x",
+    1.25: "1.25x",
+    1.5: "1.5x",
+    2.0: "2.0x",
+}
+
+LANGUAGE_OPTIONS = [
+    DEFAULT_LANGUAGE,
+    "English",
+    "Spanish",
+    "French",
+    "German",
+    "Japanese",
+    "Chinese",
+]
+
+FONT_PRESETS: dict[str, str] = {
+    "Serif (Georgia)": 'Georgia, "Iowan Old Style", "Liberation Serif", "Noto Serif", serif',
+    "Sans (System)": '-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "Noto Sans", sans-serif',
+    "Book (Charter)": 'Charter, "Bitstream Charter", "Palatino Linotype", "URW Palladio L", Georgia, serif',
+    "Classic (Garamond)": 'Garamond, "EB Garamond", "Hoefler Text", "Times New Roman", serif',
+    "Mono": '"JetBrains Mono", "Fira Code", "Liberation Mono", ui-monospace, monospace',
+}
+DEFAULT_FONT = "Serif (Georgia)"
+
+# (key, label, is_dark, bg_hex, surface_hex, fg_hex, accent_hex)
+THEME_OPTIONS: tuple[tuple[str, str, bool, str, str, str, str], ...] = (
+    ("dark", "Dark", True, "#111317", "#181b21", "#e5e7eb", "#f59e0b"),
+    ("oled-black", "OLED Black", True, "#000000", "#0d0f12", "#e4e6ea", "#f59e0b"),
+    ("gruvbox-dark", "Gruvbox Dark", True, "#282828", "#32302f", "#ebdbb2", "#fabd2f"),
+    ("catppuccin-mocha", "Catppuccin Mocha", True, "#1e1e2e", "#26263a", "#cdd6f4", "#cba6f7"),
+    ("catppuccin-macchiato", "Macchiato", True, "#24273a", "#2d3148", "#cad3f5", "#8aadf4"),
+    ("tokyo-night", "Tokyo Night", True, "#1a1b26", "#24283b", "#c0caf5", "#7aa2f7"),
+    ("nord", "Nord", True, "#2e3440", "#3b4252", "#eceff4", "#88c0d0"),
+    ("dracula", "Dracula", True, "#282a36", "#313444", "#f8f8f2", "#bd93f9"),
+    ("one-dark", "One Dark", True, "#282c34", "#313640", "#d7dae0", "#61afef"),
+    ("monokai-pro", "Monokai Pro", True, "#2d2a2e", "#383539", "#fcfcfa", "#ffd866"),
+    ("solarized-dark", "Solarized Dark", True, "#002b36", "#073642", "#a9b7b7", "#2aa198"),
+    ("rose-pine", "Rosé Pine", True, "#191724", "#1f1d2e", "#e0def4", "#ebbcba"),
+    ("everforest", "Everforest", True, "#2d353b", "#343f44", "#d3c6aa", "#a7c080"),
+    ("kanagawa", "Kanagawa", True, "#1f1f28", "#2a2a37", "#dcd7ba", "#e6c384"),
+    ("ayu-mirage", "Ayu Mirage", True, "#1f2430", "#272d3b", "#cbccc6", "#ffcc66"),
+    ("light", "Light", False, "#fafaf8", "#ffffff", "#1b1f24", "#d97706"),
+    ("sepia", "Sepia", False, "#f5ecd9", "#fbf5e6", "#3b2f21", "#b45309"),
+    ("gruvbox-light", "Gruvbox Light", False, "#fbf1c7", "#f2e5bc", "#3c3836", "#b57614"),
+    ("catppuccin-latte", "Catppuccin Latte", False, "#eff1f5", "#e6e9ef", "#4c4f69", "#8839ef"),
+    ("solarized-light", "Solarized Light", False, "#fdf6e3", "#eee8d5", "#586e75", "#b58900"),
+)
+LIGHT_THEMES: frozenset[str] = frozenset(k for k, _lbl, is_dark, *_rest in THEME_OPTIONS if not is_dark)
+
+
+@dataclass(slots=True)
+class ReaderState:
+    """Per-client reading and playback state."""
+
+    book: Book = field(default_factory=lambda: Book(book_id="", title="", source_format="epub"))
+    chapter_idx: int = 0
+    sentence_idx: int = 0
+    word_id: int = 0
+    is_playing: bool = False
+    voice: str = DEFAULT_VOICE
+    speed: float = 1.0
+    theme: str = "dark"
+    font_name: str = DEFAULT_FONT
+    font_size: int = 19
+    max_width: str = "66cqi"
+    line_height: float = 1.78
+    text_align: str = "left"
+    para_style: str = "spaced"
+    two_column: bool = False
+    continuous_scroll: bool = True
+    llm_url: str = field(default_factory=lambda: DEFAULT_LLM_URL)
+    llm_model: str = field(default_factory=lambda: DEFAULT_LLM_MODEL)
+    llm_api_key: str = field(default_factory=lambda: DEFAULT_LLM_API_KEY)
+    target_language: str = DEFAULT_LANGUAGE
+    background_parse: bool = True
+    hardcover_token: str = DEFAULT_HARDCOVER_TOKEN
+    hardcover_auto_sync: bool = True
+    hardcover_book: HardcoverBook | None = None
+    hf_token: str = DEFAULT_HF_TOKEN
+    sidebar_width: int = 320
+    pdf_preview_width_vw: int = 32
+    tts_bar_collapsed: bool = False
+    loaded_synth: SynthesizedSentence | None = None
+    synth_generation: int = 0
+
+    @property
+    def current_chapter(self) -> Chapter | None:
+        if 0 <= self.chapter_idx < len(self.book.chapters):
+            return self.book.chapters[self.chapter_idx]
+        return None
+
+
+def load_settings() -> dict:
+    """Load persisted UI settings from settings.json (returns empty dict on missing/corrupt file)."""
+    if not SETTINGS_PATH.exists():
+        return {}
+    try:
+        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.warning("Could not load settings from %s: %s", SETTINGS_PATH, exc)
+        return {}
+
+
+def save_settings(state: ReaderState) -> None:
+    """Atomically persist UI preferences (never stores reading position)."""
+    try:
+        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = {k: getattr(state, k) for k in _SETTING_KEYS}
+        tmp = SETTINGS_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(SETTINGS_PATH)
+    except Exception as exc:
+        logger.warning("Could not save settings to %s: %s", SETTINGS_PATH, exc)
+
+
+def apply_saved_settings(state: ReaderState) -> None:
+    """Hydrate a fresh ReaderState from persisted settings.json with validation."""
+    saved = load_settings()
+    for key in _SETTING_KEYS:
+        if key not in saved:
+            continue
+        val = saved[key]
+        if key == "theme" and not any(t[0] == val for t in THEME_OPTIONS):
+            continue
+        if key == "speed" and val not in SPEED_OPTIONS:
+            continue
+        if key == "target_language" and val not in LANGUAGE_OPTIONS:
+            continue
+        if key == "font_size":
+            val = max(14, min(30, int(val)))
+        elif key == "line_height":
+            val = max(1.3, min(2.4, float(val)))
+        elif key == "sidebar_width":
+            val = max(200, min(900, int(val)))
+        elif key == "pdf_preview_width_vw":
+            val = max(22, min(62, int(val)))
+        elif key in ("llm_url", "llm_model", "llm_api_key", "hardcover_token", "hf_token"):
+            val = str(val or "").strip()
+            if key == "llm_url" and not val:
+                val = DEFAULT_LLM_URL
+        setattr(state, key, val)
+
+
+def font_css(font_name: str) -> str:
+    """Resolve a preset or system font family name to a CSS font-family stack."""
+    if font_name in FONT_PRESETS:
+        return FONT_PRESETS[font_name]
+    safe = font_name.replace('"', '\\"')
+    return f'"{safe}", Georgia, serif'
+
+
+def safe_filename_slug(
+    title: str,
+    *,
+    ascii_only: bool = False,
+    fallback: str = "book",
+    max_len: int = 80,
+) -> str:
+    """Sanitize a book title into a safe download filename stem."""
+    chars = [
+        c
+        for c in (title or "")
+        if (not ascii_only or c.isascii()) and (c.isalnum() or c in "-_ ")
+    ]
+    slug = "".join(chars).strip().replace(" ", "_")[:max_len]
+    return slug or fallback
+
+
+def chapter_divider_label(chapter: Chapter) -> str:
+    """Format a chapter/page divider title combining parent chapter group when distinct."""
+    if chapter.group_title and chapter.group_title != chapter.title:
+        return f"{chapter.group_title} · {chapter.title}"
+    return chapter.title

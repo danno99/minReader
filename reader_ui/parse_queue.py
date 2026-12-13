@@ -1,0 +1,267 @@
+"""Priority PDF parse queue, background preemption, and header status strip."""
+
+from __future__ import annotations
+
+import asyncio
+import heapq
+import json
+import logging
+
+from nicegui import ui
+
+from config import LLM_PARALLEL
+from models import Book
+from parser import parse_pdf_page_async
+from routes import media_store
+from storage import has_pdf_source
+
+logger = logging.getLogger(__name__)
+
+
+class ParseQueueMixin:
+    """Manages priority-ordered PDF page parsing, preemption, and header queue telemetry."""
+
+    def _queue_priority_key(self, page_idx: int) -> tuple[int, int]:
+        return (abs(page_idx - self.state.chapter_idx), 0 if page_idx >= self.state.chapter_idx else 1)
+
+    def _set_llm_busy(self, delta: int) -> None:
+        self.inflight_llm_count = max(0, self.inflight_llm_count + delta)
+        try:
+            self.header_spinner.set_visibility(self.inflight_llm_count > 0 and not self.header_queue_bar.visible)
+        except Exception:
+            pass
+
+    def _resolve_waiters(self, page_idx: int, exc: BaseException | None = None) -> None:
+        for fut in self.page_waiters.pop(page_idx, ()):
+            if not fut.done():
+                if isinstance(exc, asyncio.CancelledError):
+                    fut.cancel()
+                elif exc is not None:
+                    fut.set_exception(exc)
+                else:
+                    fut.set_result(page_idx)
+
+    def _cancel_parse_tasks(self) -> None:
+        self.pending_pages.clear()
+        for task in list(self.active_workers.values()):
+            if not task.done():
+                task.cancel()
+        self.active_workers.clear()
+        for p_idx in list(self.page_waiters.keys()):
+            self._resolve_waiters(p_idx, asyncio.CancelledError())
+        try:
+            self._update_header_status()
+        except Exception:
+            pass
+
+    async def _preempt_background_pages(self, exclude: int | None = None) -> None:
+        """Cancel in-flight speculative pages (no active waiters) and re-queue them so urgent work runs first."""
+        cancelled: list[asyncio.Task] = []
+        for p_idx, task in list(self.active_workers.items()):
+            if p_idx != exclude and p_idx not in self.page_waiters and not task.done():
+                task.cancel()
+                self.pending_pages.add(p_idx)
+                cancelled.append(task)
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
+
+    async def toggle_parse_pause(self) -> None:
+        self.parse_paused = not self.parse_paused
+        if self.parse_paused:
+            await self._preempt_background_pages()
+        elif self.state.book.source_format == "pdf" and self.state.background_parse and not self.pending_pages:
+            self._enqueue_full_book(self.state.book)
+        else:
+            self._pump_queue(self.state.book)
+        self._update_header_status()
+
+    def _pump_queue(self, book: Book) -> None:
+        """Fill free LLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
+        if self.state.book is not book or book.source_format != "pdf" or not has_pdf_source(book):
+            return
+        while self.lookup_inflight == 0 and len(self.active_workers) < LLM_PARALLEL and self.pending_pages:
+            if self.parse_paused:
+                urgent = [p for p in self.pending_pages if p in self.page_waiters]
+                if not urgent:
+                    break
+                next_page = min(urgent, key=self._queue_priority_key)
+            else:
+                next_page = min(self.pending_pages, key=self._queue_priority_key)
+            self.pending_pages.discard(next_page)
+            if not (0 <= next_page < len(book.chapters)) or book.chapters[next_page].is_parsed:
+                self._resolve_waiters(next_page)
+                continue
+            if next_page in self.active_workers:
+                continue
+            self.active_workers[next_page] = asyncio.create_task(self._run_page_worker(book, next_page))
+        try:
+            self._update_header_status()
+        except Exception:
+            pass
+
+    def _schedule_batch(self, book: Book, start_idx: int) -> None:
+        """Enqueue an LLM_PARALLEL-sized batch into the priority queue and pump workers."""
+        if book.source_format != "pdf" or not (0 <= start_idx < len(book.chapters)):
+            return
+        for i in range(start_idx, min(len(book.chapters), start_idx + LLM_PARALLEL)):
+            if not book.chapters[i].is_parsed and i not in self.active_workers:
+                self.pending_pages.add(i)
+        self._pump_queue(book)
+
+    def _enqueue_full_book(self, book: Book) -> None:
+        """Enqueue all unparsed PDF pages into the priority queue and pump workers."""
+        if book.source_format != "pdf":
+            return
+        for i, ch in enumerate(book.chapters):
+            if not ch.is_parsed and i not in self.active_workers:
+                self.pending_pages.add(i)
+        self._pump_queue(book)
+
+    async def _run_page_worker(self, book: Book, page_idx: int) -> None:
+        self._set_llm_busy(1)
+        err: BaseException | None = None
+        try:
+            await parse_pdf_page_async(
+                book,
+                page_idx,
+                llm_url=self.state.llm_url,
+                target_language=self.state.target_language,
+                llm_model=self.state.llm_model,
+                llm_api_key=self.state.llm_api_key,
+            )
+            for mid, item in book.media.items():
+                if mid not in media_store:
+                    media_store[mid] = item
+            if self.state.book is book:
+                self._refresh_toc_parsed_state(book, page_idx)
+                if self.state.continuous_scroll and 0 <= page_idx < len(book.chapters):
+                    inner = self._render_chapter_html(book.chapters[page_idx])
+                    self.js(f"window.minReader.updateSectionHtml({page_idx}, {json.dumps(inner)});")
+        except asyncio.CancelledError:
+            err = asyncio.CancelledError()
+            raise
+        except Exception as exc:
+            err = exc
+            logger.warning("Page %d parse failed: %s", page_idx + 1, exc)
+        finally:
+            self._set_llm_busy(-1)
+            if self.active_workers.get(page_idx) is asyncio.current_task():
+                self.active_workers.pop(page_idx, None)
+            if self.state.book is book:
+                self._resolve_waiters(page_idx, err)
+                self._pump_queue(book)
+            else:
+                try:
+                    self._update_header_status()
+                except Exception:
+                    pass
+
+    async def _parse_page(self, book: Book, page_idx: int) -> None:
+        """Enqueue a batch starting at page_idx and await only page_idx itself."""
+        if not (0 <= page_idx < len(book.chapters)) or book.chapters[page_idx].is_parsed:
+            return
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self.page_waiters.setdefault(page_idx, []).append(fut)
+        try:
+            self._schedule_batch(book, page_idx)
+            if book.chapters[page_idx].is_parsed:
+                return
+            await fut
+        finally:
+            waiters = self.page_waiters.get(page_idx)
+            if waiters and fut in waiters:
+                waiters.remove(fut)
+                if not waiters:
+                    self.page_waiters.pop(page_idx, None)
+            if not fut.done():
+                fut.cancel()
+
+    async def reparse_current_page(self) -> None:
+        if self.in_library or self.state.book.source_format != "pdf":
+            return
+        idx = self.state.chapter_idx
+        if not (0 <= idx < len(self.state.book.chapters)):
+            return
+        if idx in self.active_workers and not self.active_workers[idx].done():
+            return
+        if not has_pdf_source(self.state.book):
+            ui.notify("Original PDF not found for re-parsing.", type="warning")
+            return
+        book = self.state.book
+        book.chapters[idx].is_parsed = False
+        await self.render_chapter(idx, preserve_scroll_dom=True)
+        if self.state.book is book and 0 <= idx < len(book.chapters) and book.chapters[idx].is_parsed:
+            ui.notify(f"Re-parsed {book.chapters[idx].title}", type="positive")
+
+    def _update_header_status(self, suffix: str = "") -> None:
+        total = len(self.state.book.chapters)
+        if not self.state.book.book_id or total == 0:
+            self.last_queue_sig = None
+            self.header_queue_html.set_content("")
+            self.header_queue_bar.set_visibility(False)
+            self.header_status_label.set_text("")
+            self.header_status_label.set_visibility(False)
+            self.header_queue_tooltip.set_text("")
+            self.header_queue_tooltip.set_visibility(False)
+            return
+
+        if self.state.book.source_format == "pdf":
+            parsed = sum(1 for c in self.state.book.chapters if c.is_parsed)
+            active = [p + 1 for p in self.active_workers]
+            queued_unparsed = [
+                p for p in self.pending_pages if 0 <= p < total and not self.state.book.chapters[p].is_parsed
+            ]
+            queued_count = len(queued_unparsed)
+            queued = [p + 1 for p in heapq.nsmallest(20, queued_unparsed, key=self._queue_priority_key)]
+            if active or queued_count:
+                pct = (parsed / total * 100.0) if total else 0.0
+                paused_idle = self.parse_paused and not active
+                dot_cls = "queue-dot is-paused" if paused_idle else "queue-dot"
+                status_prefix = "Paused · " if paused_idle else ""
+                strip_html = (
+                    f'<span class="{dot_cls}"></span>'
+                    f'<span class="queue-count">{status_prefix}{parsed}/{total}</span>'
+                    '<span class="queue-progress-track">'
+                    f'<span class="queue-progress-fill" style="width:{pct:.1f}%"></span>'
+                    "</span>"
+                )
+                tip_lines: list[str] = []
+                if paused_idle:
+                    tip_lines.append("Background parsing paused")
+                if active:
+                    tip_lines.append("Processing now: " + ", ".join(f"Page {p}" for p in active))
+                if queued:
+                    tip_shown = " → ".join(f"Page {p}" for p in queued)
+                    tip_extra = f" (+{queued_count - len(queued)} more)" if queued_count > len(queued) else ""
+                    tip_lines.append(f"Up next: {tip_shown}{tip_extra}")
+                tip_lines.append(f"Progress: {parsed}/{total} pages parsed")
+                tip_text = "\n".join(tip_lines)
+
+                sig = (strip_html, tip_text, self.parse_paused)
+                if sig != self.last_queue_sig:
+                    self.last_queue_sig = sig
+                    self.header_queue_html.set_content(strip_html)
+                    self.header_queue_tooltip.set_text(tip_text)
+                    self.parse_pause_btn.props(f'icon={"play_arrow" if self.parse_paused else "pause"}')
+                    self._set_toggle_cls(self.parse_pause_btn, self.parse_paused, "is-paused")
+                self.header_queue_bar.set_visibility(True)
+                self.header_spinner.set_visibility(False)
+                self.header_status_label.set_text("")
+                self.header_status_label.set_visibility(False)
+                self.header_queue_tooltip.set_visibility(True)
+                return
+
+            text = f"{parsed}/{total} parsed"
+        else:
+            text = f"{total} chapters"
+
+        self.last_queue_sig = None
+        self.header_queue_html.set_content("")
+        self.header_queue_bar.set_visibility(False)
+        self.header_queue_tooltip.set_text("")
+        self.header_queue_tooltip.set_visibility(False)
+        if suffix:
+            text = f"{text} · {suffix}"
+        self.header_status_label.set_text(text)
+        self.header_status_label.set_visibility(True)

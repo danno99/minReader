@@ -21,7 +21,20 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["hardcover", "main", "models", "parser", "structured_pages", "tts"]
+py-modules = [
+    "config",
+    "exporter",
+    "hardcover",
+    "llm",
+    "main",
+    "models",
+    "parser",
+    "routes",
+    "storage",
+    "structured_pages",
+    "tts",
+]
+packages = ["reader_ui"]
 
 [tool.ruff]
 target-version = "py312"
