@@ -241,7 +241,11 @@ async def _complete_markdown_chat(
     if not raw_md:
         return empty_html, "", messages
     history = [*messages, {"role": "assistant", "content": raw_md}]
-    return markdown2.markdown(raw_md, extras=["fenced-code-blocks"]), raw_md, history
+    rendered = markdown2.markdown(
+        raw_md,
+        extras=["fenced-code-blocks", "tables", "strike", "task_list", "cuddled-lists", "code-friendly"],
+    )
+    return rendered, raw_md, history
 
 
 def _lang_clause(target_language: str) -> str:
@@ -329,7 +333,13 @@ async def summarize_chapter_async(
     llm_api_key: str = DEFAULT_LLM_API_KEY,
 ) -> tuple[str, str, list[dict[str, str]]]:
     """Summarize the current chapter's parsed text into a crisp bullet recap with follow-up history."""
-    body = chapter_text.strip()[:12000]
+    raw = chapter_text.strip()
+    if len(raw) > 24000:
+        cut = raw[:24000]
+        last_break = max(cut.rfind("\n\n"), cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+        body = (cut[: last_break + 1].strip() if last_break > 12000 else cut.strip()) + "\n\n[Excerpt truncated due to length]"
+    else:
+        body = raw
     if not body:
         return "<p>No parsed text in this chapter yet.</p>", "", []
     user_msg = (

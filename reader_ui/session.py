@@ -95,7 +95,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
 
         # Notes, lookup, PDF preview & Hardcover state
         self.book_annotations: dict = {"bookmarks": [], "highlights": []}
-        self.editing_highlight_id: str | None = None
+        self.editing_note_key: tuple[str, str | int] | None = None
         self.sidebar_tab = "contents"
         self.lookup_generation = 0
         self.lookup_history: list[dict[str, str]] = []

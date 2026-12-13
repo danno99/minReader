@@ -361,6 +361,8 @@ class AnnotationsMixin:
         idx = self.state.chapter_idx
         bms = self.book_annotations["bookmarks"]
         if any(int(b.get("chapter_idx", -1)) == idx for b in bms):
+            if self.editing_note_key == ("bm", idx):
+                self.editing_note_key = None
             self.book_annotations["bookmarks"] = [b for b in bms if int(b.get("chapter_idx", -1)) != idx]
             ui.notify("Bookmark removed", type="info", timeout=1400)
         else:
@@ -393,33 +395,38 @@ class AnnotationsMixin:
         ui.notify("Highlight saved", type="positive", timeout=1400)
 
     def _delete_bookmark(self, ch_idx: int) -> None:
+        if self.editing_note_key == ("bm", ch_idx):
+            self.editing_note_key = None
         self.book_annotations["bookmarks"] = [
             b for b in self.book_annotations["bookmarks"] if int(b.get("chapter_idx", -1)) != ch_idx
         ]
         self._save_and_refresh_notes()
 
     def _delete_highlight(self, hl_id: str) -> None:
-        if self.editing_highlight_id == hl_id:
-            self.editing_highlight_id = None
+        if self.editing_note_key == ("hl", hl_id):
+            self.editing_note_key = None
         self.book_annotations["highlights"] = [
             h for h in self.book_annotations["highlights"] if h.get("id") != hl_id
         ]
         self._save_and_refresh_notes()
 
-    def _edit_highlight_note(self, hl_id: str | None) -> None:
-        self.editing_highlight_id = hl_id
+    def _edit_note(self, key: tuple[str, str | int] | None) -> None:
+        self.editing_note_key = key
         self._refresh_notes_panel()
 
-    def _save_highlight_note(self, hl_id: str, text: str) -> None:
+    def _save_note(self, key: tuple[str, str | int], text: str) -> None:
+        kind, item_id = key
         cleaned = (text or "").strip()
-        for h in self.book_annotations["highlights"]:
-            if h.get("id") == hl_id:
+        items = self.book_annotations["bookmarks"] if kind == "bm" else self.book_annotations["highlights"]
+        for item in items:
+            matched = int(item.get("chapter_idx", -1)) == item_id if kind == "bm" else item.get("id") == item_id
+            if matched:
                 if cleaned:
-                    h["note"] = cleaned
+                    item["note"] = cleaned
                 else:
-                    h.pop("note", None)
+                    item.pop("note", None)
                 break
-        self.editing_highlight_id = None
+        self.editing_note_key = None
         self._save_and_refresh_notes()
 
     def _cycle_highlight_color(self, hl_id: str) -> None:
@@ -470,20 +477,68 @@ class AnnotationsMixin:
                     "No bookmarks or highlights yet. Press B to bookmark a page or select text → Highlight."
                 ).classes("subtle-meta text-xs w-full leading-relaxed py-4 px-1")
                 return
+            def _add_note_btn(note_key: tuple[str, str | int], note_txt: str) -> None:
+                note_b = (
+                    ui.button(icon="edit_note")
+                    .props("flat round dense size=xs")
+                    .classes("opacity-60")
+                    .tooltip("Edit note" if note_txt else "Add note")
+                )
+                note_b.on(
+                    "click.stop",
+                    lambda _e, k=note_key: self._edit_note(None if self.editing_note_key == k else k),
+                )
+
+            def _render_inline_note(note_key: tuple[str, str | int], note_txt: str) -> None:
+                if self.editing_note_key == note_key:
+                    with ui.element("div").classes("w-full note-edit-input").on("click.stop", lambda: None):
+                        inp = (
+                            ui.input(value=note_txt, placeholder="Add a note… (Enter to save)")
+                            .props("dense outlined autofocus")
+                            .classes("w-full text-xs")
+                        )
+                        done_flag = [False]
+
+                        def _commit_note(_e=None, _key=note_key, _inp=inp, _flag=done_flag) -> None:
+                            if _flag[0]:
+                                return
+                            _flag[0] = True
+                            self._save_note(_key, str(_inp.value or ""))
+
+                        def _cancel_note(_e=None, _flag=done_flag) -> None:
+                            if _flag[0]:
+                                return
+                            _flag[0] = True
+                            self._edit_note(None)
+
+                        inp.on("keydown.enter", _commit_note)
+                        inp.on("blur", _commit_note)
+                        inp.on("keydown.escape.stop", _cancel_note)
+                elif note_txt:
+                    ui.label(note_txt).classes("note-card-comment").on(
+                        "click.stop", lambda _e, k=note_key: self._edit_note(k)
+                    ).tooltip("Click to edit note")
+
             if bms:
                 ui.label("Bookmarks").classes("aa-section-label mt-1")
                 for bm in bms:
                     ch_i = int(bm.get("chapter_idx", 0))
+                    bm_key: tuple[str, str | int] = ("bm", ch_i)
+                    note_txt = str(bm.get("note") or "").strip()
                     lbl = str(bm.get("label") or self._current_location_label(ch_i))
                     with ui.element("div").classes("note-card").on("click", lambda _e, c=ch_i: self.render_chapter(c)):
                         with ui.row().classes("w-full items-center justify-between no-wrap gap-1"):
                             ui.label(lbl).classes("text-xs font-medium truncate flex-1")
-                            del_b = ui.button(icon="close").props("flat round dense size=xs").classes("opacity-60")
-                            del_b.on("click.stop", lambda _e, c=ch_i: self._delete_bookmark(c))
+                            with ui.row().classes("items-center gap-0.5 no-wrap"):
+                                _add_note_btn(bm_key, note_txt)
+                                del_b = ui.button(icon="close").props("flat round dense size=xs").classes("opacity-60")
+                                del_b.on("click.stop", lambda _e, c=ch_i: self._delete_bookmark(c))
+                        _render_inline_note(bm_key, note_txt)
             if hls:
                 ui.label("Highlights").classes("aa-section-label mt-2")
                 for hl in hls:
                     hid = str(hl.get("id") or "")
+                    hl_key: tuple[str, str | int] = ("hl", hid)
                     ch_i = int(hl.get("chapter_idx", 0))
                     wid = hl.get("start_wid")
                     col = str(hl.get("color") or "amber")
@@ -499,18 +554,7 @@ class AnnotationsMixin:
                         with ui.row().classes("w-full items-center justify-between no-wrap gap-1 mb-0.5"):
                             ui.label(lbl).classes("search-result-meta m-0 truncate flex-1")
                             with ui.row().classes("items-center gap-0.5 no-wrap"):
-                                note_b = (
-                                    ui.button(icon="edit_note")
-                                    .props("flat round dense size=xs")
-                                    .classes("opacity-60")
-                                    .tooltip("Edit note" if note_txt else "Add note")
-                                )
-                                note_b.on(
-                                    "click.stop",
-                                    lambda _e, h_id=hid: self._edit_highlight_note(
-                                        None if self.editing_highlight_id == h_id else h_id
-                                    ),
-                                )
+                                _add_note_btn(hl_key, note_txt)
                                 col_b = (
                                     ui.button(icon="palette")
                                     .props("flat round dense size=xs")
@@ -521,31 +565,4 @@ class AnnotationsMixin:
                                 del_h = ui.button(icon="close").props("flat round dense size=xs").classes("opacity-60")
                                 del_h.on("click.stop", lambda _e, h_id=hid: self._delete_highlight(h_id))
                         ui.label(str(hl.get("text") or "")).classes("note-card-quote")
-                        if self.editing_highlight_id == hid:
-                            with ui.element("div").classes("w-full note-edit-input").on("click.stop", lambda: None):
-                                inp = (
-                                    ui.input(value=note_txt, placeholder="Add a note… (Enter to save)")
-                                    .props("dense outlined autofocus")
-                                    .classes("w-full text-xs")
-                                )
-                                done_flag = [False]
-
-                                def _commit_note(_e=None, _hid=hid, _inp=inp, _flag=done_flag) -> None:
-                                    if _flag[0]:
-                                        return
-                                    _flag[0] = True
-                                    self._save_highlight_note(_hid, str(_inp.value or ""))
-
-                                def _cancel_note(_e=None, _flag=done_flag) -> None:
-                                    if _flag[0]:
-                                        return
-                                    _flag[0] = True
-                                    self._edit_highlight_note(None)
-
-                                inp.on("keydown.enter", _commit_note)
-                                inp.on("blur", _commit_note)
-                                inp.on("keydown.escape", _cancel_note)
-                        elif note_txt:
-                            ui.label(note_txt).classes("note-card-comment").on(
-                                "click.stop", lambda _e, h_id=hid: self._edit_highlight_note(h_id)
-                            ).tooltip("Click to edit note")
+                        _render_inline_note(hl_key, note_txt)

@@ -717,7 +717,7 @@ class TestCore(unittest.TestCase):
                 self.assertEqual(storage.load_reading_position(book.book_id), (2, 4))
 
                 notes = {
-                    "bookmarks": [{"chapter_idx": 1, "label": "Chapter 1 · Page 2"}],
+                    "bookmarks": [{"chapter_idx": 1, "label": "Chapter 1 · Page 2", "note": "Good summary diagram"}],
                     "highlights": [
                         {
                             "id": "h1",
@@ -738,7 +738,7 @@ class TestCore(unittest.TestCase):
                 self.assertEqual(loaded["highlights"][0]["note"], "Revisit this formula before chapter 4.")
                 md = exporter.export_annotations_markdown("Guide", loaded)
                 self.assertIn("# Guide", md)
-                self.assertIn("- Chapter 1 · Page 2", md)
+                self.assertIn("- Chapter 1 · Page 2 — Good summary diagram", md)
                 self.assertIn("> Important takeaway line.", md)
                 self.assertIn("Revisit this formula before chapter 4.", md)
 
@@ -813,15 +813,26 @@ class TestCore(unittest.TestCase):
             self.assertEqual(hist, [])
             self.assertIn("No parsed text", ans_html)
 
-        canned = "- **Agents** plan and invoke tools.\n- **Memory** persists across turns."
+        canned = (
+            "Summary:\n"
+            "- **Agents** use `tool_call` and $x_1 + x_2$.\n"
+            "- **Memory** persists across turns.\n\n"
+            "| Claim | Source |\n"
+            "|-------|--------|\n"
+            "| Stateless | Fig 2.2 |\n"
+        )
         with patch.object(llm, "post_chat_completion_async", new_callable=AsyncMock, return_value=canned) as mock_chat:
             ans_html, raw_md, hist = asyncio.run(
                 llm.summarize_chapter_async("Chapter 1: Agents", "Agents plan actions and maintain state.")
             )
             mock_chat.assert_awaited_once()
             self.assertEqual(raw_md, canned)
+            self.assertIn("<ul>", ans_html)
             self.assertIn("<li>", ans_html)
             self.assertIn("<strong>Agents</strong>", ans_html)
+            self.assertIn("$x_1 + x_2$", ans_html)
+            self.assertIn("<table>", ans_html)
+            self.assertIn("<td>Stateless</td>", ans_html)
             self.assertEqual([m["role"] for m in hist], ["system", "user", "assistant"])
             self.assertIn("Chapter 1: Agents", hist[1]["content"])
 

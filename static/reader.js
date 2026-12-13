@@ -1026,7 +1026,12 @@
     }
     const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable)) {
-      if (e.key === 'Escape' && e.target && typeof e.target.blur === 'function') {
+      if (
+        e.key === 'Escape' &&
+        e.target &&
+        typeof e.target.blur === 'function' &&
+        !(e.target.closest && e.target.closest('.note-edit-input'))
+      ) {
         e.target.blur();
       }
       return;

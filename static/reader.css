@@ -1578,6 +1578,7 @@ body.is-resizing-sidebar * {
   min-height: 0;
   width: 100%;
   overflow-y: auto;
+  overflow-x: auto;
   padding-right: 4px;
 }
 
@@ -1663,6 +1664,32 @@ body.is-resizing-sidebar * {
 
 .lookup-body ol {
   list-style-type: decimal;
+}
+
+.lookup-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.55em 0 0.75em 0;
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
+.lookup-body th,
+.lookup-body td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.35rem 0.55rem;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: break-word;
+}
+
+.lookup-body th {
+  background-color: var(--bg-pill);
+  font-weight: 650;
+}
+
+.lookup-body tbody tr:nth-child(even) {
+  background-color: var(--bg-pill);
 }
 
 .lookup-followup-q {

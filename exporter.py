@@ -49,7 +49,8 @@ def export_annotations_markdown(book_title: str, annotations: dict) -> str:
         lines.extend(["## Bookmarks", ""])
         for bm in bookmarks:
             label = str(bm.get("label") or f"Section {int(bm.get('chapter_idx', 0)) + 1}")
-            lines.append(f"- {label}")
+            note = _collapse_ws(str(bm.get("note") or ""))
+            lines.append(f"- {label} — {note}" if note else f"- {label}")
         lines.append("")
     if highlights:
         lines.extend(["## Highlights", ""])

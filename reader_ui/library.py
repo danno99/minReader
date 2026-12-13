@@ -249,7 +249,7 @@ class LibraryMixin:
         self.drawer.hide()
         self.in_library = True
         self.last_saved_pos = None
-        self.editing_highlight_id = None
+        self.editing_note_key = None
         self.nav_back.clear()
         self.nav_forward.clear()
         self.book_annotations = {"bookmarks": [], "highlights": []}
@@ -279,7 +279,7 @@ class LibraryMixin:
 
     async def _open_book(self, book: Book, from_cache: bool, expected_gen: int) -> None:
         self.parse_paused = False
-        self.editing_highlight_id = None
+        self.editing_note_key = None
         self.nav_back.clear()
         self.nav_forward.clear()
         self._cancel_hc_sync_debounce()
