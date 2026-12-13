@@ -1266,8 +1266,8 @@ def _clean_raw_outline(raw_toc: list, num_pages: int) -> tuple[list[tuple[int, s
     min_lvl = min(lvl for lvl, _, _ in valid)
     normed = [(lvl - min_lvl + 1, title, p_idx) for lvl, title, p_idx in valid if title and (lvl - min_lvl + 1) <= 2]
 
-    bare_nums = sum(1 for _l, t, _p in normed if _BARE_SECTION_NUM_RE.match(t))
-    l1_pages = [p for l, _t, p in normed if l == 1]
+    bare_nums = sum(1 for _lvl, t, _p in normed if _BARE_SECTION_NUM_RE.match(t))
+    l1_pages = [p for lvl, _t, p in normed if lvl == 1]
     same_page_l1 = sum(1 for a, b in zip(l1_pages, l1_pages[1:]) if a == b)
     same_page_l1_ratio = same_page_l1 / max(1, len(l1_pages))
 
