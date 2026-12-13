@@ -2725,12 +2725,12 @@ async def reader_page() -> None:
 
                         with ui.row().classes("w-full items-center gap-1 no-wrap"):
                             ui.input(
-                                label="HF Token (voice cloning)",
+                                label="HF Token (optional)",
                                 value=state.hf_token,
                                 password=True,
                                 password_toggle_button=True,
                                 on_change=_bind_setting("hf_token", _strip, _after_hf_token),
-                            ).props("dense outlined").classes("flex-1 text-xs")
+                            ).props("dense outlined").classes("flex-1 text-xs").tooltip("Only needed for voice cloning")
                             ui.button("Test", on_click=_test_hf_token).props(
                                 "flat dense no-caps size=sm"
                             ).classes("control-pill px-2 text-xs")
