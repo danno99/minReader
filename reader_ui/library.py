@@ -147,7 +147,7 @@ class LibraryMixin:
         self.in_library = False
         self.library_view.set_visibility(False)
         self._set_reader_chrome(True)
-        self.js("window.minReader.syncHeaderMode(false);")
+        self.js("window.minReader.setInLibrary(false);")
 
     def _set_lib_filter(self, val: str) -> None:
         if self.lib_filter == val:
@@ -256,7 +256,7 @@ class LibraryMixin:
         self.js(
             "window.minReader.clearScrollObserver();"
             "window.minReader.setProgress(0);"
-            "window.minReader.syncHeaderMode(true);"
+            "window.minReader.setInLibrary(true);"
         )
         self.state.book = Book(book_id="", title="", source_format="epub")
         self.state.hardcover_book = None

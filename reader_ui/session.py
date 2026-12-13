@@ -352,12 +352,18 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         show_reader = not self.in_library and bool(self.state.book.book_id)
         has_back = show_reader and bool(self.nav_back)
         has_fwd = show_reader and bool(self.nav_forward)
-        self.nav_back_btn.set_visibility(has_back)
-        self.nav_forward_btn.set_visibility(has_fwd)
-        if has_back:
-            self.nav_back_tip.set_text(f"Back to {self._nav_target_label(self.nav_back[-1])} (Alt+←)")
-        if has_fwd:
-            self.nav_forward_tip.set_text(f"Forward to {self._nav_target_label(self.nav_forward[-1])} (Alt+→)")
+        self.nav_back_btn.set_visibility(show_reader)
+        self.nav_forward_btn.set_visibility(show_reader)
+        self.nav_back_btn.set_enabled(has_back)
+        self.nav_forward_btn.set_enabled(has_fwd)
+        self._set_toggle_cls(self.nav_back_btn, has_back, "is-active")
+        self._set_toggle_cls(self.nav_forward_btn, has_fwd, "is-active")
+        self.nav_back_tip.set_text(
+            f"Back to {self._nav_target_label(self.nav_back[-1])} (Alt+←)" if has_back else "Back (Alt+←)"
+        )
+        self.nav_forward_tip.set_text(
+            f"Forward to {self._nav_target_label(self.nav_forward[-1])} (Alt+→)" if has_fwd else "Forward (Alt+→)"
+        )
 
     def _record_nav_jump(self, prev_idx: int, target_idx: int) -> None:
         if self.in_library or not self.state.book.chapters:
@@ -751,12 +757,12 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
                 ).tooltip("Library")
                 with ui.button(icon="arrow_back", on_click=self.nav_go_back).props(
                     "flat round dense size=sm"
-                ) as self.nav_back_btn:
+                ).classes("nav-history-btn") as self.nav_back_btn:
                     self.nav_back_tip = ui.tooltip("Back (Alt+←)")
                 self.nav_back_btn.set_visibility(False)
                 with ui.button(icon="arrow_forward", on_click=self.nav_go_forward).props(
                     "flat round dense size=sm"
-                ) as self.nav_forward_btn:
+                ).classes("nav-history-btn") as self.nav_forward_btn:
                     self.nav_forward_tip = ui.tooltip("Forward (Alt+→)")
                 self.nav_forward_btn.set_visibility(False)
                 ui.label("minReader").classes("brand-badge hidden sm:inline-block")

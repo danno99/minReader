@@ -11,8 +11,6 @@
     rafId: null,
     lastScrollTime: 0,
     scrollCheckTimer: null,
-    headerHideTimer: null,
-    lastPointerY: 999,
     inLibrary: true,
     pendingMetaHandler: null,
     lastReportedChapter: null,
@@ -20,7 +18,6 @@
     requestedChapters: new Set(),
     suppressObserverUntil: 0,
     highlights: [],
-    lastScrollY: 0,
   };
 
   function getAudio() {
@@ -403,13 +400,8 @@
       }
     },
 
-    syncHeaderMode(inLib) {
+    setInLibrary(inLib) {
       state.inLibrary = Boolean(inLib);
-      clearHeaderHideTimer();
-      setHeaderHidden(false);
-      if (!state.inLibrary) {
-        scheduleHeaderHide(1600);
-      }
     },
 
     focusSearchInput() {
@@ -467,60 +459,10 @@
     return state.inLibrary;
   }
 
-  function hasOpenPopup() {
-    return Boolean(document.querySelector('.q-menu, .q-dialog'));
-  }
-
-  function setHeaderHidden(hidden) {
-    document.documentElement.setAttribute('data-header-hidden', hidden ? '1' : '0');
-  }
-
-  function clearHeaderHideTimer() {
-    if (state.headerHideTimer) {
-      clearTimeout(state.headerHideTimer);
-      state.headerHideTimer = null;
-    }
-  }
-
-  function scheduleHeaderHide(delayMs) {
-    clearHeaderHideTimer();
-    if (isInLibrary() || hasOpenPopup()) {
-      setHeaderHidden(false);
-      return;
-    }
-    state.headerHideTimer = setTimeout(function() {
-      state.headerHideTimer = null;
-      if (!isInLibrary() && !hasOpenPopup() && state.lastPointerY > 64) {
-        setHeaderHidden(true);
-      }
-    }, delayMs);
-  }
-
-  // Throttled + trailing scroll check: updates active page, unparsed lookahead, and always-on calm auto-hide header.
+  // Throttled + trailing scroll check: updates active page and unparsed lookahead.
   let lastScrollCheck = 0;
-  function updateAutoHideHeader() {
-    const y = window.scrollY || window.pageYOffset || 0;
-    if (isInLibrary() || hasOpenPopup()) {
-      clearHeaderHideTimer();
-      setHeaderHidden(false);
-      state.lastScrollY = y;
-      return;
-    }
-    const delta = y - state.lastScrollY;
-    if (delta > 12) {
-      clearHeaderHideTimer();
-      setHeaderHidden(true);
-      state.lastScrollY = y;
-    } else if (delta < -20) {
-      setHeaderHidden(false);
-      scheduleHeaderHide(1800);
-      state.lastScrollY = y;
-    }
-  }
-
   window.addEventListener('scroll', function() {
     hideExplainBtn();
-    updateAutoHideHeader();
     const now = performance.now();
     if (now - lastScrollCheck >= 150) {
       lastScrollCheck = now;
@@ -1072,22 +1014,6 @@
       emit('audio-ended', {});
     });
   }
-
-  // Always-on calm header: reveals on top-edge hover and glides away once pointer returns to reading area.
-  window.addEventListener('mousemove', function(e) {
-    state.lastPointerY = e.clientY;
-    if (isInLibrary()) return;
-    if (e.clientY <= 56) {
-      clearHeaderHideTimer();
-      setHeaderHidden(false);
-    } else if (
-      document.documentElement.getAttribute('data-header-hidden') !== '1' &&
-      !hasOpenPopup() &&
-      !state.headerHideTimer
-    ) {
-      scheduleHeaderHide(1100);
-    }
-  }, { passive: true });
 
   // Keyboard shortcuts: Space, ArrowLeft/Right, Shift+ArrowLeft/Right, Alt+ArrowLeft/Right, [ / ], P, O, B, / or Ctrl+K, ?, Esc.
   document.addEventListener('keydown', function(e) {

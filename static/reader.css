@@ -77,16 +77,9 @@ html, body {
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   min-height: 52px;
-  transition: opacity 220ms ease, transform 240ms ease;
 }
 
-[data-header-hidden="1"] .reader-header {
-  opacity: 0 !important;
-  transform: translateY(-100%) !important;
-  pointer-events: none !important;
-}
-
-/* 2px book progress hairline pinned to top of viewport (stays visible even when header auto-hides) */
+/* 2px book progress hairline pinned to top of viewport */
 .reading-progress-bar {
   position: fixed;
   top: 0;
@@ -940,9 +933,29 @@ blockquote:hover > .block-copy-btn,
   white-space: nowrap;
 }
 
-.reader-header .q-btn.text-primary:not(.mode-btn):not(.queue-toggle-btn):not(.is-active-toggle),
+.reader-header .q-btn.text-primary:not(.mode-btn):not(.queue-toggle-btn):not(.is-active-toggle):not(.nav-history-btn),
 .reader-drawer .q-btn.text-primary:not(.recap-btn) {
   color: var(--text-primary) !important;
+}
+
+.reader-header .q-btn.nav-history-btn {
+  color: var(--text-secondary) !important;
+  background-color: transparent !important;
+  opacity: 0.28 !important;
+  transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.reader-header .q-btn.nav-history-btn .q-icon {
+  color: var(--text-secondary) !important;
+}
+
+.reader-header .q-btn.nav-history-btn.is-active {
+  color: var(--accent) !important;
+  opacity: 1 !important;
+}
+
+.reader-header .q-btn.nav-history-btn.is-active .q-icon {
+  color: var(--accent) !important;
 }
 
 .sidebar-shell {
@@ -1804,12 +1817,6 @@ body.is-resizing-sidebar * {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  transition: top 220ms ease, height 220ms ease;
-}
-
-[data-header-hidden="1"] .pdf-preview-card {
-  top: 12px;
-  height: calc(100vh - 100px);
 }
 
 @media (max-width: 900px) {
