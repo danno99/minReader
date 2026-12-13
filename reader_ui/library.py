@@ -115,7 +115,7 @@ class LibraryMixin:
             ui.label("Library").classes("text-2xl font-bold tracking-tight")
 
             self.library_uploader = ui.upload(
-                label="Drop a PDF or EPUB here to start reading",
+                label="Click or drop a PDF or EPUB here to start reading",
                 auto_upload=True,
                 on_upload=self.handle_upload,
             ).props('accept=".pdf,.epub" flat bordered hide-upload-btn').classes("w-full compact-upload")

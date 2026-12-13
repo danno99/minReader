@@ -1175,6 +1175,20 @@ body.is-resizing-sidebar * {
   font-style: italic;
 }
 
+.compact-upload {
+  cursor: pointer;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.compact-upload:hover {
+  border-color: var(--highlight-ring) !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+}
+
+.compact-upload .q-uploader__header {
+  cursor: pointer;
+}
+
 .compact-upload .q-uploader__list,
 .compact-upload .q-uploader__subtitle {
   display: none !important;

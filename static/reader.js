@@ -828,10 +828,18 @@
     if (word) emit('lookup-request', { text: word, context: getBlockContext(target) });
   });
 
-  // Single delegated click handler: image lightbox, clickable TOC/Index jumps, and .w word seeking.
+  // Single delegated click handler: full-bar file picker, image lightbox, clickable TOC/Index jumps, and .w word seeking.
   document.addEventListener('click', function(e) {
     const el = e.target && e.target.closest ? e.target : null;
     if (!el) return;
+    const uploader = el.closest('.compact-upload');
+    if (uploader) {
+      if (!el.closest('.q-uploader__input, .q-btn')) {
+        const fileInput = uploader.querySelector('input[type="file"]');
+        if (fileInput) fileInput.click();
+      }
+      return;
+    }
     const img = el.closest('.reader-figure img, .pdf-preview-img');
     if (img && img.src) {
       e.preventDefault();
