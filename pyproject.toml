@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["hardcover", "main", "models", "parser", "tts"]
+py-modules = ["hardcover", "main", "models", "parser", "structured_pages", "tts"]
 
 [tool.ruff]
 target-version = "py312"

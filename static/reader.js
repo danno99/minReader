@@ -11,16 +11,24 @@
     rafId: null,
     lastScrollTime: 0,
     scrollCheckTimer: null,
-    focusPeekTimer: null,
+    headerHideTimer: null,
+    lastPointerY: 999,
+    inLibrary: true,
     pendingMetaHandler: null,
     lastReportedChapter: null,
     sections: null,
     requestedChapters: new Set(),
     suppressObserverUntil: 0,
+    highlights: [],
+    lastScrollY: 0,
   };
 
   function getAudio() {
     return document.getElementById('reader-audio');
+  }
+
+  function emit(name, payload) {
+    if (typeof emitEvent === 'function') emitEvent(name, payload);
   }
 
   function setHighlight(chapterIdx, wordId, shouldScroll) {
@@ -229,8 +237,44 @@
         el.innerHTML = innerHtml;
         el.dataset.parsed = '1';
         enhanceContent(el);
+        paintHighlightsIn(el, chapterIdx);
       }
       state.requestedChapters.delete(chapterIdx);
+    },
+
+    applyHighlights(list) {
+      state.highlights = Array.isArray(list) ? list : [];
+      document.querySelectorAll('.reader-canvas .w.hl-mark').forEach((el) => {
+        el.classList.remove('hl-mark', 'hl-amber', 'hl-green', 'hl-blue', 'hl-pink');
+      });
+      paintHighlightsIn(document.querySelector('.reader-canvas'), null);
+    },
+
+    setProgress(pct) {
+      const bar = document.querySelector('.reading-progress-fill');
+      if (bar) bar.style.width = Math.max(0, Math.min(100, Number(pct) || 0)).toFixed(2) + '%';
+    },
+
+    setPdfPreviewWidth(vw) {
+      const card = document.querySelector('.pdf-preview-card');
+      if (!card) return;
+      const clamped = Math.max(22, Math.min(62, Number(vw) || 32));
+      card.style.flexBasis = clamped + 'vw';
+      card.style.width = clamped + 'vw';
+    },
+
+    downloadTextFile(filename, content) {
+      try {
+        const blob = new Blob([content || ''], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename || 'notes.md';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (e) {}
     },
 
     checkVisibleUnparsed() {
@@ -290,13 +334,13 @@
         if (rect.bottom >= -margin) consider(sections[i], rect);
       }
 
-      if (!Number.isNaN(activeIdx) && activeIdx !== state.lastReportedChapter && typeof emitEvent === 'function') {
+      if (!Number.isNaN(activeIdx) && activeIdx !== state.lastReportedChapter) {
         state.lastReportedChapter = activeIdx;
-        emitEvent('chapter-active', { chapter_idx: activeIdx });
+        emit('chapter-active', { chapter_idx: activeIdx });
       }
-      if (bestUnparsedIdx !== null && typeof emitEvent === 'function') {
+      if (bestUnparsedIdx !== null) {
         state.requestedChapters.add(bestUnparsedIdx);
-        emitEvent('chapter-visible', { chapter_idx: bestUnparsedIdx });
+        emit('chapter-visible', { chapter_idx: bestUnparsedIdx });
       }
     },
 
@@ -348,20 +392,13 @@
       }
     },
 
-    setFocusMode(enabled) {
-      const on = Boolean(enabled);
-      document.documentElement.setAttribute('data-focus', on ? '1' : '0');
-      document.documentElement.classList.remove('focus-peek');
-      if (state.focusPeekTimer) {
-        clearTimeout(state.focusPeekTimer);
-        state.focusPeekTimer = null;
+    syncHeaderMode(inLib) {
+      state.inLibrary = Boolean(inLib);
+      clearHeaderHideTimer();
+      setHeaderHidden(false);
+      if (!state.inLibrary) {
+        scheduleHeaderHide(1600);
       }
-      return on;
-    },
-
-    toggleFocusMode() {
-      const currentlyOn = document.documentElement.getAttribute('data-focus') === '1';
-      return this.setFocusMode(!currentlyOn);
     },
 
     focusSearchInput() {
@@ -415,9 +452,64 @@
     }, 80);
   }
 
-  // Throttled + trailing scroll check: updates active page & unparsed lookahead even during fast scrolling.
+  function isInLibrary() {
+    return state.inLibrary;
+  }
+
+  function hasOpenPopup() {
+    return Boolean(document.querySelector('.q-menu, .q-dialog'));
+  }
+
+  function setHeaderHidden(hidden) {
+    document.documentElement.setAttribute('data-header-hidden', hidden ? '1' : '0');
+  }
+
+  function clearHeaderHideTimer() {
+    if (state.headerHideTimer) {
+      clearTimeout(state.headerHideTimer);
+      state.headerHideTimer = null;
+    }
+  }
+
+  function scheduleHeaderHide(delayMs) {
+    clearHeaderHideTimer();
+    if (isInLibrary() || hasOpenPopup()) {
+      setHeaderHidden(false);
+      return;
+    }
+    state.headerHideTimer = setTimeout(function() {
+      state.headerHideTimer = null;
+      if (!isInLibrary() && !hasOpenPopup() && state.lastPointerY > 64) {
+        setHeaderHidden(true);
+      }
+    }, delayMs);
+  }
+
+  // Throttled + trailing scroll check: updates active page, unparsed lookahead, and always-on calm auto-hide header.
   let lastScrollCheck = 0;
+  function updateAutoHideHeader() {
+    const y = window.scrollY || window.pageYOffset || 0;
+    if (isInLibrary() || hasOpenPopup()) {
+      clearHeaderHideTimer();
+      setHeaderHidden(false);
+      state.lastScrollY = y;
+      return;
+    }
+    const delta = y - state.lastScrollY;
+    if (delta > 12) {
+      clearHeaderHideTimer();
+      setHeaderHidden(true);
+      state.lastScrollY = y;
+    } else if (delta < -20) {
+      setHeaderHidden(false);
+      scheduleHeaderHide(1800);
+      state.lastScrollY = y;
+    }
+  }
+
   window.addEventListener('scroll', function() {
+    hideExplainBtn();
+    updateAutoHideHeader();
     const now = performance.now();
     if (now - lastScrollCheck >= 150) {
       lastScrollCheck = now;
@@ -431,8 +523,57 @@
     }, 150);
   }, { passive: true });
 
+  function paintHighlightsIn(root, onlyChapterIdx) {
+    if (!root || !state.highlights.length) return;
+    for (let i = 0; i < state.highlights.length; i++) {
+      const hl = state.highlights[i];
+      if (onlyChapterIdx !== null && hl.chapter_idx !== onlyChapterIdx) continue;
+      if (typeof hl.start_wid !== 'number' || typeof hl.end_wid !== 'number') continue;
+      const colorCls = 'hl-' + (hl.color || 'amber');
+      for (let w = hl.start_wid; w <= hl.end_wid; w++) {
+        const el = document.getElementById('w' + hl.chapter_idx + '-' + w);
+        if (el && root.contains(el)) el.classList.add('hl-mark', colorCls);
+      }
+    }
+  }
+
+  function parseWordSpanId(el) {
+    if (!el || !el.id || el.id.charAt(0) !== 'w') return null;
+    const dash = el.id.indexOf('-');
+    if (dash <= 1) return null;
+    const ch = parseInt(el.id.slice(1, dash), 10);
+    const wid = parseInt(el.id.slice(dash + 1), 10);
+    return (!Number.isNaN(ch) && !Number.isNaN(wid)) ? { ch, wid } : null;
+  }
+
+  function getSelectionWordRange(range) {
+    const canvas = document.querySelector('.reader-canvas');
+    if (!canvas || !range) return null;
+    const root = range.commonAncestorContainer.nodeType === 1
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement;
+    if (!root) return null;
+    const single = root.closest ? root.closest('.w') : null;
+    if (single) {
+      const p = parseWordSpanId(single);
+      return p ? { chapter_idx: p.ch, start_wid: p.wid, end_wid: p.wid } : null;
+    }
+    const spans = root.querySelectorAll ? root.querySelectorAll('.w') : [];
+    let first = null;
+    let last = null;
+    for (let i = 0; i < spans.length; i++) {
+      if (!range.intersectsNode(spans[i])) continue;
+      const p = parseWordSpanId(spans[i]);
+      if (!p) continue;
+      if (!first) first = p;
+      if (p.ch === first.ch) last = p;
+    }
+    return (first && last) ? { chapter_idx: first.ch, start_wid: first.wid, end_wid: last.wid } : null;
+  }
+
   const COPY_ICON_SVG = '<svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
   const CHECK_ICON_SVG = '<svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+  const HIGHLIGHT_ICON_SVG = '<svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>';
 
   function copyToClipboard(text) {
     if (!text) return Promise.resolve(false);
@@ -509,6 +650,31 @@
       ev.stopPropagation();
     });
 
+    const hlBtn = document.createElement('button');
+    hlBtn.type = 'button';
+    hlBtn.className = 'selection-pill-btn';
+    hlBtn.innerHTML = HIGHLIGHT_ICON_SVG + '<span>Highlight</span>';
+    hlBtn.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (pendingLookup) {
+        const payload = {
+          text: pendingLookup.text,
+          chapter_idx: pendingLookup.chapter_idx,
+          start_wid: pendingLookup.start_wid,
+          end_wid: pendingLookup.end_wid,
+          color: 'amber',
+        };
+        if (typeof payload.chapter_idx === 'number' && typeof payload.start_wid === 'number') {
+          state.highlights.push(payload);
+          paintHighlightsIn(document.querySelector('.reader-canvas'), payload.chapter_idx);
+        }
+        emit('add-highlight', payload);
+      }
+      hideExplainBtn();
+      try { window.getSelection().removeAllRanges(); } catch (e) {}
+    });
+
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'selection-pill-btn';
@@ -529,13 +695,12 @@
     expBtn.addEventListener('click', function(ev) {
       ev.preventDefault();
       ev.stopPropagation();
-      if (pendingLookup && typeof emitEvent === 'function') {
-        emitEvent('lookup-request', pendingLookup);
-      }
+      if (pendingLookup) emit('lookup-request', pendingLookup);
       hideExplainBtn();
       try { window.getSelection().removeAllRanges(); } catch (e) {}
     });
 
+    explainBtn.appendChild(hlBtn);
     explainBtn.appendChild(copyBtn);
     explainBtn.appendChild(expBtn);
     document.body.appendChild(explainBtn);
@@ -545,7 +710,7 @@
   function getBlockContext(node) {
     const el = (node && node.nodeType === 1) ? node : (node ? node.parentElement : null);
     if (!el) return '';
-    const block = el.closest('p, li, blockquote, pre, h1, h2, h3, h4, figcaption, td, th, dt, dd');
+    const block = el.closest('p, li, blockquote, pre, h1, h2, h3, h4, figcaption, td, th, dt, dd, .toc-row-item, .idx-entry');
     return block ? (block.innerText || block.textContent || '').trim() : '';
   }
 
@@ -572,7 +737,16 @@
         hideExplainBtn();
         return;
       }
-      pendingLookup = { text: text, context: getBlockContext(anchorEl) };
+      const wRange = getSelectionWordRange(range);
+      const secEl = anchorEl.closest('.reader-section');
+      const fallbackCh = secEl ? parseInt(secEl.dataset.chapter, 10) : null;
+      pendingLookup = {
+        text: text,
+        context: getBlockContext(anchorEl),
+        chapter_idx: wRange ? wRange.chapter_idx : (Number.isNaN(fallbackCh) ? null : fallbackCh),
+        start_wid: wRange ? wRange.start_wid : null,
+        end_wid: wRange ? wRange.end_wid : null,
+      };
       const btn = ensureExplainBtn();
       btn.style.display = 'inline-flex';
       const pillW = btn.offsetWidth || 148;
@@ -616,28 +790,57 @@
     }
   }, true);
 
-  window.addEventListener('scroll', hideExplainBtn, { passive: true });
-
-  // Double-click any word -> instant dictionary/explanation lookup without moving cursor.
+  // Double-click: reset sidebar/PDF resizer handles, or instant word definition inside .reader-canvas.
   document.addEventListener('dblclick', function(e) {
-    const target = e.target.closest('.w');
+    const el = e.target && e.target.closest ? e.target : null;
+    if (!el) return;
+    const sbHandle = el.closest('.sidebar-resizer');
+    if (sbHandle) {
+      const ctx = getSidebarContext(sbHandle);
+      if (ctx) {
+        applySidebarWidth(ctx, 320);
+        emit('sidebar-resize', { width: 320 });
+      }
+      return;
+    }
+    if (el.closest('.pdf-resizer')) {
+      window.minReader.setPdfPreviewWidth(32);
+      emit('pdf-preview-resize', { width_vw: 32 });
+      return;
+    }
+    const target = el.closest('.w');
     if (!target || !target.closest('.reader-canvas')) return;
     cancelPendingWordClick();
     hideExplainBtn();
     const sel = window.getSelection ? window.getSelection().toString().trim() : '';
     const word = sel || (target.textContent || '').trim();
-    if (word && typeof emitEvent === 'function') {
-      emitEvent('lookup-request', { text: word, context: getBlockContext(target) });
-    }
+    if (word) emit('lookup-request', { text: word, context: getBlockContext(target) });
   });
 
-  // Delegate clicks on any .w span inside .reader-canvas:
-  // - Single click (no drag, no selection, not double-click) -> jump & read
-  // - Double-click -> instant word lookup without moving cursor
-  // - Drag-select -> select text & show "✦ Explain" without moving cursor
-  // - Alt+Click -> instant word lookup without moving cursor
+  // Single delegated click handler: image lightbox, clickable TOC/Index jumps, and .w word seeking.
   document.addEventListener('click', function(e) {
-    const target = e.target.closest('.w');
+    const el = e.target && e.target.closest ? e.target : null;
+    if (!el) return;
+    const img = el.closest('.reader-figure img, .pdf-preview-img');
+    if (img && img.src) {
+      e.preventDefault();
+      openLightbox(img);
+      return;
+    }
+    const jumpEl = el.closest('[data-jump-page]');
+    if (jumpEl && jumpEl.closest('.reader-canvas')) {
+      if (wasDragSelect) return;
+      const sel = window.getSelection ? window.getSelection().toString().trim() : '';
+      if (sel) return;
+      const targetIdx = parseInt(jumpEl.dataset.jumpPage, 10);
+      if (!Number.isNaN(targetIdx)) {
+        e.preventDefault();
+        e.stopPropagation();
+        emit('jump-page', { chapter_idx: targetIdx });
+      }
+      return;
+    }
+    const target = el.closest('.w');
     if (!target || !target.closest('.reader-canvas') || target.closest('a[href]')) return;
     if (e.detail >= 2 || wasDragSelect) {
       cancelPendingWordClick();
@@ -653,22 +856,20 @@
       e.preventDefault();
       e.stopPropagation();
       const word = (target.textContent || '').trim();
-      if (word && typeof emitEvent === 'function') {
-        emitEvent('lookup-request', { text: word, context: getBlockContext(target) });
-      }
+      if (word) emit('lookup-request', { text: word, context: getBlockContext(target) });
       return;
     }
     const idStr = target.id || '';
     const dash = idStr.indexOf('-');
     const chIdx = (idStr.charAt(0) === 'w' && dash > 1) ? parseInt(idStr.slice(1, dash), 10) : NaN;
     const wordId = dash >= 0 ? parseInt(idStr.slice(dash + 1), 10) : NaN;
-    if (!Number.isNaN(chIdx) && !Number.isNaN(wordId) && typeof emitEvent === 'function') {
+    if (!Number.isNaN(chIdx) && !Number.isNaN(wordId)) {
       cancelPendingWordClick();
       wordClickTimer = setTimeout(function() {
         wordClickTimer = null;
         const activeSel = window.getSelection ? window.getSelection().toString().trim() : '';
         if (activeSel) return;
-        emitEvent('word-click', { chapter_idx: chIdx, word_id: wordId });
+        emit('word-click', { chapter_idx: chIdx, word_id: wordId });
       }, 300);
     }
   });
@@ -784,6 +985,9 @@
     if (root.matches && root.matches('pre:not([data-copy="1"]), blockquote:not([data-copy="1"])')) {
       attachCopyButton(root);
     }
+    if (root.closest && root.closest('.reader-canvas')) {
+      paintHighlightsIn(root, null);
+    }
     renderMathIn(root);
   }
 
@@ -829,16 +1033,15 @@
     });
   }
 
-  // Notify Python when a sentence finishes playing.
-  document.addEventListener('DOMContentLoaded', () => {
+  function initOnce() {
     attachAudioEvents();
     attachContentObservers();
-  });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initOnce);
+  else initOnce();
   window.addEventListener('load', () => {
     document.querySelectorAll('.reader-canvas, .lookup-body').forEach(renderMathIn);
   });
-  attachAudioEvents();
-  attachContentObservers();
   function attachAudioEvents() {
     const audio = getAudio();
     if (!audio || audio.dataset.eventsAttached) return;
@@ -847,36 +1050,33 @@
     audio.addEventListener('pause', stopSyncLoop);
     audio.addEventListener('ended', function() {
       stopSyncLoop();
-      if (typeof emitEvent === 'function') {
-        emitEvent('audio-ended', {});
-      }
+      emit('audio-ended', {});
     });
   }
 
-  // In Focus Mode, briefly reveal header & controls on mouse movement, then hide again.
-  let lastFocusPeek = 0;
-  window.addEventListener('mousemove', function() {
-    if (document.documentElement.getAttribute('data-focus') !== '1') return;
-    const now = performance.now();
-    if (now - lastFocusPeek >= 250 || !document.documentElement.classList.contains('focus-peek')) {
-      lastFocusPeek = now;
-      document.documentElement.classList.add('focus-peek');
+  // Always-on calm header: reveals on top-edge hover and glides away once pointer returns to reading area.
+  window.addEventListener('mousemove', function(e) {
+    state.lastPointerY = e.clientY;
+    if (isInLibrary()) return;
+    if (e.clientY <= 56) {
+      clearHeaderHideTimer();
+      setHeaderHidden(false);
+    } else if (
+      document.documentElement.getAttribute('data-header-hidden') !== '1' &&
+      !hasOpenPopup() &&
+      !state.headerHideTimer
+    ) {
+      scheduleHeaderHide(1100);
     }
-    if (state.focusPeekTimer) clearTimeout(state.focusPeekTimer);
-    state.focusPeekTimer = setTimeout(function() {
-      document.documentElement.classList.remove('focus-peek');
-      state.focusPeekTimer = null;
-    }, 2200);
   }, { passive: true });
 
-  // Keyboard shortcuts: Space, ArrowLeft/Right, Shift+ArrowLeft/Right, [ / ], F (focus), / or Ctrl+K (search), Esc.
+  // Keyboard shortcuts: Space, ArrowLeft/Right, Shift+ArrowLeft/Right, [ / ], P, O, B, / or Ctrl+K, ?, Esc.
   document.addEventListener('keydown', function(e) {
-    const lib = document.querySelector('.library-view');
-    const inLibrary = Boolean(lib && lib.offsetParent !== null);
+    const inLibrary = isInLibrary();
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       if (inLibrary) return;
       e.preventDefault();
-      if (typeof emitEvent === 'function') emitEvent('open-search', {});
+      emit('open-search', {});
       return;
     }
     const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
@@ -892,53 +1092,33 @@
         return;
       }
       hideExplainBtn();
-      if (typeof emitEvent === 'function') emitEvent('close-lookup', {});
-      if (document.documentElement.getAttribute('data-focus') === '1') {
-        e.preventDefault();
-        window.minReader.setFocusMode(false);
-      }
+      emit('close-lookup', {});
       return;
     }
     if (inLibrary) return;
-    if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'f' || e.key === 'F')) {
-      e.preventDefault();
-      window.minReader.toggleFocusMode();
-      return;
-    }
-    if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'o' || e.key === 'O')) {
-      e.preventDefault();
-      if (typeof emitEvent === 'function') emitEvent('toggle-pdf-preview', {});
-      return;
-    }
-    if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'p' || e.key === 'P')) {
-      e.preventDefault();
-      if (typeof emitEvent === 'function') emitEvent('open-page-jump', {});
-      return;
-    }
-    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '/') {
-      e.preventDefault();
-      if (typeof emitEvent === 'function') emitEvent('open-search', {});
-      return;
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      const k = e.key.toLowerCase();
+      if (k === 'o') { e.preventDefault(); emit('toggle-pdf-preview', {}); return; }
+      if (k === 'p') { e.preventDefault(); emit('open-page-jump', {}); return; }
+      if (k === 'b') { e.preventDefault(); emit('toggle-bookmark', {}); return; }
+      if (e.key === '?') { e.preventDefault(); emit('toggle-shortcuts', {}); return; }
+      if (k === '/') { e.preventDefault(); emit('open-search', {}); return; }
     }
     if (e.code === 'Space') {
       e.preventDefault();
-      if (typeof emitEvent === 'function') emitEvent('reader-key', { action: 'toggle' });
+      emit('reader-key', { action: 'toggle' });
     } else if (e.code === 'ArrowRight') {
       e.preventDefault();
-      if (typeof emitEvent === 'function') {
-        emitEvent('reader-key', { action: e.shiftKey ? 'next-sentence' : 'next-word' });
-      }
+      emit('reader-key', { action: e.shiftKey ? 'next-sentence' : 'next-word' });
     } else if (e.code === 'ArrowLeft') {
       e.preventDefault();
-      if (typeof emitEvent === 'function') {
-        emitEvent('reader-key', { action: e.shiftKey ? 'prev-sentence' : 'prev-word' });
-      }
+      emit('reader-key', { action: e.shiftKey ? 'prev-sentence' : 'prev-word' });
     } else if (e.key === '[') {
       e.preventDefault();
-      if (typeof emitEvent === 'function') emitEvent('reader-key', { action: 'prev-page' });
+      emit('reader-key', { action: 'prev-page' });
     } else if (e.key === ']') {
       e.preventDefault();
-      if (typeof emitEvent === 'function') emitEvent('reader-key', { action: 'next-page' });
+      emit('reader-key', { action: 'next-page' });
     }
   });
 
@@ -951,10 +1131,7 @@
     return true;
   }
 
-  document.addEventListener('click', function(e) {
-    const img = e.target && e.target.closest ? e.target.closest('.reader-figure img, .pdf-preview-img') : null;
-    if (!img || !img.src) return;
-    e.preventDefault();
+  function openLightbox(img) {
     closeLightbox();
     const overlay = document.createElement('div');
     overlay.className = 'reader-lightbox';
@@ -973,10 +1150,10 @@
     overlay.addEventListener('click', closeLightbox);
     document.body.appendChild(overlay);
     lightboxEl = overlay;
-  });
+  }
 
-  // Drag-to-resize handle on the right edge of the sidebar (persists via sidebar-resize event)
-  let resizeDrag = null;
+  // Unified drag-to-resize engine for sidebar edge (.sidebar-resizer) and Original PDF panel (.pdf-resizer)
+  let activeResize = null;
   function getSidebarContext(handle) {
     const drawerEl = handle.closest('.q-drawer');
     if (!drawerEl) return null;
@@ -991,19 +1168,21 @@
   }
 
   document.addEventListener('pointerdown', function(e) {
-    const handle = e.target && e.target.closest ? e.target.closest('.sidebar-resizer') : null;
+    const handle = e.target && e.target.closest ? e.target.closest('.sidebar-resizer, .pdf-resizer') : null;
     if (!handle) return;
-    const ctx = getSidebarContext(handle);
-    if (!ctx) return;
+    if (handle.classList.contains('sidebar-resizer')) {
+      const ctx = getSidebarContext(handle);
+      if (!ctx) return;
+      const startW = ctx.drawerEl.getBoundingClientRect().width;
+      activeResize = { kind: 'sidebar', handle, ctx, startX: e.clientX, startW, value: Math.round(startW) };
+    } else {
+      const card = handle.closest('.pdf-preview-card');
+      if (!card) return;
+      const vw = window.innerWidth || 1200;
+      const startW = card.getBoundingClientRect().width;
+      activeResize = { kind: 'pdf', handle, card, vw, startX: e.clientX, startW, value: Math.round((startW / vw) * 100) };
+    }
     e.preventDefault();
-    const startW = ctx.drawerEl.getBoundingClientRect().width;
-    resizeDrag = {
-      handle,
-      ctx,
-      startX: e.clientX,
-      startW,
-      currentW: Math.round(startW),
-    };
     handle.classList.add('is-dragging');
     document.body.classList.add('is-resizing-sidebar');
     if (handle.setPointerCapture) {
@@ -1012,30 +1191,30 @@
   });
 
   document.addEventListener('pointermove', function(e) {
-    if (!resizeDrag) return;
-    const maxW = Math.max(320, Math.round(window.innerWidth * 0.55));
-    const nextW = Math.round(Math.max(200, Math.min(maxW, resizeDrag.startW + (e.clientX - resizeDrag.startX))));
-    resizeDrag.currentW = nextW;
-    applySidebarWidth(resizeDrag.ctx, nextW);
+    if (!activeResize) return;
+    if (activeResize.kind === 'sidebar') {
+      const maxW = Math.max(320, Math.round(window.innerWidth * 0.55));
+      const nextW = Math.round(Math.max(200, Math.min(maxW, activeResize.startW + (e.clientX - activeResize.startX))));
+      activeResize.value = nextW;
+      applySidebarWidth(activeResize.ctx, nextW);
+    } else {
+      const nextPx = activeResize.startW + (activeResize.startX - e.clientX);
+      const nextVw = Math.round(Math.max(22, Math.min(62, (nextPx / activeResize.vw) * 100)));
+      activeResize.value = nextVw;
+      activeResize.card.style.flexBasis = nextVw + 'vw';
+      activeResize.card.style.width = nextVw + 'vw';
+    }
   });
 
-  function finishSidebarResize() {
-    if (!resizeDrag) return;
-    const finalW = resizeDrag.currentW;
-    resizeDrag.handle.classList.remove('is-dragging');
+  function finishResize() {
+    if (!activeResize) return;
+    const r = activeResize;
+    activeResize = null;
+    r.handle.classList.remove('is-dragging');
     document.body.classList.remove('is-resizing-sidebar');
-    resizeDrag = null;
-    if (typeof emitEvent === 'function') emitEvent('sidebar-resize', { width: finalW });
+    if (r.kind === 'sidebar') emit('sidebar-resize', { width: r.value });
+    else emit('pdf-preview-resize', { width_vw: r.value });
   }
-  document.addEventListener('pointerup', finishSidebarResize);
-  document.addEventListener('pointercancel', finishSidebarResize);
-
-  document.addEventListener('dblclick', function(e) {
-    const handle = e.target && e.target.closest ? e.target.closest('.sidebar-resizer') : null;
-    if (!handle) return;
-    const ctx = getSidebarContext(handle);
-    if (!ctx) return;
-    applySidebarWidth(ctx, 320);
-    if (typeof emitEvent === 'function') emitEvent('sidebar-resize', { width: 320 });
-  });
+  document.addEventListener('pointerup', finishResize);
+  document.addEventListener('pointercancel', finishResize);
 })();

@@ -17,45 +17,17 @@ CACHE_BOOKS_DIR = Path(
 
 
 @dataclass(slots=True)
-class Word:
-    """A single displayable, clickable word within a chapter."""
-
-    word_id: int
-    sentence_id: int
-    text: str
-
-
-@dataclass(slots=True)
 class Sentence:
-    """A sentence belonging to a chapter, composed of indexed words."""
+    """A sentence belonging to a chapter, with its contiguous word-ID range [w0, w1)."""
 
     sentence_id: int
-    chapter_id: int
     text: str
-    words: list[Word] = field(default_factory=list)
-    paragraph_index: int = 0
+    w0: int = 0
+    word_count: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "sentence_id": self.sentence_id,
-            "chapter_id": self.chapter_id,
-            "text": self.text,
-            "w0": self.words[0].word_id if self.words else 0,
-            "paragraph_index": self.paragraph_index,
-        }
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Sentence:
-        sid = int(d["sentence_id"])
-        text = str(d["text"])
-        w0 = int(d.get("w0", 0))
-        return cls(
-            sentence_id=sid,
-            chapter_id=int(d["chapter_id"]),
-            text=text,
-            words=[Word(word_id=w0 + i, sentence_id=sid, text=tok) for i, tok in enumerate(text.split())],
-            paragraph_index=int(d.get("paragraph_index", 0)),
-        )
+    @property
+    def w1(self) -> int:
+        return self.w0 + self.word_count
 
 
 @dataclass(slots=True)
@@ -65,7 +37,6 @@ class MediaItem:
     media_id: str
     mime_type: str
     _data: bytes = b""
-    alt: str = ""
     disk_path: Path | None = None
 
     def __init__(
@@ -73,13 +44,11 @@ class MediaItem:
         media_id: str,
         mime_type: str,
         data: bytes = b"",
-        alt: str = "",
         disk_path: Path | None = None,
     ) -> None:
         self.media_id = media_id
         self.mime_type = mime_type
         self._data = data
-        self.alt = alt
         self.disk_path = disk_path
 
     @property
@@ -108,13 +77,11 @@ class MediaItem:
                 "media_id": self.media_id,
                 "mime_type": self.mime_type,
                 "file_name": file_name,
-                "alt": self.alt,
             }
         return {
             "media_id": self.media_id,
             "mime_type": self.mime_type,
             "data_b64": base64.b64encode(self.data).decode("ascii"),
-            "alt": self.alt,
         }
 
     @classmethod
@@ -123,16 +90,12 @@ class MediaItem:
             return cls(
                 media_id=str(d["media_id"]),
                 mime_type=str(d["mime_type"]),
-                data=b"",
-                alt=str(d.get("alt", "")),
                 disk_path=media_dir / str(d["file_name"]),
             )
-        data = base64.b64decode(d["data_b64"]) if "data_b64" in d else b""
         return cls(
             media_id=str(d["media_id"]),
             mime_type=str(d["mime_type"]),
-            data=data,
-            alt=str(d.get("alt", "")),
+            data=base64.b64decode(d["data_b64"]) if "data_b64" in d else b"",
         )
 
 
@@ -149,24 +112,19 @@ class Chapter:
 
     @property
     def word_count(self) -> int:
-        for sent in reversed(self.sentences):
-            if sent.words:
-                return sent.words[-1].word_id + 1
-        return 0
+        return self.sentences[-1].w1 if self.sentences else 0
 
-    def get_word(self, word_id: int) -> Word | None:
+    def find_sentence_for_word(self, word_id: int) -> int | None:
         lo, hi = 0, len(self.sentences) - 1
         while lo <= hi:
             mid = (lo + hi) >> 1
-            words = self.sentences[mid].words
-            if not words:
-                return None
-            if word_id < words[0].word_id:
+            sent = self.sentences[mid]
+            if word_id < sent.w0:
                 hi = mid - 1
-            elif word_id > words[-1].word_id:
+            elif word_id >= sent.w1:
                 lo = mid + 1
             else:
-                return words[word_id - words[0].word_id]
+                return sent.sentence_id
         return None
 
     def to_dict(self) -> dict[str, Any]:
@@ -175,7 +133,7 @@ class Chapter:
             "title": self.title,
         }
         if self.sentences:
-            d["sentences"] = [s.to_dict() for s in self.sentences]
+            d["sentences"] = [s.text for s in self.sentences]
         if not self.is_parsed:
             d["is_parsed"] = False
         if self.group_title:
@@ -186,10 +144,18 @@ class Chapter:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Chapter:
+        sentences: list[Sentence] = []
+        w0 = 0
+        for sid, raw in enumerate(d.get("sentences", [])):
+            if not isinstance(raw, str):
+                raise ValueError("Incompatible cached sentence format")
+            wc = len(raw.split())
+            sentences.append(Sentence(sentence_id=sid, text=raw, w0=w0, word_count=wc))
+            w0 += wc
         return cls(
             chapter_id=int(d["chapter_id"]),
             title=str(d["title"]),
-            sentences=[Sentence.from_dict(s) for s in d.get("sentences", [])],
+            sentences=sentences,
             is_parsed=bool(d.get("is_parsed", True)),
             group_title=str(d.get("group_title", "")),
             rendered_html=str(d.get("rendered_html", "")),

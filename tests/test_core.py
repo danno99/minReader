@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import pathlib
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pymupdf
 from ebooklib import epub
 
 import parser as reader_parser
-from models import Book, Chapter, MediaItem, Sentence, Word
+import structured_pages
+from models import Book, Chapter, MediaItem, Sentence
 from tts import _SPACED_DASH_RE, _prepare_spoken_text
 
 
@@ -21,17 +23,15 @@ class TestCore(unittest.TestCase):
             media_id="abc-img0",
             mime_type="image/png",
             data=b"\x89PNG\r\n\x1a\nfake",
-            alt="Figure 1",
         )
-        word = Word(word_id=0, sentence_id=0, text="Hello")
-        sent = Sentence(sentence_id=0, chapter_id=0, text="Hello", words=[word], paragraph_index=0)
+        sent = Sentence(sentence_id=0, text="Hello world", w0=0, word_count=2)
         ch = Chapter(
             chapter_id=0,
             title="Page 1",
             sentences=[sent],
             is_parsed=True,
             group_title="Chapter 1",
-            rendered_html='<p><span class="w" id="w0-0">Hello</span></p>',
+            rendered_html='<p><span class="w" id="w0-0">Hello</span> <span class="w" id="w0-1">world</span></p>',
         )
         book = Book(
             book_id="deadbeef",
@@ -44,11 +44,14 @@ class TestCore(unittest.TestCase):
 
         serialized = book.to_dict()
         self.assertNotIn("pdf_bytes", serialized)
+        self.assertEqual(serialized["chapters"][0]["sentences"], ["Hello world"])
 
         restored = Book.from_dict(serialized)
         self.assertEqual(restored.book_id, "deadbeef")
         self.assertIsNone(restored.pdf_bytes)
         self.assertEqual(restored.chapters[0].group_title, "Chapter 1")
+        self.assertEqual(restored.chapters[0].word_count, 2)
+        self.assertEqual(restored.chapters[0].find_sentence_for_word(1), 0)
         self.assertEqual(restored.media["abc-img0"].data, b"\x89PNG\r\n\x1a\nfake")
 
     def test_pdf_toc_chapter_grouping(self) -> None:
@@ -173,7 +176,6 @@ class TestCore(unittest.TestCase):
                 media_id="book1-p1-img0",
                 mime_type="image/png",
                 data=b"\x89PNG\r\n\x1a\nexternal-bytes",
-                alt="Diagram",
             )
             ch = Chapter(
                 chapter_id=0,
@@ -247,31 +249,399 @@ class TestCore(unittest.TestCase):
                 self.assertFalse((books_dir / book.book_id).exists())
                 self.assertEqual(reader_parser.list_cached_books(), [])
 
-    def test_toc_lines_and_nested_list_word_wrapping(self) -> None:
+    def test_nested_list_word_wrapping(self) -> None:
         md = (
-            "## 4 WORKING WITH LISTS 49\n\n"
-            "Looping Through an Entire List — 49\n"
-            "  A Closer Look at Looping . . . 50\n"
-            "  Doing More Work Within a for Loop. . . 51\n"
-            "Avoiding Indentation Errors .... 53\n"
+            "## Key Takeaways\n\n"
+            "- Outer item one\n"
+            "  - Nested child item\n"
+            "- Outer item two\n"
         )
         ch = reader_parser._build_chapter_from_markdown(0, "Page 13", md, [])
         texts = [s.text for s in ch.sentences]
         self.assertEqual(
             texts,
             [
-                "4 WORKING WITH LISTS 49",
-                "Looping Through an Entire List 49",
-                "A Closer Look at Looping 50",
-                "Doing More Work Within a for Loop 51",
-                "Avoiding Indentation Errors 53",
+                "Key Takeaways",
+                "Outer item one",
+                "Nested child item",
+                "Outer item two",
             ],
         )
-        self.assertIn('class="reader-toc"', ch.rendered_html)
-        self.assertIn('class="toc-leader"', ch.rendered_html)
-        self.assertIn('class="toc-page"', ch.rendered_html)
-        self.assertNotIn(". . .", ch.rendered_html)
-        self.assertIn('<span class="w" id="w0-5">Looping</span>', ch.rendered_html)
+        self.assertIn('<span class="w" id="w0-2">Outer</span>', ch.rendered_html)
+        self.assertIn('<span class="w" id="w0-5">Nested</span>', ch.rendered_html)
+
+    def test_structured_toc_extraction_and_clickable_jumps(self) -> None:
+        doc = pymupdf.open()
+        # 4 front-matter pages (i..iv) + 12 body pages (1..12)
+        for i in range(16):
+            p = doc.new_page(width=612, height=792)
+            if i >= 4:
+                p.insert_text((72, 72), f"Body page {i - 3}")
+        doc.set_page_labels([
+            {"startpage": 0, "style": "r", "firstpagenum": 1},
+            {"startpage": 4, "style": "D", "firstpagenum": 1},
+        ])
+        toc_page = doc[1]
+        toc_page.insert_text((72, 72), "Table of Contents", fontsize=16, fontname="hebo")
+        toc_page.insert_text((72, 118), "Chapter 1: Getting Started", fontsize=12, fontname="hebo")
+        toc_page.insert_text((510, 118), "1", fontsize=12, fontname="hebo")
+        toc_page.insert_text((72, 140), "Setting Up Your Environment . . . . . .", fontsize=10, fontname="hebo")
+        toc_page.insert_text((510, 140), "2", fontsize=10, fontname="hebo")
+        toc_page.insert_text((96, 158), "Installing Python on Linux", fontsize=10, fontname="helv")
+        toc_page.insert_text((510, 158), "4", fontsize=10, fontname="helv")
+        toc_page.insert_text((96, 176), "Working with Very Long Wrapped", fontsize=10, fontname="helv")
+        toc_page.insert_text((96, 189), "Section Titles Across Lines", fontsize=10, fontname="helv")
+        toc_page.insert_text((510, 189), "6", fontsize=10, fontname="helv")
+        toc_page.insert_text((96, 208), "Exercise 1-1: Hello World", fontsize=10, fontname="heit")
+        toc_page.insert_text((510, 208), "9", fontsize=10, fontname="heit")
+        toc_page.insert_text((300, 765), "ii", fontsize=9, fontname="helv")  # running footer
+        toc_page.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(70, 108, 530, 124), "page": 4})
+
+        # Continuation TOC page (index 2, printed 'iii') with an italic running header at y=8.5% ("Table of Contents  iii")
+        toc_cont = doc[2]
+        toc_cont.insert_text((72, 66), "Table of Contents", fontsize=10, fontname="heit")
+        toc_cont.insert_text((510, 66), "iii", fontsize=10, fontname="helv")
+        toc_cont.insert_text((72, 118), "Chapter 2: Next Steps", fontsize=12, fontname="hebo")
+        toc_cont.insert_text((510, 118), "10", fontsize=12, fontname="hebo")
+        toc_cont.insert_text((72, 140), "Variables and Types", fontsize=10, fontname="hebo")
+        toc_cont.insert_text((510, 140), "11", fontsize=10, fontname="hebo")
+        toc_cont.insert_text((96, 158), "Working with Strings", fontsize=10, fontname="helv")
+        toc_cont.insert_text((510, 158), "12", fontsize=10, fontname="helv")
+
+        self.assertEqual(structured_pages.classify_pdf_page(toc_page, "Table of Contents"), "toc")
+        self.assertEqual(structured_pages.classify_pdf_page(toc_cont, "Table of Contents"), "toc")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            books_dir = pathlib.Path(tmpdir) / "books"
+            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+                book, _ = reader_parser.parse_book_bytes(pdf_bytes, "toc_test.pdf")
+                book.chapters[1].group_title = "Table of Contents"
+                book.chapters[2].group_title = "Table of Contents"
+                with patch.object(reader_parser, "_llm_parse_page_async", new_callable=AsyncMock) as mock_prose, patch.object(
+                    reader_parser, "_llm_parse_structured_page_async", new_callable=AsyncMock
+                ) as mock_struct:
+                    ch = asyncio.run(reader_parser.parse_pdf_page_async(book, 1))
+                    ch_cont = asyncio.run(reader_parser.parse_pdf_page_async(book, 2))
+                    mock_prose.assert_not_called()
+                    mock_struct.assert_not_called()
+
+                self.assertTrue(ch.is_parsed)
+                # Continuation page must strip its italic "Table of Contents  iii" running header
+                self.assertNotIn("Table of Contents", ch_cont.rendered_html.split("</h1>", 1)[1])
+                self.assertIn("Chapter 2: Next Steps", ch_cont.rendered_html)
+                self.assertIn('class="reader-toc-page"', ch.rendered_html)
+                self.assertIn('class="toc-page-title">Table of Contents</h2>', ch.rendered_html)
+                # Chapter heading at level 0 (no leader); bold body-size section at level 1 (is-bold + leader, NOT heading)
+                self.assertIn('toc-row-item toc-lvl-0 is-heading is-clickable" data-jump-page="4"', ch.rendered_html)
+                self.assertIn('toc-row-item toc-lvl-1 is-bold is-clickable" data-jump-page="5"', ch.rendered_html)
+                self.assertIn('toc-row-item toc-lvl-2 is-clickable" data-jump-page="7"', ch.rendered_html)
+                self.assertEqual(ch.rendered_html.count("is-heading"), 1)
+                # Shows only the resolved PDF page number (printed page 1 -> PDF page 5)
+                self.assertIn('<span class="toc-page">5</span>', ch.rendered_html)
+                self.assertNotIn("toc-printed", ch.rendered_html)
+                # Wrapped 2-line title merged into one clickable entry (printed page 6 -> pdf_idx 9)
+                self.assertIn("Working with Very Long Wrapped Section Titles Across Lines", ch.rendered_html)
+                self.assertIn('data-jump-page="9"', ch.rendered_html)
+                # Italic row preserved & footer omitted
+                self.assertIn("is-italic", ch.rendered_html)
+                self.assertNotIn(">ii<", ch.rendered_html)
+                reader_parser.delete_cached_book(book.book_id)
+
+    def test_structured_index_extraction_two_column_and_jumps(self) -> None:
+        doc = pymupdf.open()
+        # 2 front pages + 14 body pages with footer page numbers (printed p = pdf_idx - 1) + 1 index page
+        for i in range(17):
+            p = doc.new_page(width=612, height=792)
+            if 2 <= i <= 15:
+                p.insert_text((72, 120), f"This is normal body text discussing topic {i}.")
+                p.insert_text((300, 760), str(i - 1), fontsize=9, fontname="helv")
+
+        idx_page = doc[16]
+        idx_page.insert_text((72, 76), "Index", fontsize=18, fontname="hebo")
+        # Left column (x ~ 60..270)
+        left_lines = [
+            (60, 125, "A", True, 11),
+            (60, 145, "agents, 1, 3-5", False, 9.5),
+            (74, 160, "tool calling, 6", False, 9.5),
+            (60, 175, "async I/O,", False, 9.5),
+            (74, 188, "8, 10", False, 9.5),
+            (60, 204, "automation, See also agents", False, 9.5),
+            (60, 224, "B", True, 11),
+            (60, 242, "bookmarks, 4", False, 9.5),
+            (60, 258, "buffers, 7", False, 9.5),
+        ]
+        # Right column (x ~ 330..540)
+        right_lines = [
+            (330, 125, "C", True, 11),
+            (330, 145, "caching, 2, 9", False, 9.5),
+            (344, 160, "eviction, 11", False, 9.5),
+            (330, 176, "containers, 12", False, 9.5),
+            (330, 192, "context window, 5, 13", False, 9.5),
+            (330, 208, "copy buttons, 14", False, 9.5),
+            (330, 224, "coroutines, 8", False, 9.5),
+        ]
+        for x, y, txt, bold, sz in left_lines + right_lines:
+            idx_page.insert_text((x, y), txt, fontsize=sz, fontname="hebo" if bold else "helv")
+
+        self.assertEqual(structured_pages.classify_pdf_page(idx_page, "Index"), "index")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            books_dir = pathlib.Path(tmpdir) / "books"
+            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+                book, _ = reader_parser.parse_book_bytes(pdf_bytes, "idx_test.pdf")
+                book.chapters[16].group_title = "Index"
+                with patch.object(reader_parser, "_llm_parse_page_async", new_callable=AsyncMock) as mock_prose, patch.object(
+                    reader_parser, "_llm_parse_structured_page_async", new_callable=AsyncMock
+                ) as mock_struct:
+                    ch = asyncio.run(reader_parser.parse_pdf_page_async(book, 16))
+                    mock_prose.assert_not_called()
+                    mock_struct.assert_not_called()
+
+                self.assertIn('class="reader-index"', ch.rendered_html)
+                self.assertIn('<h2 class="index-page-title">Index</h2>', ch.rendered_html)
+                self.assertIn('<div class="idx-letter">A</div>', ch.rendered_html)
+                self.assertIn('<div class="idx-letter">B</div>', ch.rendered_html)
+                self.assertIn('<div class="idx-letter">C</div>', ch.rendered_html)
+                # Column order: B appears before C
+                self.assertLess(ch.rendered_html.index(">B<"), ch.rendered_html.index(">C<"))
+                # Hanging indent sub-entry preserved & continuation line merged
+                self.assertIn('class="idx-entry idx-lvl-1"><span class="idx-term">tool calling</span>', ch.rendered_html)
+                self.assertIn('<span class="idx-term">async I/O</span>', ch.rendered_html)
+                # Cross-reference italicized
+                self.assertIn("<em>See also</em> agents", ch.rendered_html)
+                # Printed page 1 -> PDF page 3 (pdf_idx 2), range 3-5 -> PDF pages 5–7 (pdf_idx 4)
+                self.assertIn('class="idx-page-link" data-jump-page="2" title="Jump to PDF page 3">3</a>', ch.rendered_html)
+                self.assertIn('class="idx-page-link" data-jump-page="4" title="Jump to PDF page 5">5–7</a>', ch.rendered_html)
+                reader_parser.delete_cached_book(book.book_id)
+
+    def test_prose_page_and_scanned_fallback_parsers(self) -> None:
+        doc = pymupdf.open()
+        doc.new_page(width=612, height=792)
+        doc.new_page(width=612, height=792)
+        doc.new_page(width=612, height=792)
+        prose_page = doc[0]
+        for idx in range(10):
+            prose_page.insert_text(
+                (72, 100 + idx * 18),
+                f"In section {idx + 1}, this long prose sentence explains how Python dictionaries map keys cleanly across 128 items.",
+                fontsize=10.5,
+            )
+        blank_verso_page = doc[1]
+        scanned_page = doc[2]
+        # Embed a small raster scan image so doc[2] simulates a real scanned PDF page (0 text spans, 1 image)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 64, 64), False)
+        pix.clear_with(255)
+        scanned_page.insert_image(pymupdf.Rect(0, 0, 612, 792), pixmap=pix)
+
+        self.assertEqual(structured_pages.classify_pdf_page(prose_page, "Chapter 1"), "prose")
+        # Completely blank verso page under "Table of Contents" must NOT trigger scanned TOC LLM prompt
+        self.assertEqual(structured_pages.classify_pdf_page(blank_verso_page, "Table of Contents"), "prose")
+        self.assertEqual(structured_pages.classify_pdf_page(blank_verso_page, "Index"), "prose")
+        # Real scanned pages (no text layer, has scan image) use outline hint to pick structured LLM fallback
+        self.assertEqual(structured_pages.classify_pdf_page(scanned_page, "Table of Contents"), "toc")
+        self.assertEqual(structured_pages.classify_pdf_page(scanned_page, "Index"), "index")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        # End-to-end check: blank verso page under "Table of Contents" makes 0 LLM calls
+        with tempfile.TemporaryDirectory() as tmpdir:
+            books_dir = pathlib.Path(tmpdir) / "books"
+            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+                book, _ = reader_parser.parse_book_bytes(pdf_bytes, "blank_verso.pdf")
+                book.chapters[1].group_title = "Table of Contents"
+                with patch.object(reader_parser, "_llm_parse_page_async", new_callable=AsyncMock) as mock_prose, patch.object(
+                    reader_parser, "_llm_parse_structured_page_async", new_callable=AsyncMock
+                ) as mock_struct:
+                    ch_blank = asyncio.run(reader_parser.parse_pdf_page_async(book, 1))
+                    mock_prose.assert_not_called()
+                    mock_struct.assert_not_called()
+                self.assertTrue(ch_blank.is_parsed)
+                self.assertEqual(ch_blank.sentences, [])
+                reader_parser.delete_cached_book(book.book_id)
+
+    def test_tracked_toc_heading_strict_roman_and_index_alignment(self) -> None:
+        # Strict Roman validation rejects non-numerals like "IL" and empty strings
+        self.assertIsNone(structured_pages._parse_page_token(""))
+        self.assertIsNone(structured_pages._parse_page_token("IL"))
+        self.assertIsNone(structured_pages._parse_page_token("MIX"))
+        self.assertEqual(structured_pages._parse_page_token("xix"), 19)
+        self.assertEqual(structured_pages._parse_page_token("xliv"), 44)
+
+        doc = pymupdf.open()
+        for i in range(40):
+            p = doc.new_page(width=612, height=792)
+            if i >= 5:
+                p.insert_text((72, 100), f"Body page {i}")
+        toc_page = doc[1]
+        # Simulate wide letter-spaced display heading "CON T E N T S IN DE TA IL"
+        x = 72.0
+        for chunk in ("CON", "T", "E", "N", "T", "S", "  ", "IN", "  ", "DE", "TA", "IL"):
+            if chunk.strip():
+                toc_page.insert_text((x, 78), chunk, fontsize=18, fontname="hebo")
+                x += len(chunk) * 11.5 + 3.5
+            else:
+                x += 10.0
+        toc_page.insert_text((72, 124), "Appendix E: Troubleshooting Deployments", fontsize=11, fontname="hebo")
+        toc_page.insert_text((510, 124), "30", fontsize=11, fontname="hebo")
+        toc_page.insert_text((72, 146), "Index", fontsize=10.5, fontname="helv")
+        toc_page.insert_text((510, 146), "35", fontsize=10.5, fontname="helv")
+        toc_page.insert_text((72, 168), "INTRODUCTION", fontsize=11, fontname="hebo")
+        toc_page.insert_text((510, 168), "10", fontsize=11, fontname="hebo")
+        toc_page.insert_text((72, 188), "Who Is This Book For?", fontsize=10, fontname="helv")
+        toc_page.insert_text((510, 188), "11", fontsize=10, fontname="helv")
+
+        heading, items = structured_pages.extract_toc_from_pdf_page(doc, toc_page, "tracked-test")
+        doc.close()
+        self.assertEqual(heading, "Contents in Detail")
+        titles = [it.title for it in items]
+        self.assertFalse(any("DE TA" in t or t.endswith("IL") for t in titles))
+        idx_item = next(it for it in items if it.title == "Index")
+        self.assertEqual(idx_item.level, 0)
+        self.assertTrue(idx_item.is_heading)
+        sub_item = next(it for it in items if it.title == "Who Is This Book For?")
+        self.assertEqual(sub_item.level, 1)
+        self.assertFalse(sub_item.is_heading)
+
+        resolver = structured_pages.PageResolver(num_pages=100, arabic_offset=9)
+        t_head, t_items = structured_pages.parse_toc_llm_output(
+            "H|Contents\n0|Chapter 1: Intro|1\n1|Setup|3\n", resolver
+        )
+        self.assertEqual(t_head, "Contents")
+        self.assertEqual(len(t_items), 2)
+        self.assertEqual(t_items[0].pdf_page_idx, 10)
+        self.assertEqual(t_items[1].level, 1)
+        self.assertEqual(t_items[1].pdf_page_idx, 12)
+
+        i_head, i_entries = structured_pages.parse_index_llm_output(
+            "H|Index\nH|A\n0|API keys|4, 12–14\n1|rotation|13\n", resolver
+        )
+        self.assertEqual(i_head, "Index")
+        self.assertEqual(i_entries[0].kind, "header")
+        self.assertEqual(i_entries[1].refs, [("14", 13), ("22–24", 21)])
+        self.assertEqual(i_entries[2].level, 1)
+        self.assertEqual(i_entries[2].refs, [("23", 22)])
+
+    def test_sidebar_toc_cleans_messy_outlines_and_unwraps_single_root(self) -> None:
+        # 1. Messy outline: duplicate subtitle on p.2, promo banner, 1-child accordion, split bare chapter numbers, backward jump
+        doc = pymupdf.open()
+        for i in range(25):
+            p = doc.new_page()
+            p.insert_text((72, 72), f"Body page {i + 1}")
+        doc.set_toc([
+            [1, "Building AI Agents", 2],
+            [1, "Design LLM-powered workflows subtitle", 2],
+            [1, "Download code files", 4],
+            [2, "Only child on same page", 4],
+            [1, "Stay Sharp - Join 44,000+ Subscribers of CloudPro", 5],
+            [1, "1", 7],
+            [1, "Understanding AI Agents", 7],
+            [1, "Broken backward bookmark", 2],
+            [1, "2", 14],
+            [1, "LLM Fundamentals", 14],
+            [2, "Tokens", 15],
+            [2, "Temperature", 18],
+            [1, "Index", 24],
+        ])
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        book = reader_parser.open_pdf_lazy(pdf_bytes, "packt_messy.pdf")
+        self.assertEqual(
+            book.toc,
+            [
+                (1, "Building AI Agents", 1),
+                (1, "Download code files", 3),
+                (1, "1. Understanding AI Agents", 6),
+                (1, "2. LLM Fundamentals", 13),
+                (2, "Tokens", 14),
+                (2, "Temperature", 17),
+                (1, "Index", 23),
+            ],
+        )
+        # Chapter group_title dividers stay synced with the merged clean chapter title (never bare "1")
+        self.assertEqual(book.chapters[6].group_title, "1. Understanding AI Agents")
+        self.assertEqual(book.chapters[13].group_title, "2. LLM Fundamentals")
+
+        # 2. Single-root wrapper outline (entire book nested under one Book Title node)
+        doc2 = pymupdf.open()
+        for i in range(15):
+            p = doc2.new_page()
+            p.insert_text((72, 72), f"Page {i + 1}")
+        doc2.set_toc([
+            [1, "My Book Title", 1],
+            [2, "Chapter 1: Intro", 2],
+            [3, "Setup", 3],
+            [3, "First Run", 5],
+            [2, "Chapter 2: Advanced", 8],
+            [2, "Chapter 3: Wrap-up", 13],
+        ])
+        pdf_bytes2 = doc2.tobytes()
+        doc2.close()
+
+        book2 = reader_parser.open_pdf_lazy(pdf_bytes2, "single_root.pdf")
+        self.assertEqual(
+            book2.toc,
+            [
+                (1, "Chapter 1: Intro", 1),
+                (2, "Setup", 2),
+                (2, "First Run", 4),
+                (1, "Chapter 2: Advanced", 7),
+                (1, "Chapter 3: Wrap-up", 12),
+            ],
+        )
+
+    def test_sidebar_toc_extracted_from_printed_toc_when_outline_missing(self) -> None:
+        doc = pymupdf.open()
+        for i in range(22):
+            p = doc.new_page(width=612, height=792)
+            if i >= 4:
+                p.insert_text((72, 100), f"Body prose for page {i - 3}.")
+        doc.set_page_labels([
+            {"startpage": 0, "style": "r", "firstpagenum": 1},
+            {"startpage": 4, "style": "D", "firstpagenum": 1},
+        ])
+        toc_page = doc[1]
+        toc_page.insert_text((72, 72), "Table of Contents", fontsize=16, fontname="hebo")
+        toc_page.insert_text((72, 118), "Chapter 1: Foundations", fontsize=12, fontname="hebo")
+        toc_page.insert_text((510, 118), "1", fontsize=12, fontname="hebo")
+        toc_page.insert_text((72, 138), "Installing Tools . . . . . .", fontsize=10, fontname="helv")
+        toc_page.insert_text((510, 138), "2", fontsize=10, fontname="helv")
+        toc_page.insert_text((72, 156), "First Pipeline . . . . . .", fontsize=10, fontname="helv")
+        toc_page.insert_text((510, 156), "5", fontsize=10, fontname="helv")
+        toc_page.insert_text((72, 184), "Chapter 2: Production", fontsize=12, fontname="hebo")
+        toc_page.insert_text((510, 184), "9", fontsize=12, fontname="hebo")
+        toc_page.insert_text((72, 204), "Monitoring . . . . . .", fontsize=10, fontname="helv")
+        toc_page.insert_text((510, 204), "11", fontsize=10, fontname="helv")
+        toc_page.insert_text((72, 222), "Deployment . . . . . .", fontsize=10, fontname="helv")
+        toc_page.insert_text((510, 222), "14", fontsize=10, fontname="helv")
+        toc_page.insert_text((72, 250), "Index", fontsize=12, fontname="hebo")
+        toc_page.insert_text((510, 250), "17", fontsize=12, fontname="hebo")
+        # Deliberately set NO embedded PDF outline!
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        book = reader_parser.open_pdf_lazy(pdf_bytes, "no_outline_with_printed_toc.pdf")
+        self.assertEqual(
+            book.toc,
+            [
+                (1, "Table of Contents", 1),
+                (1, "Chapter 1: Foundations", 4),
+                (2, "Installing Tools", 5),
+                (2, "First Pipeline", 8),
+                (1, "Chapter 2: Production", 12),
+                (2, "Monitoring", 14),
+                (2, "Deployment", 17),
+                (1, "Index", 20),
+            ],
+        )
+        # Real chapter names replace generic "Section 1 (pp. 1-10)" buckets!
+        self.assertEqual(book.chapters[4].group_title, "Chapter 1: Foundations")
+        self.assertEqual(book.chapters[12].group_title, "Chapter 2: Production")
+        self.assertEqual(book.chapters[20].group_title, "Index")
 
     def test_pdf_toc_caps_depth_and_dedupes_same_page_children(self) -> None:
         doc = pymupdf.open()
@@ -317,6 +687,54 @@ class TestCore(unittest.TestCase):
             reader_parser._strip_thinking("Plain answer without tags."),
             "Plain answer without tags.",
         )
+
+    def test_pdf_cover_resume_position_and_annotations_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            books_dir = pathlib.Path(tmpdir) / "books"
+            doc = pymupdf.open()
+            for i in range(3):
+                page = doc.new_page()
+                page.insert_text((72, 72), f"Chapter 1 Page {i + 1}")
+            pdf_bytes = doc.tobytes()
+            doc.close()
+
+            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+                book, from_cache = reader_parser.parse_book_bytes(pdf_bytes, "guide.pdf")
+                self.assertFalse(from_cache)
+                # Page-1 cover thumbnail is automatically persisted and advertised in library listing.
+                self.assertTrue(reader_parser.book_cover_path(book.book_id).exists())
+                listed = reader_parser.list_cached_books()
+                self.assertTrue(listed[0].get("local_cover"))
+
+                # Saved reading position persists even after background page cache writes.
+                reader_parser.save_reading_position(book.book_id, 2, 4)
+                self.assertEqual(reader_parser.load_reading_position(book.book_id), (2, 4))
+                reader_parser.save_cached_book(book)
+                self.assertEqual(reader_parser.load_reading_position(book.book_id), (2, 4))
+
+                # Bookmarks and highlights round-trip and export cleanly to Markdown.
+                notes = {
+                    "bookmarks": [{"chapter_idx": 1, "label": "Chapter 1 · Page 2"}],
+                    "highlights": [
+                        {
+                            "id": "h1",
+                            "chapter_idx": 2,
+                            "start_wid": 0,
+                            "end_wid": 3,
+                            "label": "Chapter 1 · Page 3",
+                            "text": "Important takeaway line.",
+                            "color": "amber",
+                        }
+                    ],
+                }
+                reader_parser.save_annotations(book.book_id, notes)
+                loaded = reader_parser.load_annotations(book.book_id)
+                self.assertEqual(len(loaded["bookmarks"]), 1)
+                self.assertEqual(len(loaded["highlights"]), 1)
+                md = reader_parser.export_annotations_markdown("Guide", loaded)
+                self.assertIn("# Guide", md)
+                self.assertIn("- Chapter 1 · Page 2", md)
+                self.assertIn("> Important takeaway line.", md)
 
 
 if __name__ == "__main__":

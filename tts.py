@@ -243,21 +243,19 @@ class TTSEngine:
         duration_sec: float,
     ) -> list[WordTiming]:
         """Compute monotonic, contiguous word timestamps summing to exact audio duration."""
-        words = sentence.words
-        if not words:
+        tokens = sentence.text.split()
+        if not tokens:
             return []
 
-        weights = [self._word_weight(w.text) for w in words]
-        total_weight = sum(weights) or float(len(words))
+        weights = [self._word_weight(tok) for tok in tokens]
+        total_weight = sum(weights) or float(len(tokens))
 
         timings: list[WordTiming] = []
         cursor = 0.0
-        for idx, (word, weight) in enumerate(zip(words, weights)):
-            if idx == len(words) - 1:
-                end = duration_sec
-            else:
-                end = cursor + duration_sec * (weight / total_weight)
-            timings.append(WordTiming(word_id=word.word_id, start_sec=cursor, end_sec=end))
+        last_idx = len(tokens) - 1
+        for idx, weight in enumerate(weights):
+            end = duration_sec if idx == last_idx else cursor + duration_sec * (weight / total_weight)
+            timings.append(WordTiming(word_id=sentence.w0 + idx, start_sec=cursor, end_sec=end))
             cursor = end
 
         return timings

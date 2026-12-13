@@ -9,6 +9,8 @@ import html
 import json
 import logging
 import os
+import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,16 +39,23 @@ from parser import (
     DEFAULT_LLM_MODEL,
     DEFAULT_LLM_URL,
     _close_cached_pdf_doc,
+    ask_lookup_followup_async,
+    book_cover_path,
     close_http_client_async,
     delete_cached_book,
     explain_selection_async,
+    export_annotations_markdown,
     flush_pending_saves,
     has_pdf_source,
     list_cached_books,
+    load_annotations,
     load_cached_book,
+    load_reading_position,
     parse_book_bytes,
     parse_pdf_page_async,
     render_pdf_page_image,
+    save_annotations,
+    save_reading_position,
 )
 from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence, TTSEngine, verify_hf_token_async
 
@@ -85,6 +94,8 @@ _SETTING_KEYS = (
     "hardcover_auto_sync",
     "hf_token",
     "sidebar_width",
+    "pdf_preview_width_vw",
+    "tts_bar_collapsed",
 )
 
 
@@ -231,16 +242,38 @@ async def get_pdf_page(book_id: str, page_idx: int) -> Response:
     )
 
 
+@app.get("/api/cover/{book_id}")
+async def get_book_cover(book_id: str) -> Response:
+    """Serve the cached JPEG cover thumbnail for a PDF or EPUB book."""
+    if not book_id or "/" in book_id or "\\" in book_id or ".." in book_id:
+        raise HTTPException(status_code=404, detail="Cover not found")
+    path = book_cover_path(book_id)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Cover not found")
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+def _chapter_divider_label(chapter: Chapter) -> str:
+    if chapter.group_title and chapter.group_title != chapter.title:
+        return f"{chapter.group_title} · {chapter.title}"
+    return chapter.title
+
+
 def _render_chapter_html(chapter: Chapter) -> str:
     """Render a chapter's pre-built HTML (or waiting placeholder for unparsed PDF pages)."""
+    label = _chapter_divider_label(chapter)
     if not chapter.is_parsed:
         return (
-            f'<h1 class="reader-chapter-title">{html.escape(chapter.title)}</h1>\n'
+            f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>\n'
             f'<p class="reader-placeholder">'
             f'<span>Waiting to parse {html.escape(chapter.title)}...</span>'
             f"</p>"
         )
-    return chapter.rendered_html or f'<h1 class="reader-chapter-title">{html.escape(chapter.title)}</h1>'
+    return chapter.rendered_html or f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>'
 
 
 def _render_book_continuous_html(book: Book) -> str:
@@ -286,6 +319,8 @@ class ReaderState:
     hardcover_book: HardcoverBook | None = None
     hf_token: str = field(default_factory=lambda: DEFAULT_HF_TOKEN)
     sidebar_width: int = 320
+    pdf_preview_width_vw: int = 32
+    tts_bar_collapsed: bool = False
     loaded_synth: SynthesizedSentence | None = None
     synth_generation: int = 0
 
@@ -312,6 +347,7 @@ async def reader_page() -> None:
         '<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>'
     )
     ui.add_body_html(
+        '<div class="reading-progress-bar"><div class="reading-progress-fill"></div></div>'
         '<audio id="reader-audio" preload="auto" style="display:none;"></audio>'
         '<script src="/static/reader.js"></script>'
     )
@@ -319,6 +355,7 @@ async def reader_page() -> None:
     saved = _load_settings()
     state = ReaderState(**{k: saved[k] for k in _SETTING_KEYS if k in saved})
     state.sidebar_width = max(200, min(900, int(state.sidebar_width or 320)))
+    state.pdf_preview_width_vw = max(22, min(62, int(state.pdf_preview_width_vw or 32)))
     if state.hf_token.strip():
         tts_engine.set_hf_token(state.hf_token)
     client = ui.context.client
@@ -349,17 +386,15 @@ async def reader_page() -> None:
                 _update_header_status()
 
     # --- Helper callbacks ---
-    def update_progress_label() -> None:
-        ch = state.current_chapter
+    def _sync_page_jump(idx: int | None = None) -> None:
         total_ch = len(state.book.chapters)
-        if not ch:
-            progress_label.set_text("No document loaded")
+        cur = state.chapter_idx if idx is None else idx
+        page_jump_wrap.set_visibility(total_ch > 1)
+        if not (0 <= cur < total_ch):
+            page_jump_total.set_text("/0")
             return
-        total_sent = len(ch.sentences)
-        unit = "Page" if state.book.source_format == "pdf" else "Ch"
-        progress_label.set_text(
-            f"{unit} {state.chapter_idx + 1}/{total_ch} · Sent {state.sentence_idx + 1}/{total_sent}"
-        )
+        page_jump_input.props(f'placeholder="{cur + 1}"')
+        page_jump_total.set_text(f"/{total_ch}")
 
     def update_play_button() -> None:
         play_btn.props(f'icon={"pause" if state.is_playing else "play_arrow"}')
@@ -434,10 +469,10 @@ async def reader_page() -> None:
 
         sent = ch.sentences[sentence_idx]
         state.sentence_idx = sentence_idx
-        state.word_id = target_word_id if target_word_id is not None else sent.words[0].word_id
+        state.word_id = target_word_id if target_word_id is not None else sent.w0
         state.synth_generation += 1
         gen = state.synth_generation
-        update_progress_label()
+        _sync_page_jump()
 
         # Highlight target word immediately for instant visual feedback.
         client.run_javascript(f"window.minReader.highlightOnly({state.chapter_idx}, {state.word_id});")
@@ -492,55 +527,96 @@ async def reader_page() -> None:
         ch = state.current_chapter
         if not ch:
             return
-        word = ch.get_word(word_id)
-        if word is None:
+        sent_id = ch.find_sentence_for_word(word_id)
+        if sent_id is None:
             return
 
         should_play = state.is_playing if auto_play is None else auto_play
-        state.word_id = word.word_id
+        state.word_id = word_id
 
         # Fast path: word is in the currently loaded sentence with matching voice.
-        if _is_synth_loaded(ch, word.sentence_id):
-            start_sec = _word_start_sec(state.loaded_synth, word.word_id)
-            state.sentence_idx = word.sentence_id
+        if _is_synth_loaded(ch, sent_id):
+            start_sec = _word_start_sec(state.loaded_synth, word_id)
+            state.sentence_idx = sent_id
             state.is_playing = should_play
             update_play_button()
-            update_progress_label()
+            _sync_page_jump()
             client.run_javascript(
                 f"window.minReader.seekWithinCurrent("
-                f"{start_sec:.4f}, {state.chapter_idx}, {word.word_id}, {'true' if should_play else 'false'});"
+                f"{start_sec:.4f}, {state.chapter_idx}, {word_id}, {'true' if should_play else 'false'});"
             )
             return
 
         # Different sentence: synthesize/load it and jump to word's start_sec.
         await load_and_play_sentence(
-            word.sentence_id,
-            target_word_id=word.word_id,
+            sent_id,
+            target_word_id=word_id,
             auto_play=should_play,
         )
+
+    def _stop_playback() -> None:
+        state.is_playing = False
+        state.loaded_synth = None
+        state.synth_generation += 1
+        update_play_button()
+        client.run_javascript("window.minReader.stop();")
+
+    hc_sync_debounce_task: asyncio.Task | None = None
+    opened_chapter_idx: int = 0
+
+    def _cancel_hc_sync_debounce() -> None:
+        nonlocal hc_sync_debounce_task
+        if hc_sync_debounce_task is not None and not hc_sync_debounce_task.done():
+            hc_sync_debounce_task.cancel()
+        hc_sync_debounce_task = None
+
+    def _maybe_schedule_hc_sync(*, delay: float = 0.0) -> None:
+        nonlocal hc_sync_debounce_task
+        if not (state.hardcover_token.strip() and state.hardcover_book and state.hardcover_auto_sync and state.book.book_id):
+            return
+        _cancel_hc_sync_debounce()
+        snap = (
+            state.hardcover_token,
+            state.hardcover_book,
+            state.chapter_idx,
+            len(state.book.chapters),
+            state.book.book_id,
+        )
+        if delay <= 0:
+            asyncio.create_task(_auto_sync_hc(*snap))
+            return
+
+        async def _delayed() -> None:
+            await asyncio.sleep(delay)
+            await _auto_sync_hc(*snap)
+
+        hc_sync_debounce_task = asyncio.create_task(_delayed())
+
+    async def _advance_to_next_spoken_chapter(*, seamless: bool = False) -> bool:
+        next_ch_idx = state.chapter_idx + 1
+        while next_ch_idx < len(state.book.chapters):
+            await render_chapter(next_ch_idx, preserve_scroll_dom=True, seamless=seamless)
+            if state.chapter_idx != next_ch_idx:
+                return True
+            if state.book.chapters[next_ch_idx].sentences:
+                await load_and_play_sentence(0, auto_play=True)
+                return True
+            next_ch_idx += 1
+        return False
 
     async def toggle_play() -> None:
         if state.is_playing:
             state.is_playing = False
             update_play_button()
             client.run_javascript("window.minReader.pause();")
-            if state.hardcover_token.strip() and state.hardcover_book and state.hardcover_auto_sync:
-                asyncio.create_task(_auto_sync_hc())
+            _maybe_schedule_hc_sync()
             return
 
         ch = state.current_chapter
         if not ch:
             return
         if not ch.sentences:
-            next_ch_idx = state.chapter_idx + 1
-            while next_ch_idx < len(state.book.chapters):
-                await render_chapter(next_ch_idx, preserve_scroll_dom=True)
-                if state.chapter_idx != next_ch_idx:
-                    return
-                if state.book.chapters[next_ch_idx].sentences:
-                    await load_and_play_sentence(0, auto_play=True)
-                    return
-                next_ch_idx += 1
+            await _advance_to_next_spoken_chapter()
             return
 
         if _is_synth_loaded(ch, state.sentence_idx):
@@ -579,18 +655,39 @@ async def reader_page() -> None:
         except Exception:
             pass
 
+    last_saved_pos: tuple[str, int] | None = None
+
+    def _update_reading_progress(idx: int) -> None:
+        nonlocal last_saved_pos
+        total = len(state.book.chapters)
+        pct = ((idx + 1) / total * 100.0) if (not in_library and total > 0) else 0.0
+        try:
+            client.run_javascript(f"window.minReader.setProgress({pct:.2f});")
+        except Exception:
+            pass
+        if not in_library and state.book.book_id and total > 0:
+            pos_key = (state.book.book_id, idx)
+            if pos_key != last_saved_pos:
+                last_saved_pos = pos_key
+                save_reading_position(state.book.book_id, idx, state.sentence_idx)
+                _maybe_schedule_hc_sync(delay=10.0)
+
     def _set_active_chapter_button(idx: int) -> None:
         nonlocal active_toc_el, active_toc_exp
         try:
-            page_jump_input.props(f'placeholder="{idx + 1}"')
+            _sync_page_jump(idx)
         except Exception:
             pass
+        _update_reading_progress(idx)
+        _update_bookmark_btn()
         _sync_pdf_preview(idx)
         if not toc_entries:
             return
         chosen: tuple[int, ui.element, ui.expansion | None] = toc_entries[0]
+        best_page = -1
         for entry in toc_entries:
-            if entry[0] <= idx:
+            if best_page < entry[0] <= idx:
+                best_page = entry[0]
                 chosen = entry
         _page, new_el, new_exp = chosen
         if active_toc_el is not None and active_toc_el is not new_el:
@@ -642,11 +739,7 @@ async def reader_page() -> None:
 
     def _cancel_all_work() -> None:
         """Stop playback and cancel all queued/in-flight LLM tasks (httpx.AsyncClient closes sockets natively)."""
-        state.is_playing = False
-        state.loaded_synth = None
-        state.synth_generation += 1
-        update_play_button()
-        client.run_javascript("window.minReader.stop();")
+        _stop_playback()
         _cancel_parse_tasks()
 
     async def _preempt_background_pages(exclude: int | None = None) -> None:
@@ -800,16 +893,12 @@ async def reader_page() -> None:
         state.chapter_idx = target_idx
         state.sentence_idx = 0
         state.word_id = 0
-        state.is_playing = False
-        state.loaded_synth = None
-        state.synth_generation += 1
-        update_play_button()
-        client.run_javascript("window.minReader.stop();")
+        _stop_playback()
 
         book_title_label.set_text(state.book.title)
         _sync_canvas_format()
         canvas_html.set_content(_render_book_continuous_html(state.book))
-        update_progress_label()
+        _sync_page_jump()
         update_page_nav()
         _set_active_chapter_button(target_idx)
         client.run_javascript("window.minReader.initScrollObserver();")
@@ -864,9 +953,8 @@ async def reader_page() -> None:
                         f'<p class="reader-placeholder"><span>Drop the original PDF to parse remaining pages.</span></p>'
                     )
                 ui.notify("Drop the original PDF to parse remaining pages.", type="info")
-                update_progress_label()
+                _sync_page_jump()
                 return
-            progress_label.set_text(f"Parsing {ch.title}...")
             try:
                 await _preempt_background_pages(exclude=chapter_idx)
                 if gen != state.synth_generation:
@@ -901,7 +989,7 @@ async def reader_page() -> None:
             ):
                 _schedule_batch(state.book, chapter_idx + 1)
 
-        update_progress_label()
+        _sync_page_jump()
 
     def update_page_nav() -> None:
         if state.continuous_scroll:
@@ -943,24 +1031,12 @@ async def reader_page() -> None:
             queued_count = len(queued_unparsed)
             queued = [p + 1 for p in heapq.nsmallest(20, queued_unparsed, key=_queue_priority_key)]
             if active or queued_count:
-                chips: list[str] = []
-                if parse_paused and not active:
-                    chips.append('<span class="queue-paused">Paused</span>')
-                for p in active:
-                    chips.append(f'<span class="queue-chip is-active">{p}</span>')
-                if active and queued_count:
-                    chips.append('<span class="queue-flow">‹‹</span>')
-                max_queued = 4
-                for idx, p in enumerate(queued[:max_queued]):
-                    if idx > 0:
-                        chips.append('<span class="queue-sep">‹</span>')
-                    chips.append(f'<span class="queue-chip q-pos-{idx}">{p}</span>')
-                if queued_count > max_queued:
-                    chips.append(f'<span class="queue-more">+{queued_count - max_queued}</span>')
                 pct = (parsed / total * 100.0) if total else 0.0
+                dot_cls = "queue-dot is-paused" if (parse_paused and not active) else "queue-dot"
+                status_prefix = "Paused · " if (parse_paused and not active) else ""
                 strip_html = (
-                    f'{"".join(chips)}'
-                    f'<span class="queue-count">{parsed}/{total}</span>'
+                    f'<span class="{dot_cls}"></span>'
+                    f'<span class="queue-count">{status_prefix}{parsed}/{total}</span>'
                     '<span class="queue-progress-track">'
                     f'<span class="queue-progress-fill" style="width:{pct:.1f}%"></span>'
                     "</span>"
@@ -983,11 +1059,9 @@ async def reader_page() -> None:
                     header_queue_html.set_content(strip_html)
                     header_queue_tooltip.set_text(tip_text)
                     if parse_paused:
-                        parse_pause_btn.set_text("Resume")
                         parse_pause_btn.props("icon=play_arrow")
                         parse_pause_btn.classes(add="is-paused")
                     else:
-                        parse_pause_btn.set_text("Pause")
                         parse_pause_btn.props("icon=pause")
                         parse_pause_btn.classes(remove="is-paused")
                 header_queue_bar.set_visibility(True)
@@ -1068,9 +1142,6 @@ async def reader_page() -> None:
 
         total_pages = len(state.book.chapters)
         is_pdf = state.book.source_format == "pdf"
-        page_jump_box.set_visibility(is_pdf and total_pages > 1)
-        page_jump_total.set_text(f"/ {total_pages}")
-        page_jump_input.props(f'placeholder="{state.chapter_idx + 1}"')
 
         def _add_toc_row(
             label: str,
@@ -1109,7 +1180,7 @@ async def reader_page() -> None:
                 for g_idx, (g_title, g_page, children) in enumerate(groups):
                     next_g_page = groups[g_idx + 1][1] if g_idx + 1 < len(groups) else total_pages
                     p_end = max(g_page + 1, next_g_page)
-                    if not children:
+                    if len(children) < 2:
                         _add_toc_row(g_title, g_page, show_page=True)
                         continue
                     is_current_group = g_page <= state.chapter_idx < p_end
@@ -1140,18 +1211,36 @@ async def reader_page() -> None:
 
     in_library = True
 
+    def _sync_tts_bar_visibility() -> None:
+        visible = not in_library
+        collapsed = state.tts_bar_collapsed
+        floating_bar.set_visibility(visible)
+        tts_controls_row.set_visibility(not collapsed)
+        tts_minimize_btn.set_visibility(not collapsed)
+        tts_expand_btn.set_visibility(collapsed)
+        if collapsed:
+            floating_bar.classes(add="is-minimized")
+        else:
+            floating_bar.classes(remove="is-minimized")
+
+    def set_tts_collapsed(collapsed: bool) -> None:
+        state.tts_bar_collapsed = collapsed
+        _save_settings(state)
+        _sync_tts_bar_visibility()
+
     def _set_reader_chrome(visible: bool) -> None:
-        for el in (menu_btn, view_mode_pill, aa_btn, focus_btn, reader_stage, floating_bar):
+        for el in (menu_btn, view_mode_pill, bookmark_btn, reader_stage):
             el.set_visibility(visible)
+        _sync_tts_bar_visibility()
         if not visible:
             pdf_preview_btn.set_visibility(False)
             reparse_page_btn.set_visibility(False)
             _set_pdf_preview_open(False)
         else:
             _update_pdf_preview_availability()
+            _update_bookmark_btn()
 
     pdf_preview_open = False
-    pdf_preview_wide = False
     pdf_preview_shown: tuple[str, int] | None = None
 
     def _has_source_pdf() -> bool:
@@ -1192,6 +1281,7 @@ async def reader_page() -> None:
         pdf_preview_card.set_visibility(open_state)
         if open_state:
             pdf_preview_btn.classes(add="is-active-toggle")
+            client.run_javascript(f"window.minReader.setPdfPreviewWidth({state.pdf_preview_width_vw});")
             _sync_pdf_preview()
         else:
             pdf_preview_shown = None
@@ -1200,15 +1290,13 @@ async def reader_page() -> None:
     def toggle_pdf_preview(_e=None) -> None:
         _set_pdf_preview_open(not pdf_preview_open)
 
-    def toggle_pdf_preview_width() -> None:
-        nonlocal pdf_preview_wide
-        pdf_preview_wide = not pdf_preview_wide
-        if pdf_preview_wide:
-            pdf_preview_card.classes(add="is-wide")
-            pdf_preview_expand_btn.props("icon=close_fullscreen")
-        else:
-            pdf_preview_card.classes(remove="is-wide")
-            pdf_preview_expand_btn.props("icon=open_in_full")
+    def on_pdf_preview_resize(e) -> None:
+        try:
+            vw = int(round(float(e.args.get("width_vw", 32))))
+        except (TypeError, ValueError):
+            return
+        state.pdf_preview_width_vw = max(22, min(62, vw))
+        _save_settings(state)
 
     async def reparse_current_page() -> None:
         if in_library or state.book.source_format != "pdf":
@@ -1232,6 +1320,7 @@ async def reader_page() -> None:
         in_library = False
         library_view.set_visibility(False)
         _set_reader_chrome(True)
+        client.run_javascript("window.minReader.syncHeaderMode(false);")
 
     def refresh_library_grid() -> None:
         books = list_cached_books()
@@ -1249,10 +1338,11 @@ async def reader_page() -> None:
                 total_ch = int(meta.get("total_chapters") or 0)
                 parsed_ch = int(meta.get("parsed_chapters") or 0)
                 authors = str(meta.get("authors") or "")
-                cover_url = str(meta.get("cover_url") or "")
+                cover_url = f"/api/cover/{bid}" if meta.get("local_cover") else str(meta.get("cover_url") or "")
                 hc_pages = meta.get("hc_pages")
                 hc_prog = meta.get("hc_progress_pages")
                 hc_status = meta.get("hc_status_id")
+                last_ch_idx = int(meta.get("last_chapter_idx") or 0)
 
                 if fmt == "PDF":
                     count_label = f"{parsed_ch}/{total_ch} parsed" if parsed_ch < total_ch else f"{total_ch} pages"
@@ -1272,6 +1362,11 @@ async def reader_page() -> None:
                     sub_prog = f"p.{hc_prog} / {hc_pages} · {round(pct)}%"
                 elif hc_status == 2:
                     status_pill = "Reading"
+                elif last_ch_idx > 0 and total_ch > 0:
+                    status_pill = "Reading"
+                    pct = min(100.0, max(0.0, ((last_ch_idx + 1) / total_ch) * 100.0))
+                    unit_short = "p." if fmt == "PDF" else "ch."
+                    sub_prog = f"{unit_short}{last_ch_idx + 1} / {total_ch} · {round(pct)}%"
                 elif fmt == "PDF" and total_ch > 0 and parsed_ch < total_ch:
                     pct = min(100.0, max(0.0, (parsed_ch / total_ch) * 100.0))
 
@@ -1312,22 +1407,27 @@ async def reader_page() -> None:
                                     ui.element("div").classes("library-progress-fill").style(f"width: {pct:.1f}%;")
 
     def show_library() -> None:
-        nonlocal in_library, book_generation, parse_paused
+        nonlocal in_library, book_generation, parse_paused, last_saved_pos, book_annotations
         book_generation += 1
         parse_paused = False
+        _maybe_schedule_hc_sync()
         _cancel_all_work()
+        if state.book.book_id:
+            save_reading_position(state.book.book_id, state.chapter_idx, state.sentence_idx)
         flush_pending_saves()
         on_close_lookup()
         drawer.hide()
         in_library = True
-        client.run_javascript("window.minReader.clearScrollObserver();")
+        last_saved_pos = None
+        book_annotations = {"bookmarks": [], "highlights": []}
+        client.run_javascript("window.minReader.clearScrollObserver(); window.minReader.setProgress(0); window.minReader.syncHeaderMode(true);")
         state.book = Book(book_id="", title="", source_format="epub")
         state.hardcover_book = None
         media_store.clear()
         canvas_html.set_content("")
         search_input.set_value("")
         _clear_toc_state()
-        page_jump_box.set_visibility(False)
+        _refresh_notes_panel()
         _set_reader_chrome(False)
         hc_btn.set_visibility(False)
         _update_header_status()
@@ -1341,18 +1441,38 @@ async def reader_page() -> None:
         refresh_library_grid()
 
     async def _open_book(book: Book, from_cache: bool, expected_gen: int) -> None:
-        nonlocal parse_paused
+        nonlocal parse_paused, book_annotations, last_saved_pos, opened_chapter_idx
         parse_paused = False
+        _cancel_hc_sync_debounce()
         media_store.clear()
         media_store.update(book.media)
         state.book = book
-        state.chapter_idx = 0
         state.hardcover_book = load_hardcover_link(book.book_id)
+        if (
+            state.hardcover_token.strip()
+            and state.hardcover_auto_sync
+            and state.hardcover_book is not None
+            and state.hardcover_book.progress_pages
+        ):
+            resume_ch = map_hc_page_to_chapter_idx(
+                state.hardcover_book.progress_pages,
+                state.hardcover_book.pages,
+                len(book.chapters),
+            )
+        else:
+            resume_ch, _resume_sent = load_reading_position(book.book_id)
+        resume_ch = min(resume_ch, max(0, len(book.chapters) - 1))
+        state.chapter_idx = resume_ch
+        opened_chapter_idx = resume_ch
+        last_saved_pos = (book.book_id, resume_ch)
+        book_annotations = load_annotations(book.book_id)
         _hide_library()
         book_title_label.set_text(book.title)
         library_uploader.reset()
         search_input.set_value("")
+        set_sidebar_tab("contents")
         refresh_chapter_list()
+        _refresh_notes_panel()
         drawer.show()
         _update_hc_visibility()
         if state.hardcover_token.strip() and book.book_id:
@@ -1361,9 +1481,10 @@ async def reader_page() -> None:
             elif state.hardcover_auto_sync:
                 asyncio.create_task(_auto_link_hc_bg(book.book_id, book.title))
 
-        await render_book_view(0)
+        await render_book_view(resume_ch)
         if expected_gen != book_generation:
             return
+        _push_highlights_to_client()
         _update_header_status("cached" if from_cache else "")
 
     async def open_cached_book(book_id: str) -> None:
@@ -1519,24 +1640,20 @@ async def reader_page() -> None:
         if not (0 <= ch_idx < len(state.book.chapters)):
             return
         ch = state.book.chapters[ch_idx]
-        word = ch.get_word(word_id)
-        target_wid = word.word_id if word is not None else 0
-        target_sent = word.sentence_id if word is not None else 0
+        sent_id = ch.find_sentence_for_word(word_id)
+        target_wid = word_id if sent_id is not None else 0
+        target_sent = sent_id if sent_id is not None else 0
 
         if not state.continuous_scroll:
             await render_chapter(ch_idx)
         else:
             state.chapter_idx = ch_idx
-            state.is_playing = False
-            state.loaded_synth = None
-            state.synth_generation += 1
-            update_play_button()
+            _stop_playback()
             _set_active_chapter_button(ch_idx)
-            client.run_javascript("window.minReader.stop();")
 
         state.sentence_idx = target_sent
         state.word_id = target_wid
-        update_progress_label()
+        _sync_page_jump()
         client.run_javascript(f"window.minReader.jumpToWord({ch_idx}, {target_wid});")
 
     def _highlight_snippet(text: str, query: str) -> str:
@@ -1583,10 +1700,10 @@ async def reader_page() -> None:
                     if len(hits) < max_shown:
                         if label is None:
                             label = f"{ch.group_title} · {ch.title}" if ch.group_title else ch.title
-                        first_wid = sent.words[0].word_id if sent.words else 0
-                        for w in sent.words:
-                            if q_lower in w.text.lower():
-                                first_wid = w.word_id
+                        first_wid = sent.w0
+                        for i, tok in enumerate(sent.text.split()):
+                            if q_lower in tok.lower():
+                                first_wid = sent.w0 + i
                                 break
                         hits.append((ch_idx, first_wid, label, sent.text))
 
@@ -1612,16 +1729,187 @@ async def reader_page() -> None:
     def on_open_search(_e) -> None:
         if in_library:
             return
+        set_sidebar_tab("contents")
         drawer.show()
         client.run_javascript("window.minReader.focusSearchInput();")
 
     def on_open_page_jump(_e=None) -> None:
-        if in_library or state.book.source_format != "pdf" or len(state.book.chapters) <= 1:
+        if in_library or len(state.book.chapters) <= 1:
             return
-        drawer.show()
         client.run_javascript("window.minReader.focusPageJumpInput();")
 
+    book_annotations: dict = {"bookmarks": [], "highlights": []}
+    sidebar_tab = "contents"
+    _HL_COLORS = ("amber", "green", "blue", "pink")
+
+    def _current_location_label(ch_idx: int) -> str:
+        if 0 <= ch_idx < len(state.book.chapters):
+            return _chapter_divider_label(state.book.chapters[ch_idx])
+        return f"Page {ch_idx + 1}"
+
+    def _is_bookmarked(ch_idx: int) -> bool:
+        return any(int(b.get("chapter_idx", -1)) == ch_idx for b in book_annotations["bookmarks"])
+
+    def _update_bookmark_btn() -> None:
+        if in_library or not state.book.book_id:
+            return
+        active = _is_bookmarked(state.chapter_idx)
+        try:
+            bookmark_btn.props(f'icon={"bookmark" if active else "bookmark_add"}')
+            if active:
+                bookmark_btn.classes(add="is-active-toggle")
+            else:
+                bookmark_btn.classes(remove="is-active-toggle")
+        except Exception:
+            pass
+
+    def _push_highlights_to_client() -> None:
+        try:
+            client.run_javascript(f"window.minReader.applyHighlights({json.dumps(book_annotations['highlights'])});")
+        except Exception:
+            pass
+
+    def set_sidebar_tab(tab: str) -> None:
+        nonlocal sidebar_tab
+        sidebar_tab = tab
+        is_contents = tab == "contents"
+        contents_tab_btn.classes(add="active-mode" if is_contents else "", remove="" if is_contents else "active-mode")
+        notes_tab_btn.classes(add="" if is_contents else "active-mode", remove="active-mode" if is_contents else "")
+        search_input.set_visibility(is_contents)
+        notes_panel_container.set_visibility(not is_contents)
+        if is_contents:
+            has_q = bool((search_input.value or "").strip())
+            search_results_container.set_visibility(has_q)
+            chapter_list_container.set_visibility(not has_q)
+        else:
+            search_results_container.set_visibility(False)
+            chapter_list_container.set_visibility(False)
+
+    def _save_and_refresh_notes() -> None:
+        if state.book.book_id:
+            save_annotations(state.book.book_id, book_annotations)
+        _update_bookmark_btn()
+        _push_highlights_to_client()
+        _refresh_notes_panel()
+
+    def toggle_bookmark(_e=None) -> None:
+        if in_library or not state.book.book_id or not state.book.chapters:
+            return
+        idx = state.chapter_idx
+        bms = book_annotations["bookmarks"]
+        existing = [b for b in bms if int(b.get("chapter_idx", -1)) == idx]
+        if existing:
+            book_annotations["bookmarks"] = [b for b in bms if int(b.get("chapter_idx", -1)) != idx]
+            ui.notify("Bookmark removed", type="info", timeout=1400)
+        else:
+            bms.append({"chapter_idx": idx, "label": _current_location_label(idx), "created_at": time.time()})
+            ui.notify(f"Bookmarked {_current_location_label(idx)}", type="positive", timeout=1600)
+        _save_and_refresh_notes()
+
+    def on_add_highlight(e) -> None:
+        if in_library or not state.book.book_id:
+            return
+        text = str(e.args.get("text") or "").strip()
+        if not text:
+            return
+        ch_idx = e.args.get("chapter_idx")
+        ch_idx = int(ch_idx) if isinstance(ch_idx, int) else state.chapter_idx
+        start_wid = e.args.get("start_wid")
+        end_wid = e.args.get("end_wid")
+        hl = {
+            "id": uuid.uuid4().hex[:10],
+            "chapter_idx": ch_idx,
+            "start_wid": int(start_wid) if isinstance(start_wid, int) else None,
+            "end_wid": int(end_wid) if isinstance(end_wid, int) else None,
+            "label": _current_location_label(ch_idx),
+            "text": text[:2000],
+            "color": str(e.args.get("color") or "amber"),
+            "created_at": time.time(),
+        }
+        book_annotations["highlights"].append(hl)
+        _save_and_refresh_notes()
+        ui.notify("Highlight saved", type="positive", timeout=1400)
+
+    def _delete_bookmark(ch_idx: int) -> None:
+        book_annotations["bookmarks"] = [
+            b for b in book_annotations["bookmarks"] if int(b.get("chapter_idx", -1)) != ch_idx
+        ]
+        _save_and_refresh_notes()
+
+    def _delete_highlight(hl_id: str) -> None:
+        book_annotations["highlights"] = [h for h in book_annotations["highlights"] if h.get("id") != hl_id]
+        _save_and_refresh_notes()
+
+    def _cycle_highlight_color(hl_id: str) -> None:
+        for h in book_annotations["highlights"]:
+            if h.get("id") == hl_id:
+                cur = str(h.get("color") or "amber")
+                idx = _HL_COLORS.index(cur) if cur in _HL_COLORS else 0
+                h["color"] = _HL_COLORS[(idx + 1) % len(_HL_COLORS)]
+                break
+        _save_and_refresh_notes()
+
+    def _export_notes_md() -> None:
+        if not state.book.book_id:
+            return
+        md = export_annotations_markdown(state.book.title, book_annotations)
+        slug = "".join(c if c.isalnum() or c in "-_ " else "" for c in state.book.title).strip().replace(" ", "_")
+        fname = f"{slug or 'notes'}_notes.md"
+        client.run_javascript(f"window.minReader.downloadTextFile({json.dumps(fname)}, {json.dumps(md)});")
+        ui.notify(f"Exported {fname}", type="positive", timeout=1800)
+
+    def _refresh_notes_panel() -> None:
+        bms = sorted(book_annotations["bookmarks"], key=lambda b: int(b.get("chapter_idx", 0)))
+        hls = sorted(
+            book_annotations["highlights"],
+            key=lambda h: (int(h.get("chapter_idx", 0)), int(h.get("start_wid") or 0)),
+        )
+        total_notes = len(bms) + len(hls)
+        notes_tab_btn.set_text(f"Notes ({total_notes})" if total_notes else "Notes")
+        notes_list_container.clear()
+        with notes_list_container:
+            if not bms and not hls:
+                ui.label("No bookmarks or highlights yet. Press B to bookmark a page or select text → Highlight.").classes(
+                    "subtle-meta text-xs w-full leading-relaxed py-4 px-1"
+                )
+                return
+            if bms:
+                ui.label("Bookmarks").classes("aa-section-label mt-1")
+                for bm in bms:
+                    ch_i = int(bm.get("chapter_idx", 0))
+                    lbl = str(bm.get("label") or _current_location_label(ch_i))
+                    with ui.element("div").classes("note-card").on("click", lambda _e, c=ch_i: render_chapter(c)):
+                        with ui.row().classes("w-full items-center justify-between no-wrap gap-1"):
+                            ui.label(lbl).classes("text-xs font-medium truncate flex-1")
+                            del_b = ui.button(icon="close").props("flat round dense size=xs").classes("opacity-60")
+                            del_b.on("click.stop", lambda _e, c=ch_i: _delete_bookmark(c))
+            if hls:
+                ui.label("Highlights").classes("aa-section-label mt-2")
+                for hl in hls:
+                    hid = str(hl.get("id") or "")
+                    ch_i = int(hl.get("chapter_idx", 0))
+                    wid = hl.get("start_wid")
+                    col = str(hl.get("color") or "amber")
+                    lbl = str(hl.get("label") or _current_location_label(ch_i))
+                    card_cls = f"note-card hl-{col}" if col != "amber" else "note-card"
+                    jump_fn = (
+                        (lambda _e, c=ch_i, w=int(wid): _jump_to_search_hit(c, w))
+                        if isinstance(wid, int)
+                        else (lambda _e, c=ch_i: render_chapter(c))
+                    )
+                    with ui.element("div").classes(card_cls).on("click", jump_fn):
+                        with ui.row().classes("w-full items-center justify-between no-wrap gap-1 mb-0.5"):
+                            ui.label(lbl).classes("search-result-meta m-0 truncate flex-1")
+                            with ui.row().classes("items-center gap-0.5 no-wrap"):
+                                col_b = ui.button(icon="palette").props("flat round dense size=xs").classes("opacity-60").tooltip("Cycle color")
+                                col_b.on("click.stop", lambda _e, h_id=hid: _cycle_highlight_color(h_id))
+                                del_h = ui.button(icon="close").props("flat round dense size=xs").classes("opacity-60")
+                                del_h.on("click.stop", lambda _e, h_id=hid: _delete_highlight(h_id))
+                        ui.label(str(hl.get("text") or "")).classes("note-card-quote")
+
     lookup_generation = 0
+    lookup_history: list[dict[str, str]] = []
+    lookup_html_parts: list[str] = []
 
     def on_close_lookup(_e=None) -> None:
         nonlocal lookup_generation
@@ -1629,44 +1917,40 @@ async def reader_page() -> None:
         lookup_card.set_visibility(False)
 
     def on_escape_key(_e=None) -> None:
-        if lookup_card.visible:
+        if shortcuts_dialog.value:
+            shortcuts_dialog.close()
+        elif lookup_card.visible:
             on_close_lookup()
         elif pdf_preview_open:
             _set_pdf_preview_open(False)
+
+    def toggle_shortcuts(_e=None) -> None:
+        if shortcuts_dialog.value:
+            shortcuts_dialog.close()
+        else:
+            shortcuts_dialog.open()
 
     def _copy_lookup() -> None:
         client.run_javascript("window.minReader.copyLookupBody();")
         ui.notify("Copied explanation", type="positive", timeout=1500)
 
-    async def on_lookup_request(e) -> None:
-        nonlocal lookup_generation, lookup_inflight
-        sel = str(e.args.get("text") or "").strip()
-        ctx = str(e.args.get("context") or "").strip()
-        if not sel:
-            return
-        lookup_generation += 1
-        my_gen = lookup_generation
-        label = sel if len(sel) <= 90 else sel[:87] + "…"
-        lookup_title.set_text(f"“{label}”")
-        lookup_body_html.set_content("")
+    async def _run_lookup_call(my_gen: int, coro, *, append: bool) -> None:
+        nonlocal lookup_inflight, lookup_history, lookup_html_parts
         lookup_loading_row.set_visibility(True)
-        lookup_card.set_visibility(True)
         lookup_inflight += 1
         try:
             await _preempt_background_pages()
-            answer_html = await explain_selection_async(
-                sel,
-                context=ctx,
-                llm_url=state.llm_url,
-                target_language=state.target_language,
-                llm_model=state.llm_model,
-                llm_api_key=state.llm_api_key,
-            )
+            answer_html, _raw_md, history = await coro
         except Exception as exc:
             if my_gen != lookup_generation:
                 return
+            err_html = f"<p><em>{html.escape(str(exc))}</em></p>"
+            if append:
+                lookup_html_parts.append(err_html)
+                lookup_body_html.set_content("".join(lookup_html_parts))
+            else:
+                lookup_body_html.set_content(err_html)
             lookup_loading_row.set_visibility(False)
-            lookup_body_html.set_content(f"<p><em>{html.escape(str(exc))}</em></p>")
             return
         finally:
             lookup_inflight = max(0, lookup_inflight - 1)
@@ -1674,8 +1958,64 @@ async def reader_page() -> None:
                 _pump_queue(state.book)
         if my_gen != lookup_generation:
             return
+        lookup_history = history
+        if append:
+            lookup_html_parts.append(answer_html)
+            lookup_body_html.set_content("".join(lookup_html_parts))
+        else:
+            lookup_html_parts = [answer_html]
+            lookup_body_html.set_content(answer_html)
         lookup_loading_row.set_visibility(False)
-        lookup_body_html.set_content(answer_html)
+
+    async def on_lookup_request(e) -> None:
+        nonlocal lookup_generation, lookup_history, lookup_html_parts
+        sel = str(e.args.get("text") or "").strip()
+        ctx = str(e.args.get("context") or "").strip()
+        if not sel:
+            return
+        lookup_generation += 1
+        my_gen = lookup_generation
+        lookup_history = []
+        lookup_html_parts = []
+        label = sel if len(sel) <= 90 else sel[:87] + "…"
+        lookup_title.set_text(f"“{label}”")
+        lookup_body_html.set_content("")
+        lookup_followup_input.set_value("")
+        lookup_card.set_visibility(True)
+        await _run_lookup_call(
+            my_gen,
+            explain_selection_async(
+                sel,
+                context=ctx,
+                llm_url=state.llm_url,
+                target_language=state.target_language,
+                llm_model=state.llm_model,
+                llm_api_key=state.llm_api_key,
+            ),
+            append=False,
+        )
+
+    async def on_lookup_followup(_e=None) -> None:
+        q = str(lookup_followup_input.value or "").strip()
+        if not q or not lookup_card.visible:
+            return
+        lookup_followup_input.set_value("")
+        ch = state.current_chapter
+        page_ctx = " ".join(s.text for s in ch.sentences[:25]) if ch and ch.sentences else ""
+        lookup_html_parts.append(f'<div class="lookup-followup-q">{html.escape(q)}</div>')
+        lookup_body_html.set_content("".join(lookup_html_parts))
+        await _run_lookup_call(
+            lookup_generation,
+            ask_lookup_followup_async(
+                lookup_history,
+                q,
+                page_context=page_ctx,
+                llm_url=state.llm_url,
+                llm_model=state.llm_model,
+                llm_api_key=state.llm_api_key,
+            ),
+            append=True,
+        )
 
     # --- Hardcover.app Integration ---
     def _update_hc_visibility() -> None:
@@ -1683,27 +2023,30 @@ async def reader_page() -> None:
         try:
             hc_btn.set_visibility(show)
             if show:
-                hc_btn.props(f'icon={"bookmark_added" if state.hardcover_book else "bookmark_border"}')
+                hc_btn.props(f'icon={"cloud_done" if state.hardcover_book else "cloud_queue"}')
         except Exception:
             pass
 
     async def _maybe_auto_jump_hc(expected_book_id: str, hc_book: HardcoverBook) -> None:
+        nonlocal opened_chapter_idx, last_saved_pos
         if (
             not state.hardcover_auto_sync
             or state.book.book_id != expected_book_id
-            or state.chapter_idx != 0
+            or state.chapter_idx != opened_chapter_idx
             or state.is_playing
             or not hc_book.progress_pages
-            or hc_book.progress_pages <= 1
         ):
             return
         target_idx = map_hc_page_to_chapter_idx(
             hc_book.progress_pages, hc_book.pages, len(state.book.chapters)
         )
-        if target_idx > 0:
+        if target_idx != state.chapter_idx:
+            opened_chapter_idx = target_idx
+            last_saved_pos = (expected_book_id, target_idx)
+            save_reading_position(expected_book_id, target_idx, 0)
             await render_chapter(target_idx)
             unit = "Page" if state.book.source_format == "pdf" else "Chapter"
-            ui.notify(f"Resumed from Hardcover: {unit} {target_idx + 1}", type="info")
+            ui.notify(f"Synced from Hardcover: {unit} {target_idx + 1}", type="info")
 
     async def _auto_link_hc_bg(expected_book_id: str, title: str) -> None:
         if not state.hardcover_token.strip() or not title.strip():
@@ -1750,26 +2093,29 @@ async def reader_page() -> None:
         except Exception as exc:
             logger.debug("Hardcover background state refresh skipped: %s", exc)
 
-    async def _auto_sync_hc() -> None:
-        if not state.hardcover_token.strip() or not state.hardcover_book:
+    async def _auto_sync_hc(
+        token: str,
+        hc_book: HardcoverBook,
+        chapter_idx: int,
+        total_chapters: int,
+        book_sha: str,
+    ) -> None:
+        if not token.strip() or not hc_book:
             return
-        hc_page_est, _ = map_progress_to_hc_page(
-            state.chapter_idx, len(state.book.chapters), state.hardcover_book.pages
-        )
-        if state.hardcover_book.progress_pages == hc_page_est:
+        hc_page_est, _ = map_progress_to_hc_page(chapter_idx, total_chapters, hc_book.pages)
+        if hc_book.progress_pages == hc_page_est:
             return
-        book_sha = state.book.book_id
         try:
             updated, hc_page, pct = await sync_progress_async(
-                state.hardcover_token,
-                state.hardcover_book,
-                state.chapter_idx,
-                len(state.book.chapters),
+                token,
+                hc_book,
+                chapter_idx,
+                total_chapters,
             )
+            save_hardcover_link(book_sha, updated)
             if state.book.book_id == book_sha:
                 state.hardcover_book = updated
-                save_hardcover_link(book_sha, updated)
-                logger.info("Auto-synced Hardcover: p.%d (%d%%)", hc_page, pct)
+            logger.info("Auto-synced Hardcover: p.%d (%d%%)", hc_page, pct)
         except Exception as exc:
             logger.warning("Hardcover auto-sync failed: %s", exc)
 
@@ -1943,21 +2289,8 @@ async def reader_page() -> None:
         next_sent = state.sentence_idx + 1
         if next_sent < len(ch.sentences):
             await load_and_play_sentence(next_sent, auto_play=True)
-        elif state.chapter_idx + 1 < len(state.book.chapters):
-            next_ch_idx = state.chapter_idx + 1
-            while next_ch_idx < len(state.book.chapters):
-                await render_chapter(next_ch_idx, preserve_scroll_dom=True, seamless=True)
-                if state.chapter_idx != next_ch_idx:
-                    return
-                next_ch = state.book.chapters[next_ch_idx]
-                if next_ch.sentences:
-                    await load_and_play_sentence(0, auto_play=True)
-                    if state.hardcover_token.strip() and state.hardcover_book and state.hardcover_auto_sync:
-                        asyncio.create_task(_auto_sync_hc())
-                    return
-                next_ch_idx += 1
-            state.is_playing = False
-            update_play_button()
+        elif await _advance_to_next_spoken_chapter(seamless=True):
+            _maybe_schedule_hc_sync()
         else:
             state.is_playing = False
             update_play_button()
@@ -1990,7 +2323,7 @@ async def reader_page() -> None:
             state.chapter_idx = ch_idx
             state.sentence_idx = 0
             state.word_id = 0
-            update_progress_label()
+            _sync_page_jump()
             _set_active_chapter_button(ch_idx)
             if pending_pages:
                 _update_header_status()
@@ -2015,13 +2348,11 @@ async def reader_page() -> None:
             return
 
         if action in ("next-word", "prev-word"):
-            # Sync with whatever word is currently highlighted in the browser.
-            pos = await client.run_javascript("window.minReader.getActivePosition();")
-            base_wid = (
-                pos.get("word_id")
-                if isinstance(pos, dict) and isinstance(pos.get("word_id"), int)
-                else state.word_id
-            )
+            base_wid = state.word_id
+            if state.is_playing:
+                pos = await client.run_javascript("window.minReader.getActivePosition();")
+                if isinstance(pos, dict) and isinstance(pos.get("word_id"), int):
+                    base_wid = pos["word_id"]
             delta = 1 if action == "next-word" else -1
             target_wid = max(0, min(ch.word_count - 1, base_wid + delta))
             await seek_to_word(target_wid, auto_play=state.is_playing)
@@ -2042,7 +2373,15 @@ async def reader_page() -> None:
         drawer.props(f"width={w}")
         _save_settings(state)
 
+    async def on_jump_page(e) -> None:
+        if in_library:
+            return
+        ch_idx = e.args.get("chapter_idx")
+        if isinstance(ch_idx, int) and 0 <= ch_idx < len(state.book.chapters):
+            await render_chapter(ch_idx)
+
     ui.on("word-click", on_word_click)
+    ui.on("jump-page", on_jump_page)
     ui.on("audio-ended", on_audio_ended)
     ui.on("reader-key", on_reader_key)
     ui.on("chapter-visible", on_chapter_visible)
@@ -2053,9 +2392,16 @@ async def reader_page() -> None:
     ui.on("close-lookup", on_escape_key)
     ui.on("toggle-pdf-preview", toggle_pdf_preview)
     ui.on("sidebar-resize", on_sidebar_resize)
+    ui.on("pdf-preview-resize", on_pdf_preview_resize)
+    ui.on("add-highlight", on_add_highlight)
+    ui.on("toggle-bookmark", toggle_bookmark)
+    ui.on("toggle-shortcuts", toggle_shortcuts)
 
     def _on_client_disconnect() -> None:
+        _maybe_schedule_hc_sync()
         _cancel_parse_tasks()
+        if state.book.book_id:
+            save_reading_position(state.book.book_id, state.chapter_idx, state.sentence_idx)
         flush_pending_saves()
 
     client.on_disconnect(_on_client_disconnect)
@@ -2065,17 +2411,13 @@ async def reader_page() -> None:
         ui.element("div").classes("sidebar-resizer").props('title="Drag to resize (double-click to reset)"')
         with ui.column().classes("sidebar-shell w-full p-3.5 gap-2.5"):
             with ui.row().classes("w-full items-center justify-between gap-2 no-wrap"):
-                ui.label("Contents").classes("text-xs font-semibold uppercase tracking-wider opacity-70")
-                with ui.row().classes("items-center gap-1 no-wrap page-jump-box").tooltip("Jump to page (P)") as page_jump_box:
-                    ui.label("p.").classes("text-[11px] opacity-60 font-mono")
-                    page_jump_input = (
-                        ui.input(placeholder="1")
-                        .props("dense borderless type=number input-class='page-jump-field'")
-                        .classes("page-jump-input")
-                    )
-                    page_jump_input.on("keydown.enter", _on_page_jump)
-                    page_jump_total = ui.label("/ 1").classes("text-[11px] opacity-55 font-mono")
-                page_jump_box.set_visibility(False)
+                with ui.element("div").classes("control-pill"):
+                    contents_tab_btn = ui.button(
+                        "Contents", on_click=lambda: set_sidebar_tab("contents")
+                    ).props("flat dense no-caps").classes("mode-btn active-mode")
+                    notes_tab_btn = ui.button(
+                        "Notes", on_click=lambda: set_sidebar_tab("notes")
+                    ).props("flat dense no-caps").classes("mode-btn")
 
             # In-book search (press / or Ctrl+K)
             search_input = (
@@ -2084,19 +2426,29 @@ async def reader_page() -> None:
                 .classes("w-full text-xs book-search-input")
             )
 
-            # Roomy, independently scrollable chapters & search results list
+            # Roomy, independently scrollable chapters, search results, and notes/highlights
             with ui.element("div").classes("sidebar-scroll w-full"):
                 search_results_container = ui.column().classes("w-full gap-1 pb-6")
                 search_results_container.set_visibility(False)
                 chapter_list_container = ui.column().classes("w-full gap-0.5 pb-6")
+                with ui.column().classes("w-full gap-2 pb-6") as notes_panel_container:
+                    with ui.row().classes("w-full items-center gap-1.5 no-wrap"):
+                        ui.button("Bookmark", icon="bookmark_add", on_click=toggle_bookmark).props(
+                            "flat dense no-caps size=sm"
+                        ).classes("control-pill flex-1 text-xs")
+                        ui.button("Export .md", icon="download", on_click=_export_notes_md).props(
+                            "flat dense no-caps size=sm"
+                        ).classes("control-pill flex-1 text-xs")
+                    notes_list_container = ui.column().classes("w-full gap-1.5")
+                notes_panel_container.set_visibility(False)
 
     with ui.header(elevated=False).classes("reader-header px-4 py-1.5 items-center justify-between no-wrap"):
-        with ui.row().classes("items-center gap-2 min-w-0"):
-            menu_btn = ui.button(icon="menu", on_click=drawer.toggle).props("flat round dense size=sm").tooltip("Chapters")
+        with ui.row().classes("items-center gap-2 min-w-0 flex-1"):
+            menu_btn = ui.button(icon="menu", on_click=drawer.toggle).props("flat round dense size=sm").tooltip("Contents & Notes")
             ui.button(icon="library_books", on_click=show_library).props("flat round dense size=sm").tooltip("Library")
             ui.label("minReader").classes("brand-badge hidden sm:inline-block")
             book_title_label = ui.label(state.book.title).classes(
-                "text-sm font-medium truncate max-w-[120px] sm:max-w-[200px] md:max-w-xs opacity-90"
+                "text-sm font-medium truncate max-w-[180px] sm:max-w-[300px] md:max-w-lg opacity-90"
             )
             with ui.row().classes("items-center gap-1.5 no-wrap min-w-0 cursor-default"):
                 header_spinner = ui.spinner(size="xs", color="primary")
@@ -2108,14 +2460,14 @@ async def reader_page() -> None:
                     header_queue_tooltip = ui.tooltip("").classes("text-xs whitespace-pre-line")
                     header_queue_tooltip.set_visibility(False)
                 parse_pause_btn = (
-                    ui.button("Pause", icon="pause", on_click=toggle_parse_pause)
-                    .props("flat dense no-caps size=xs")
+                    ui.button(icon="pause", on_click=toggle_parse_pause)
+                    .props("flat dense round size=xs")
                     .classes("queue-toggle-btn")
-                    .tooltip("Pause or resume PDF parsing")
+                    .tooltip("Pause / resume PDF parsing")
                 )
             header_queue_bar.set_visibility(False)
 
-        with ui.row().classes("items-center gap-2.5 no-wrap"):
+        with ui.row().classes("items-center gap-1.5 no-wrap"):
             # View mode segmented pill (Scroll | Page)
             with ui.element("div").classes("control-pill") as view_mode_pill:
                 scroll_mode_btn = ui.button(
@@ -2129,7 +2481,7 @@ async def reader_page() -> None:
                     "mode-btn" if state.continuous_scroll else "mode-btn active-mode"
                 )
 
-            # Typography & Layout popover button (Aa)
+            # Unified Appearance popover (Typography + Color Schemes tabs)
             def _add_segmented_control(title: str, attr: str, options: tuple[tuple[str, object], ...]) -> None:
                 btns: list[tuple[object, ui.button]] = []
 
@@ -2154,50 +2506,95 @@ async def reader_page() -> None:
                             btn = ui.button(label, on_click=lambda v=val: _select(v)).props("flat dense no-caps").classes(cls)
                             btns.append((val, btn))
 
+            theme_dots: dict[str, ui.element] = {}
             with ui.button("Aa").props("flat dense no-caps").classes(
                 "control-pill px-3 py-1 text-xs font-semibold"
-            ).tooltip("Typography & Layout") as aa_btn:
+            ).tooltip("Appearance (Typography & Themes)") as aa_btn:
                 with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu"):
+                    def _set_aa_tab(which: str) -> None:
+                        is_text = which == "text"
+                        aa_text_tab_btn.classes(add="active-mode" if is_text else "", remove="" if is_text else "active-mode")
+                        aa_theme_tab_btn.classes(add="" if is_text else "active-mode", remove="active-mode" if is_text else "")
+                        aa_text_panel.set_visibility(is_text)
+                        aa_theme_panel.set_visibility(not is_text)
+
                     with ui.column().classes("w-full gap-3"):
-                        # Font family + local fonts
-                        initial_fonts = list(FONT_PRESETS.keys())
-                        if state.font_name not in initial_fonts:
-                            initial_fonts.append(state.font_name)
-                        with ui.column().classes("w-full gap-1"):
-                            ui.label("Font").classes("aa-section-label")
-                            with ui.row().classes("w-full items-center gap-1 no-wrap"):
-                                font_select = ui.select(
-                                    options=initial_fonts,
-                                    value=state.font_name,
-                                    on_change=on_font_change,
-                                ).props("dense outlined options-dense").classes("flex-1 text-xs")
-                                ui.button(icon="font_download", on_click=lambda: load_local_fonts(False)).props(
-                                    "flat round dense size=sm"
-                                ).tooltip("Load local system fonts")
+                        with ui.element("div").classes("control-pill w-full justify-between"):
+                            aa_text_tab_btn = ui.button(
+                                "Typography", on_click=lambda: _set_aa_tab("text")
+                            ).props("flat dense no-caps").classes("mode-btn flex-1 active-mode")
+                            aa_theme_tab_btn = ui.button(
+                                "Themes", on_click=lambda: _set_aa_tab("themes")
+                            ).props("flat dense no-caps").classes("mode-btn flex-1")
 
-                        # Font size
-                        with ui.row().classes("w-full items-center justify-between"):
-                            ui.label("Size").classes("aa-section-label m-0")
-                            with ui.element("div").classes("control-pill gap-1"):
-                                ui.button("A-", on_click=lambda: adjust_font_size(-1)).props(
-                                    "flat dense no-caps"
-                                ).classes("mode-btn")
-                                font_size_label = ui.label(f"{state.font_size}px").classes(
-                                    "subtle-meta px-1.5 font-medium"
-                                )
-                                ui.button("A+", on_click=lambda: adjust_font_size(1)).props(
-                                    "flat dense no-caps"
-                                ).classes("mode-btn")
+                        with ui.column().classes("w-full gap-3") as aa_text_panel:
+                            initial_fonts = list(FONT_PRESETS.keys())
+                            if state.font_name not in initial_fonts:
+                                initial_fonts.append(state.font_name)
+                            with ui.column().classes("w-full gap-1"):
+                                ui.label("Font").classes("aa-section-label")
+                                with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                                    font_select = ui.select(
+                                        options=initial_fonts,
+                                        value=state.font_name,
+                                        on_change=on_font_change,
+                                    ).props("dense outlined options-dense").classes("flex-1 text-xs")
+                                    ui.button(icon="font_download", on_click=lambda: load_local_fonts(False)).props(
+                                        "flat round dense size=sm"
+                                    ).tooltip("Load local system fonts")
 
-                        _add_segmented_control("Width", "max_width", (("Narrow", "50cqi"), ("Medium", "66cqi"), ("Wide", "82cqi"), ("Full", "98cqi")))
-                        _add_segmented_control("Line Spacing", "line_height", (("Compact", 1.5), ("Normal", 1.78), ("Airy", 2.05)))
-                        _add_segmented_control("Alignment", "text_align", (("Left", "left"), ("Justify", "justify")))
-                        _add_segmented_control("Paragraphs", "para_style", (("Spaced", "spaced"), ("Book Indent", "indented")))
-                        _add_segmented_control("Layout", "two_column", (("Single", False), ("2-Page Spread", True)))
+                            with ui.row().classes("w-full items-center justify-between"):
+                                ui.label("Size").classes("aa-section-label m-0")
+                                with ui.element("div").classes("control-pill gap-1"):
+                                    ui.button("A-", on_click=lambda: adjust_font_size(-1)).props(
+                                        "flat dense no-caps"
+                                    ).classes("mode-btn")
+                                    font_size_label = ui.label(f"{state.font_size}px").classes(
+                                        "subtle-meta px-1.5 font-medium"
+                                    )
+                                    ui.button("A+", on_click=lambda: adjust_font_size(1)).props(
+                                        "flat dense no-caps"
+                                    ).classes("mode-btn")
+
+                            _add_segmented_control("Width", "max_width", (("Narrow", "50cqi"), ("Medium", "66cqi"), ("Wide", "82cqi"), ("Full", "98cqi")))
+                            _add_segmented_control("Line Spacing", "line_height", (("Compact", 1.5), ("Normal", 1.78), ("Airy", 2.05)))
+                            _add_segmented_control("Alignment", "text_align", (("Left", "left"), ("Justify", "justify")))
+                            _add_segmented_control("Paragraphs", "para_style", (("Spaced", "spaced"), ("Book Indent", "indented")))
+                            _add_segmented_control("Layout", "two_column", (("Single", False), ("2-Page Spread", True)))
+
+                        with ui.column().classes("w-full gap-2.5") as aa_theme_panel:
+                            for section_label, want_dark in (("Dark", True), ("Light", False)):
+                                ui.label(section_label).classes("aa-section-label m-0")
+                                with ui.element("div").classes("theme-grid"):
+                                    for t_name, t_label, is_dark, t_bg, t_surf, t_fg, t_acc in THEME_OPTIONS:
+                                        if is_dark != want_dark:
+                                            continue
+                                        active_cls = "theme-card active-theme" if state.theme == t_name else "theme-card"
+                                        with ui.element("div").classes(active_cls).style(
+                                            f"background-color: {t_bg}; color: {t_fg};"
+                                        ).on("click", lambda _ev, n=t_name: set_theme(n)) as card:
+                                            with ui.element("div").classes("theme-card-top"):
+                                                ui.label(t_label).classes("theme-card-name").style(f"color: {t_fg};")
+                                                ui.label("Aa").classes("theme-card-aa").style(
+                                                    f"background-color: {t_surf}; color: {t_acc};"
+                                                )
+                                            with ui.element("div").classes("theme-card-dots"):
+                                                for hex_c in (t_surf, t_fg, t_acc):
+                                                    ui.element("span").classes("theme-card-dot").style(
+                                                        f"background-color: {hex_c};"
+                                                    )
+                                        theme_dots[t_name] = card
+                        aa_theme_panel.set_visibility(False)
+
+            # Bookmark current page/chapter (B key)
+            bookmark_btn = ui.button(
+                icon="bookmark_add",
+                on_click=toggle_bookmark,
+            ).props("flat round dense size=sm").tooltip("Bookmark page (B)")
 
             # Hardcover.app progress sync popover (visible when token is configured & a book is open)
             with ui.button(
-                icon="bookmark_border",
+                icon="cloud_queue",
                 on_click=_refresh_hc_menu,
             ).props("flat round dense size=sm").tooltip("Hardcover.app Sync") as hc_btn:
                 with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu"):
@@ -2217,39 +2614,6 @@ async def reader_page() -> None:
                 on_click=reparse_current_page,
             ).props("flat round dense size=sm").tooltip("Re-parse current page")
             reparse_page_btn.set_visibility(False)
-
-            # Focus Mode toggle (F key)
-            focus_btn = ui.button(
-                icon="fullscreen",
-                on_click=lambda: client.run_javascript("window.minReader.toggleFocusMode();"),
-            ).props("flat round dense size=sm").tooltip("Focus mode (F)")
-
-            # Theme picker popover with live mini preview cards (Dark & Light sections)
-            theme_dots: dict[str, ui.element] = {}
-            with ui.button(icon="palette").props("flat round dense size=sm").tooltip("Color Scheme"):
-                with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu theme-menu"):
-                    with ui.column().classes("w-full gap-2.5"):
-                        for section_label, want_dark in (("Dark", True), ("Light", False)):
-                            ui.label(section_label).classes("aa-section-label m-0")
-                            with ui.element("div").classes("theme-grid"):
-                                for t_name, t_label, is_dark, t_bg, t_surf, t_fg, t_acc in THEME_OPTIONS:
-                                    if is_dark != want_dark:
-                                        continue
-                                    active_cls = "theme-card active-theme" if state.theme == t_name else "theme-card"
-                                    with ui.element("div").classes(active_cls).style(
-                                        f"background-color: {t_bg}; color: {t_fg};"
-                                    ).on("click", lambda _ev, n=t_name: set_theme(n)) as card:
-                                        with ui.element("div").classes("theme-card-top"):
-                                            ui.label(t_label).classes("theme-card-name").style(f"color: {t_fg};")
-                                            ui.label("Aa").classes("theme-card-aa").style(
-                                                f"background-color: {t_surf}; color: {t_acc};"
-                                            )
-                                        with ui.element("div").classes("theme-card-dots"):
-                                            for hex_c in (t_surf, t_fg, t_acc):
-                                                ui.element("span").classes("theme-card-dot").style(
-                                                    f"background-color: {hex_c};"
-                                                )
-                                    theme_dots[t_name] = card
 
             # Settings popover (LLM API, Translation, Hardcover.app, Pocket TTS)
             def _bind_setting(attr: str, transform, after=None):
@@ -2371,6 +2735,11 @@ async def reader_page() -> None:
                                 "flat dense no-caps size=sm"
                             ).classes("control-pill px-2 text-xs")
 
+                        ui.separator().classes("my-1 opacity-20")
+                        ui.button("Keyboard Shortcuts (?)", icon="keyboard", on_click=toggle_shortcuts).props(
+                            "flat dense no-caps size=sm"
+                        ).classes("w-full control-pill text-xs")
+
     # Library landing page (cached books + quick dropzone)
     with ui.column().classes("library-view") as library_view:
         ui.label("Library").classes("text-2xl font-bold tracking-tight")
@@ -2391,20 +2760,15 @@ async def reader_page() -> None:
 
         canvas_html = ui.html("", sanitize=False).classes("reader-canvas")
 
-        # Side-by-side Original PDF Page Overlay (sits inside the right turn-page bar in Page mode)
+        # Side-by-side Original PDF Page Overlay (drag left edge to resize; sits inside right turn-page bar in Page mode)
         with ui.column().classes("pdf-preview-card gap-0") as pdf_preview_card:
+            ui.element("div").classes("pdf-resizer").props('title="Drag to resize (double-click to reset)"')
             with ui.row().classes("pdf-preview-header w-full items-center justify-between no-wrap gap-2"):
                 pdf_preview_title = ui.label("Original PDF").classes("pdf-preview-title truncate")
-                with ui.row().classes("items-center gap-0.5 no-wrap"):
-                    pdf_preview_expand_btn = (
-                        ui.button(icon="open_in_full", on_click=toggle_pdf_preview_width)
-                        .props("flat round dense size=xs")
-                        .tooltip("Wider / Compact")
-                    )
-                    ui.button(
-                        icon="close",
-                        on_click=lambda: _set_pdf_preview_open(False),
-                    ).props("flat round dense size=xs").tooltip("Close (Esc)")
+                ui.button(
+                    icon="close",
+                    on_click=lambda: _set_pdf_preview_open(False),
+                ).props("flat round dense size=xs").tooltip("Close (Esc)")
             with ui.element("div").classes("pdf-preview-scroll"):
                 pdf_preview_body = ui.html("", sanitize=False).classes("pdf-preview-body")
         pdf_preview_card.set_visibility(False)
@@ -2419,43 +2783,113 @@ async def reader_page() -> None:
     prev_page_zone.set_visibility(False)
     next_page_zone.set_visibility(False)
 
-    # Floating Dictionary / "Explain This" card (select text -> Explain, or Alt+Click any word)
-    with ui.column().classes("lookup-card gap-2") as lookup_card:
-        with ui.row().classes("w-full items-start justify-between no-wrap gap-2"):
+    # Floating Dictionary / "Explain This" card with pinned header, scrollable body, and pinned follow-up bar
+    with ui.column().classes("lookup-card gap-2 no-wrap") as lookup_card:
+        with ui.row().classes("lookup-header w-full items-start justify-between no-wrap gap-2"):
             lookup_title = ui.label("").classes("lookup-query flex-1")
             with ui.row().classes("items-center gap-0.5 no-wrap"):
                 ui.button(
                     icon="content_copy",
                     on_click=_copy_lookup,
                 ).props("flat round dense size=xs").tooltip("Copy")
-                ui.button(icon="close", on_click=on_close_lookup).props("flat round dense size=xs")
-        with ui.row().classes("items-center gap-2") as lookup_loading_row:
-            ui.spinner(size="xs", color="primary")
-            ui.label("Asking model…").classes("subtle-meta")
-        lookup_body_html = ui.html("", sanitize=False).classes("lookup-body")
+                ui.button(icon="close", on_click=on_close_lookup).props("flat round dense size=xs").tooltip("Close (Esc)")
+        with ui.element("div").classes("lookup-scroll"):
+            lookup_body_html = ui.html("", sanitize=False).classes("lookup-body")
+            with ui.row().classes("items-center gap-2 pt-1") as lookup_loading_row:
+                ui.spinner(size="xs", color="primary")
+                ui.label("Asking model…").classes("subtle-meta")
+        with ui.row().classes("w-full items-center gap-1 no-wrap lookup-followup-row"):
+            lookup_followup_input = (
+                ui.input(placeholder="Ask a follow-up…")
+                .props("dense outlined")
+                .classes("flex-1 text-xs")
+            )
+            lookup_followup_input.on("keydown.enter", on_lookup_followup)
+            ui.button(icon="send", on_click=on_lookup_followup).props("flat round dense size=xs").tooltip("Ask")
     lookup_card.set_visibility(False)
 
-    # Minimal floating bottom control bar
+    # Keyboard Shortcuts Cheat-Sheet Modal (? key)
+    with ui.dialog() as shortcuts_dialog, ui.card().classes("shortcuts-dialog gap-2"):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label("Keyboard Shortcuts").classes("text-base font-bold")
+            ui.button(icon="close", on_click=shortcuts_dialog.close).props("flat round dense size=xs")
+        for keys, desc in (
+            ("Space", "Play / Pause read-along"),
+            ("← / →", "Previous / Next word"),
+            ("Shift + ← / →", "Previous / Next sentence"),
+            ("[ / ]", "Previous / Next page or chapter"),
+            ("/ or Ctrl+K", "Search inside book"),
+            ("P", "Jump to page / chapter"),
+            ("O", "Toggle Original PDF side-by-side"),
+            ("B", "Bookmark current page"),
+            ("Double-click / Alt+Click", "Instant word definition"),
+            ("Select text", "Highlight, Copy, or Explain"),
+            ("?", "Show / hide shortcuts"),
+            ("Esc", "Close active overlay"),
+        ):
+            with ui.element("div").classes("shortcut-row"):
+                ui.label(desc).classes("opacity-85")
+                ui.label(keys).classes("shortcut-kbd")
+
+    # Collapsible bottom floating TTS & unified page-jump bar (collapses in place to compact corner pill)
     with ui.element("div").classes("floating-bar") as floating_bar:
-        play_btn = ui.button(icon="play_arrow", on_click=toggle_play).props("round dense unelevated color=primary")
+        tts_expand_btn = (
+            ui.button(icon="headphones", on_click=lambda: set_tts_collapsed(False))
+            .props("flat round dense size=sm color=white")
+            .classes("tts-expand-btn")
+            .tooltip("Show audio player")
+        )
+        with ui.row().classes("items-center gap-1.5 no-wrap") as tts_controls_row:
+            ui.button(
+                icon="skip_previous",
+                on_click=lambda: load_and_play_sentence(max(0, state.sentence_idx - 1), auto_play=state.is_playing),
+            ).props("flat round dense size=sm").tooltip("Previous sentence (Shift+←)")
+            play_btn = ui.button(icon="play_arrow", on_click=toggle_play).props("round dense unelevated color=primary")
+            ui.button(
+                icon="skip_next",
+                on_click=lambda: load_and_play_sentence(
+                    min(len(state.current_chapter.sentences) - 1, state.sentence_idx + 1),
+                    auto_play=state.is_playing,
+                )
+                if state.current_chapter and state.current_chapter.sentences
+                else None,
+            ).props("flat round dense size=sm").tooltip("Next sentence (Shift+→)")
 
-        ui.select(
-            options=SPEED_OPTIONS,
-            value=state.speed,
-            on_change=on_speed_change,
-        ).props("dense borderless options-dense").classes("w-14 text-xs")
+            ui.select(
+                options=SPEED_OPTIONS,
+                value=state.speed,
+                on_change=on_speed_change,
+            ).props("dense borderless options-dense").classes("w-14 text-xs")
 
-        ui.separator().props("vertical").classes("h-4 opacity-25")
+            ui.separator().props("vertical").classes("h-4 opacity-25")
 
-        voice_select = ui.select(
-            options=[state.voice],
-            value=state.voice,
-            on_change=on_voice_change,
-        ).props("dense borderless options-dense").classes("w-28 text-xs")
+            voice_select = ui.select(
+                options=[state.voice],
+                value=state.voice,
+                on_change=on_voice_change,
+            ).props("dense borderless options-dense").classes("w-28 text-xs")
 
-        ui.separator().props("vertical").classes("h-4 opacity-25")
+        with ui.row().classes("items-center gap-1.5 no-wrap") as page_jump_wrap:
+            ui.separator().props("vertical").classes("h-4 opacity-25 page-jump-sep")
+            with ui.row().classes("items-center gap-0 no-wrap page-jump-box").tooltip("Type page & press Enter (P)"):
+                page_jump_input = (
+                    ui.input(placeholder="1")
+                    .props("dense borderless type=number input-class='page-jump-field'")
+                    .classes("page-jump-input")
+                )
+                page_jump_input.on("keydown.enter", _on_page_jump)
+                page_jump_input.on("blur", lambda: page_jump_input.set_value(""))
+                page_jump_total = ui.label("/1").classes("page-total-text")
 
-        progress_label = ui.label("").classes("subtle-meta px-1")
+        tts_minimize_btn = (
+            ui.button(
+                icon="keyboard_arrow_down",
+                on_click=lambda: set_tts_collapsed(True),
+            )
+            .props("flat round dense size=sm")
+            .classes("tts-minimize-btn")
+            .tooltip("Minimize player")
+        )
 
     # Initial render: show Library landing page
     show_library()

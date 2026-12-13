@@ -1,0 +1,1422 @@
+"""Structured page framework for PDF Table of Contents (TOC) and Back-of-Book Index pages.
+
+Detects TOC and Index pages via PDF outline + layout geometry, extracts hierarchical entries
+deterministically from PyMuPDF text/link geometry (~2 ms, 0 LLM calls on digital PDFs) with
+structured LLM fallback for scanned/translated pages, resolves printed page numbers to PDF
+page indices for clickable jumps, and renders clean dedicated HTML components.
+"""
+
+from __future__ import annotations
+
+import html
+import re
+import threading
+from collections import Counter
+from dataclasses import dataclass, field
+
+import pymupdf
+
+from models import Chapter, Sentence
+
+# --- Shared patterns ---
+
+_WS_RE = re.compile(r"\s+")
+_ALPHA_ONLY_RE = re.compile(r"[^a-z]+")
+_COMMA_SPLIT_RE = re.compile(r"\s*,\s*")
+_REF_START_RE = re.compile(r"^(\d{1,4}|[ivxlcdm]{1,7})", re.IGNORECASE)
+_REF_RANGE_RE = re.compile(
+    r"^(\d{1,4}|[ivxlcdm]{1,7})(?:\s*[-\u2010-\u2015\u2212]\s*(\d{1,4}|[ivxlcdm]{1,7}))?([fn]|ff)?$",
+    re.IGNORECASE,
+)
+_HDR_SECTION_NUM_RE = re.compile(r"\b(?:chapter|part|section)\s+\d+\b", re.IGNORECASE)
+_INT_TOKEN_RE = re.compile(r"\b\d{1,4}\b")
+_INDEX_REFS_TAIL_RE = re.compile(
+    r",\s*((?:(?:\d{1,4}|[ivxlcdm]{1,6})(?:\s*[-\u2010-\u2015\u2212]\s*(?:\d{1,4}|[ivxlcdm]{1,6}))?(?:[fn]|ff)?(?:\s*,\s*)?)+)\s*$",
+    re.IGNORECASE,
+)
+_NAMED_SECTION_PREFIX_RE = re.compile(r"^(?:part|chapter|appendix|section)\b", re.IGNORECASE)
+_LEADING_BULLET_RE = re.compile(r"^[•◦▪▫▸►‣⁃]\s*")
+_TOC_HEADING_RE = re.compile(
+    r"^(?:table\s+of\s+contents|brief\s+contents|contents\s+in\s+detail|"
+    r"contents\s+at\s+a\s+glance|detailed\s+contents|contents|"
+    r"list\s+of\s+(?:figures|tables|listings))\s*$",
+    re.IGNORECASE,
+)
+_INDEX_HEADING_RE = re.compile(
+    r"^(?:subject\s+index|author\s+index|general\s+index|index)\s*$",
+    re.IGNORECASE,
+)
+_PAGE_TOKEN_RE = re.compile(
+    r"^(?:\d{1,4}|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))$",
+    re.IGNORECASE,
+)
+_CANONICAL_TOC_HEADINGS = {
+    "tableofcontents": "Table of Contents",
+    "briefcontents": "Brief Contents",
+    "contentsindetail": "Contents in Detail",
+    "contentsataglance": "Contents at a Glance",
+    "detailedcontents": "Detailed Contents",
+    "contents": "Contents",
+    "listoffigures": "List of Figures",
+    "listoftables": "List of Tables",
+    "listoflistings": "List of Listings",
+}
+_CANONICAL_INDEX_HEADINGS = {
+    "index": "Index",
+    "subjectindex": "Subject Index",
+    "authorindex": "Author Index",
+    "generalindex": "General Index",
+}
+_DOT_LEADER_RUN_RE = re.compile(r"(?:\s*\.\s*){3,}|\.{3,}")
+_TRAILING_PAGE_SEP_RE = re.compile(
+    r"(?:\s*[—–\-•·|]\s*|\s*(?:\.\s*){2,}\s*)(\d{1,4}|[ivxlcdm]{1,7})\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_PAGE_SPACE_RE = re.compile(
+    r"\s+(\d{1,4}|[ivxlcdm]{1,7})\s*$",
+    re.IGNORECASE,
+)
+_INDEX_LETTER_RE = re.compile(r"^(?:[A-Z]|Symbols?|Numbers?)$")
+_INDEX_LINE_HAS_REFS_RE = re.compile(
+    r"(?:,\s*\d{1,4}(?:\s*[-\u2010-\u2015\u2212]\s*\d{1,4})?(?:[fn]|ff)?\s*$|,\s*[ivxlcdm]{1,6}\s*$|\bsee\s+(?:also\s+)?\w)",
+    re.IGNORECASE,
+)
+_INDEX_CONTINUATION_START_RE = re.compile(r"^(?:\d{1,4}\b|[-\u2010-\u2015\u2212]\s*\d|see\s+(?:also\s+)?)", re.IGNORECASE)
+_SEE_ALSO_RE = re.compile(r"\b(See\s+also|See)\b", re.IGNORECASE)
+_PART_OR_CHAPTER_RE = re.compile(
+    r"^(?:part\s+[ivxlcdm\d]+|chapter\s+\d+|appendix\s+[a-z\d]+|\d+\s+[A-Z]{2,})\b",
+    re.IGNORECASE,
+)
+_FRONT_BACK_HEADING_RE = re.compile(
+    r"^(?:cover|title\s+page|copyright|dedication|praise(?:\s+for\b.*)?|about\s+the\s+authors?(?:.*)?|contributors|"
+    r"preface(?:\s+to\b.*)?|foreword|acknowledgments?|introduction|prologue|epilogue|afterword|"
+    r"brief\s+contents|contents(?:\s+in\s+detail)?|table\s+of\s+contents|"
+    r"other\s+books(?:\s+you\s+may\s+enjoy)?|glossary|bibliography|references|colophon|index)$",
+    re.IGNORECASE,
+)
+_BRIEF_TOC_HEADING_RE = re.compile(
+    r"^(?:brief\s+contents|contents\s+at\s+a\s+glance|short\s+contents)\s*$",
+    re.IGNORECASE,
+)
+_BARE_SECTION_NUM_RE = re.compile(
+    r"^(?:\d{1,3}|[ivxlcdm]{1,5}|(?:part|chapter|appendix|section)\s+[\divxlcdmA-Z]{1,5})\.?$",
+    re.IGNORECASE,
+)
+_CHAPTER_LIKE_RE = re.compile(
+    r"^(?:part\s+[ivxlcdm\d]+|chapter\s+\d+|appendix\s+[a-z\d]+|\d{1,2}[.:]\s+\S|\d{1,2}\s+[A-Z])",
+    re.IGNORECASE,
+)
+_PROMO_NOISE_RE = re.compile(r"\bjoin\s+[\d,]+\+?\s+subscribers\b", re.IGNORECASE)
+_ROMAN_VALS = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+
+TOC_LLM_SYSTEM_PROMPT = (
+    "You extract Table of Contents pages into strict pipe-delimited lines.\n"
+    "- If the page starts with a heading like 'Table of Contents' or 'Brief Contents', output: H|<heading>\n"
+    "- For every entry, output one line: LEVEL|TITLE|PAGE\n"
+    "  where LEVEL is 0 for parts/chapters, 1 for main sections, 2 for subsections, 3 for deeper items.\n"
+    "- Omit dot leaders, bullets, and running headers/footers. Leave PAGE empty if an entry has no page number.\n"
+    "- If the page is blank or has no Table of Contents entries, output an empty string.\n"
+    "- Output ONLY those lines—no Markdown, no fences, no commentary."
+)
+
+INDEX_LLM_SYSTEM_PROMPT = (
+    "You extract Back-of-Book Index pages in strict column-by-column alphabetical order.\n"
+    "- For an alphabetical letter header (e.g. A, B, Symbols), output: H|<letter>\n"
+    "- For each entry, output one line: LEVEL|TERM|REFS\n"
+    "  where LEVEL is 0 for main terms, 1 for indented sub-entries, 2 for sub-sub-entries,\n"
+    "  TERM is the indexed term (including any 'See' / 'See also' cross-reference), and REFS is the comma-separated page numbers/ranges (or empty).\n"
+    "- Merge wrapped continuation lines into one entry. Omit running page headers/footers.\n"
+    "- If the page is blank or has no Index entries, output an empty string.\n"
+    "- Output ONLY those lines—no Markdown, no fences, no commentary."
+)
+
+
+def _norm_ws(text: str) -> str:
+    return _WS_RE.sub(" ", text).strip()
+
+
+def _match_canonical_heading(text: str, table: dict[str, str]) -> str | None:
+    """Match a possibly letter-spaced display heading (e.g. 'CON T E N T S IN DE TA IL') to its canonical title."""
+    return table.get(_ALPHA_ONLY_RE.sub("", text.lower()))
+
+
+def _is_valid_page_token(tok: str) -> bool:
+    t = tok.strip()
+    return bool(t) and bool(_PAGE_TOKEN_RE.match(t)) and (_parse_page_token(t) is not None)
+
+
+def _parse_page_token(tok: str) -> int | None:
+    t = tok.strip()
+    if not t:
+        return None
+    if t.isdigit():
+        val = int(t)
+        return val if 1 <= val <= 4000 else None
+    s = t.lower()
+    if not _PAGE_TOKEN_RE.match(s):
+        return None
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        v = _ROMAN_VALS[ch]
+        total = total - v if v < prev else total + v
+        prev = v
+    return total if 1 <= total <= 250 else None
+
+
+# --- Data Models ---
+
+
+@dataclass(slots=True)
+class TocItem:
+    level: int
+    title: str
+    page_label: str = ""
+    pdf_page_idx: int | None = None
+    is_heading: bool = False
+    is_bold: bool = False
+    is_italic: bool = False
+
+
+@dataclass(slots=True)
+class IndexEntry:
+    kind: str  # "header" or "entry"
+    text: str
+    level: int = 0
+    refs: list[tuple[str, int | None]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _VisualRow:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    text: str
+    size: float
+    is_bold: bool
+    is_italic: bool
+    spans: list[tuple[float, float, str, float, bool, bool]]
+
+
+# --- Printed-Page to PDF-Page Resolver ---
+
+
+class PageResolver:
+    """Resolves printed page numbers (arabic or roman) to 0-based PDF page indices."""
+
+    def __init__(
+        self,
+        num_pages: int,
+        label_map: dict[str, int] | None = None,
+        arabic_offset: int | None = None,
+    ) -> None:
+        self.num_pages = num_pages
+        self.label_map: dict[str, int] = label_map or {}
+        self.arabic_offset: int | None = arabic_offset
+
+    def resolve(self, page_label: str) -> int | None:
+        raw = page_label.strip()
+        if not raw:
+            return None
+        # For ranges like "33–45" or "14f", jump to the starting page number.
+        m = _REF_START_RE.match(raw)
+        if not m:
+            return None
+        tok = m.group(1)
+        low = tok.lower()
+        if low in self.label_map:
+            idx = self.label_map[low]
+            return idx if 0 <= idx < self.num_pages else None
+        if tok.isdigit() and self.arabic_offset is not None:
+            idx = int(tok) + self.arabic_offset
+            return idx if 0 <= idx < self.num_pages else None
+        return None
+
+    def resolve_ref(self, ref_token: str) -> tuple[str, int | None]:
+        """Resolve a single page or range (e.g. '3–5') to (PDF display label, start 0-based pdf_idx)."""
+        raw = ref_token.strip()
+        if not raw:
+            return "", None
+        m = _REF_RANGE_RE.match(raw)
+        if not m:
+            idx = self.resolve(raw)
+            return (str(idx + 1) if idx is not None else raw), idx
+        start_idx = self.resolve(m.group(1))
+        if start_idx is None:
+            return raw, None
+        suffix = m.group(3) or ""
+        if m.group(2):
+            end_idx = self.resolve(m.group(2))
+            if end_idx is not None and end_idx >= start_idx:
+                return f"{start_idx + 1}–{end_idx + 1}{suffix}", start_idx
+        return f"{start_idx + 1}{suffix}", start_idx
+
+
+_resolver_lock = threading.Lock()
+_resolver_cache: dict[str, PageResolver] = {}
+
+
+def evict_page_resolver(book_id: str | None = None) -> None:
+    with _resolver_lock:
+        if book_id is None:
+            _resolver_cache.clear()
+        else:
+            _resolver_cache.pop(book_id, None)
+
+
+def _probe_margin_offset(doc: pymupdf.Document) -> int | None:
+    """Estimate pdf_idx - printed_page by sampling header/footer page numbers on body pages."""
+    n = len(doc)
+    if n < 4:
+        return None
+    sample_indices = sorted({max(0, min(n - 1, int(n * frac))) for frac in (0.22, 0.34, 0.46, 0.58, 0.70, 0.80, 0.88)})
+    deltas: Counter[int] = Counter()
+    for p_idx in sample_indices:
+        page = doc[p_idx]
+        ph = max(1.0, page.rect.height)
+        for blk in page.get_text("dict").get("blocks", ()):
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines", ()):
+                bbox = ln.get("bbox")
+                if not bbox:
+                    continue
+                y_mid = (bbox[1] + bbox[3]) / 2.0
+                if 0.10 * ph < y_mid < 0.90 * ph:
+                    continue
+                txt = _norm_ws("".join(sp.get("text", "") for sp in ln.get("spans", ())))
+                cleaned_hdr = _HDR_SECTION_NUM_RE.sub("", txt)
+                nums = [int(tok) for tok in _INT_TOKEN_RE.findall(cleaned_hdr) if 1 <= int(tok) <= n + 50]
+                if len(nums) == 1:
+                    delta = p_idx - nums[0]
+                    if -20 <= delta <= n:
+                        deltas[delta] += 1
+    if not deltas:
+        return None
+    best_delta, count = deltas.most_common(1)[0]
+    return best_delta if count >= 2 else None
+
+
+def build_page_resolver(doc: pymupdf.Document, book_id: str) -> PageResolver:
+    """Build or retrieve a cached PageResolver using PDF /PageLabels and margin probing."""
+    with _resolver_lock:
+        cached = _resolver_cache.get(book_id)
+        if cached is not None:
+            return cached
+
+    num_pages = len(doc)
+    label_map: dict[str, int] = {}
+    has_custom_labels = bool(doc.get_page_labels())
+    if has_custom_labels:
+        for i in range(num_pages):
+            lbl = (doc[i].get_label() or "").strip().lower()
+            if lbl and lbl not in label_map:
+                label_map[lbl] = i
+
+    arabic_offset = None if has_custom_labels else _probe_margin_offset(doc)
+    resolver = PageResolver(num_pages=num_pages, label_map=label_map, arabic_offset=arabic_offset)
+    with _resolver_lock:
+        _resolver_cache[book_id] = resolver
+    return resolver
+
+
+# --- Low-level PyMuPDF Geometry Helpers ---
+
+
+PageSpan = tuple[float, float, float, float, str, float, bool, bool]
+
+
+def collect_page_spans(page: pymupdf.Page) -> list[PageSpan]:
+    """Return raw text spans (x0, y0, x1, y1, text, size, is_bold, is_italic) on `page`."""
+    out: list[PageSpan] = []
+    for blk in page.get_text("dict").get("blocks", ()):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", ()):
+            for sp in ln.get("spans", ()):
+                txt = sp.get("text", "")
+                if not txt or not txt.strip():
+                    continue
+                bbox = sp.get("bbox")
+                if not bbox:
+                    continue
+                flags = int(sp.get("flags", 0))
+                font_name = str(sp.get("font", "")).lower()
+                is_bold = bool(flags & 16) or any(k in font_name for k in ("bold", "heavy", "black", "demi", "semibold"))
+                is_italic = bool(flags & 2) or any(k in font_name for k in ("italic", "oblique"))
+                out.append((bbox[0], bbox[1], bbox[2], bbox[3], txt, float(sp.get("size", 10.0)), is_bold, is_italic))
+    return out
+
+
+_RUNNING_HDR_LEFT_NUM_RE = re.compile(r"^(?:\d{1,4}|[ivxlcdm]{1,7})\s+(.+)$", re.IGNORECASE)
+_RUNNING_HDR_RIGHT_NUM_RE = re.compile(r"^(.+?)\s+(?:\d{1,4}|[ivxlcdm]{1,7})$", re.IGNORECASE)
+
+
+def _is_margin_artifact(row: _VisualRow, ph: float, median_size: float) -> bool:
+    """Return True if a row in the top/bottom margin looks like a running header, footer, or page number."""
+    y_mid = (row.y0 + row.y1) / 2.0
+    in_top = y_mid < 0.105 * ph
+    in_bottom = y_mid > 0.895 * ph
+    if not (in_top or in_bottom):
+        return False
+    txt = row.text.strip()
+    if _PAGE_TOKEN_RE.match(txt):
+        return True
+    if row.size <= median_size * 1.08 and len(txt) <= 72:
+        # Running TOC/Index header or footer paired with a page number (e.g. "Table of Contents  vi", "vii  Contents", "Index  204")
+        for hdr_re in (_RUNNING_HDR_LEFT_NUM_RE, _RUNNING_HDR_RIGHT_NUM_RE):
+            m = hdr_re.match(txt)
+            if m:
+                label = m.group(1).strip(" .•·—–-")
+                if _TOC_HEADING_RE.match(label) or _INDEX_HEADING_RE.match(label):
+                    return True
+        # Small/italic running header like "Contents" or "Index" in outer margin (larger bold page title is kept)
+        if (_TOC_HEADING_RE.match(txt) or _INDEX_HEADING_RE.match(txt)) and (
+            row.is_italic or y_mid < 0.08 * ph or in_bottom
+        ):
+            return True
+        # General small running header with page number in the very outer top 7% margin
+        if row.size <= median_size * 0.96 and y_mid < 0.07 * ph and (
+            _RUNNING_HDR_LEFT_NUM_RE.match(txt) or _RUNNING_HDR_RIGHT_NUM_RE.match(txt)
+        ):
+            return True
+    return False
+
+
+def _merge_spans_into_rows(
+    spans: list[PageSpan],
+    y_tol: float = 3.5,
+) -> list[_VisualRow]:
+    """Group horizontally aligned spans sharing a baseline into sorted visual rows (O(N log N))."""
+    if not spans:
+        return []
+    ordered = sorted(spans, key=lambda s: ((s[1] + s[3]) * 0.5, s[0]))
+    groups: list[list[PageSpan]] = []
+    g_ysum = 0.0
+    g_cnt = 0
+    for sp in ordered:
+        y_mid = (sp[1] + sp[3]) * 0.5
+        if groups and abs(y_mid - (g_ysum / g_cnt)) <= y_tol:
+            groups[-1].append(sp)
+            g_ysum += y_mid
+            g_cnt += 1
+        else:
+            groups.append([sp])
+            g_ysum = y_mid
+            g_cnt = 1
+
+    rows: list[_VisualRow] = []
+    for grp in groups:
+        grp.sort(key=lambda s: s[0])
+        parts: list[str] = []
+        prev_x1: float | None = None
+        prev_sz = 10.0
+        for x0, _y0, x1, _y1, txt, sz, _b, _it in grp:
+            space_thresh = max(1.6, min(prev_sz, sz) * 0.22)
+            if prev_x1 is not None and x0 - prev_x1 > space_thresh and parts and not parts[-1].endswith(" ") and not txt.startswith(" "):
+                parts.append(" ")
+            parts.append(txt)
+            prev_x1 = max(prev_x1, x1) if prev_x1 is not None else x1
+            prev_sz = sz
+        merged_text = _norm_ws("".join(parts))
+        if not merged_text:
+            continue
+        non_dot = [s for s in grp if not _DOT_LEADER_RUN_RE.fullmatch(s[4].strip()) and s[4].strip() != "."]
+        ref_spans = non_dot or grp
+        total_chars = sum(len(s[4].strip()) for s in ref_spans) or 1
+        bold_chars = sum(len(s[4].strip()) for s in ref_spans if s[6])
+        italic_chars = sum(len(s[4].strip()) for s in ref_spans if s[7])
+        max_size = max(s[5] for s in ref_spans)
+        rows.append(
+            _VisualRow(
+                x0=min(s[0] for s in grp),
+                y0=min(s[1] for s in grp),
+                x1=max(s[2] for s in grp),
+                y1=max(s[3] for s in grp),
+                text=merged_text,
+                size=max_size,
+                is_bold=bold_chars >= total_chars * 0.55,
+                is_italic=italic_chars >= total_chars * 0.65,
+                spans=[(s[0], s[2], s[4], s[5], s[6], s[7]) for s in grp],
+            )
+        )
+    return rows
+
+
+def _extract_goto_links(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, int]]:
+    """Return internal LINK_GOTO (rect, 0-based dest page) annotations on `page`."""
+    links: list[tuple[pymupdf.Rect, int]] = []
+    try:
+        for lk in page.get_links() or ():
+            if lk.get("kind") == pymupdf.LINK_GOTO and isinstance(lk.get("page"), int):
+                rect = lk.get("from")
+                if rect is not None:
+                    links.append((pymupdf.Rect(rect), int(lk["page"])))
+    except Exception:
+        pass
+    return links
+
+
+def _find_link_for_rect(rect: pymupdf.Rect, links: list[tuple[pymupdf.Rect, int]]) -> int | None:
+    best_page: int | None = None
+    best_area = 0.0
+    for lrect, dest in links:
+        inter = rect & lrect
+        if not inter.is_empty:
+            area = inter.get_area()
+            if area > best_area:
+                best_area = area
+                best_page = dest
+    return best_page
+
+
+def _detect_column_split(
+    spans: list[tuple[float, float, float, float, str, float, bool, bool]],
+    pw: float,
+    ph: float,
+) -> float | None:
+    """Detect a clean 2-column vertical gutter near the center of the page (returns split_x or None)."""
+    # Exclude top 12% (often full-width "Index" title) and bottom 7% (footer)
+    body = [s for s in spans if 0.12 * ph <= (s[1] + s[3]) / 2.0 <= 0.93 * ph]
+    if len(body) < 16:
+        return None
+    left_count = sum(1 for s in body if s[2] < pw * 0.52)
+    right_count = sum(1 for s in body if s[0] > pw * 0.46)
+    if left_count < 6 or right_count < 6:
+        return None
+    best_x: float | None = None
+    best_cross = len(body)
+    # Scan candidate gutter x-positions from 40% to 60% of page width
+    for pct in range(40, 61):
+        cx = pw * (pct / 100.0)
+        cross = sum(1 for s in body if s[0] < cx - 2.0 and s[2] > cx + 2.0)
+        if cross < best_cross:
+            best_cross = cross
+            best_x = cx
+    if best_x is not None and best_cross <= max(1, int(len(body) * 0.03)):
+        return best_x
+    return None
+
+
+# --- Page Classifier ---
+
+
+def _split_toc_row_parts(row: _VisualRow) -> tuple[str, str]:
+    """Split a visual TOC row into (clean_title, page_label) using span geometry + separator regex."""
+    spans = row.spans
+    if len(spans) >= 2:
+        rx0, _rx1, rtxt, _rsz, _rb, _rit = spans[-1]
+        rtok = rtxt.strip()
+        if _is_valid_page_token(rtok):
+            # Look at the span immediately before the page number (skipping dot-leader spans)
+            left_spans = list(spans[:-1])
+            has_dots = False
+            while left_spans and (
+                _DOT_LEADER_RUN_RE.fullmatch(left_spans[-1][2].strip())
+                or left_spans[-1][2].strip() in (".", "•", "·", "—", "–", "-")
+            ):
+                has_dots = True
+                left_spans.pop()
+            if left_spans:
+                gap = rx0 - left_spans[-1][1]
+                if has_dots or gap >= 12.0:
+                    title = _norm_ws(" ".join(s[2].strip() for s in left_spans))
+                    title = _LEADING_BULLET_RE.sub("", _DOT_LEADER_RUN_RE.sub("", title)).rstrip(" .•·—–-")
+                    if title:
+                        return title, rtok
+
+    cleaned = _DOT_LEADER_RUN_RE.sub(" — ", row.text)
+    m = _TRAILING_PAGE_SEP_RE.search(cleaned)
+    if m and m.start() > 0 and _is_valid_page_token(m.group(1)):
+        title = _LEADING_BULLET_RE.sub("", cleaned[: m.start()]).rstrip(" .•·—–-")
+        if title:
+            return title, m.group(1)
+    m2 = _TRAILING_PAGE_SPACE_RE.search(cleaned)
+    if m2 and m2.start() > 0 and _is_valid_page_token(m2.group(1)):
+        tok = m2.group(1)
+        # Without a dot leader or wide column gap, ignore uppercase Roman letters (often split uppercase words).
+        if tok.isdigit() or tok.islower():
+            title = _LEADING_BULLET_RE.sub("", cleaned[: m2.start()]).rstrip(" .•·—–-")
+            if title and not title.lower().endswith(("chapter", "part", "section", "figure", "table", "listing", "exercise", "version")):
+                return title, tok
+    return _LEADING_BULLET_RE.sub("", _DOT_LEADER_RUN_RE.sub("", row.text)).strip(), ""
+
+
+def classify_pdf_page(
+    page: pymupdf.Page,
+    group_title: str = "",
+    *,
+    allow_short_toc_continuation: bool = False,
+    spans: list[PageSpan] | None = None,
+) -> str:
+    """Classify a PDF page as 'toc', 'index', or 'prose' using outline + native layout geometry."""
+    gt = _norm_ws(group_title)
+    gt_is_toc = bool(_TOC_HEADING_RE.match(gt))
+    gt_is_index = bool(_INDEX_HEADING_RE.match(gt))
+
+    page_spans = collect_page_spans(page) if spans is None else spans
+    if not page_spans:
+        # Only route a textless page to scanned TOC/Index LLM prompts if it actually contains a scan image (not a blank page).
+        if not page.get_images(full=True):
+            return "prose"
+        if gt_is_toc:
+            return "toc"
+        if gt_is_index:
+            return "index"
+        return "prose"
+    pw, ph = max(1.0, page.rect.width), max(1.0, page.rect.height)
+    sizes = sorted(s[5] for s in page_spans)
+    median_size = sizes[len(sizes) // 2]
+
+    # Check column split first (strong signal for multi-column indexes)
+    split_x = _detect_column_split(page_spans, pw, ph)
+    if split_x is not None:
+        left_rows = _merge_spans_into_rows([s for s in page_spans if s[2] <= split_x + 4.0 and (s[1] + s[3]) / 2.0 >= 0.08 * ph])
+        right_rows = _merge_spans_into_rows([s for s in page_spans if s[0] >= split_x - 4.0 and (s[1] + s[3]) / 2.0 >= 0.08 * ph])
+        col_rows = [r for r in (left_rows + right_rows) if not _is_margin_artifact(r, ph, median_size)]
+    else:
+        col_rows = []
+
+    full_rows = [r for r in _merge_spans_into_rows(page_spans) if not _is_margin_artifact(r, ph, median_size)]
+    if not full_rows:
+        return "prose"
+
+    top_heading_toc = any(
+        _TOC_HEADING_RE.match(r.text) or _match_canonical_heading(r.text, _CANONICAL_TOC_HEADINGS)
+        for r in full_rows[:3]
+    )
+    top_heading_index = any(
+        _INDEX_HEADING_RE.match(r.text) or _match_canonical_heading(r.text, _CANONICAL_INDEX_HEADINGS)
+        for r in full_rows[:3]
+    )
+
+    # --- Index detection ---
+    idx_rows = col_rows if col_rows else full_rows
+    idx_ref_lines = sum(1 for r in idx_rows if _INDEX_LINE_HAS_REFS_RE.search(r.text))
+    idx_letter_headers = sum(1 for r in idx_rows if _INDEX_LETTER_RE.match(r.text.strip()))
+    idx_ratio = idx_ref_lines / max(1, len(idx_rows))
+    avg_words_idx = sum(len(r.text.split()) for r in idx_rows) / max(1, len(idx_rows))
+
+    if (gt_is_index or top_heading_index) and (
+        idx_ref_lines >= 2 or (idx_ref_lines >= 1 and idx_ratio >= 0.40 and avg_words_idx <= 10.0)
+    ):
+        return "index"
+    if split_x is not None and idx_ref_lines >= 12 and idx_ratio >= 0.45 and avg_words_idx <= 9.5:
+        return "index"
+    if idx_letter_headers >= 2 and idx_ref_lines >= 10 and idx_ratio >= 0.45 and avg_words_idx <= 9.5:
+        return "index"
+
+    # --- TOC detection ---
+    # Guard against normal prose pages with long multi-sentence paragraphs
+    long_prose_rows = sum(1 for r in full_rows if len(r.text) > 105 and not _DOT_LEADER_RUN_RE.search(r.text))
+    if long_prose_rows >= 4 and not (gt_is_toc or top_heading_toc):
+        return "prose"
+
+    toc_hits = 0
+    toc_nums: list[int] = []
+    for r in full_rows:
+        if _TOC_HEADING_RE.match(r.text):
+            continue
+        _t, p_lbl = _split_toc_row_parts(r)
+        if p_lbl:
+            val = _parse_page_token(p_lbl)
+            if val is not None:
+                toc_hits += 1
+                if p_lbl.isdigit():
+                    toc_nums.append(val)
+
+    non_heading_rows = max(1, sum(1 for r in full_rows if not _TOC_HEADING_RE.match(r.text)))
+    toc_ratio = toc_hits / non_heading_rows
+    avg_words = sum(len(r.text.split()) for r in full_rows) / max(1, len(full_rows))
+
+    if (gt_is_toc or top_heading_toc) and (toc_hits >= 2 or toc_ratio >= 0.35):
+        return "toc"
+
+    if allow_short_toc_continuation and long_prose_rows == 0 and toc_hits >= 2 and toc_ratio >= 0.65 and avg_words <= 14.0:
+        if len(toc_nums) < 2 or all(a <= b for a, b in zip(toc_nums, toc_nums[1:])):
+            return "toc"
+
+    if toc_hits >= 5 and toc_ratio >= 0.55 and avg_words <= 15.0:
+        if len(toc_nums) >= 3:
+            non_dec = sum(1 for a, b in zip(toc_nums, toc_nums[1:]) if a <= b)
+            if non_dec >= (len(toc_nums) - 1) * 0.75 and max(toc_nums) > min(toc_nums):
+                return "toc"
+        else:
+            return "toc"
+
+    return "prose"
+
+
+# --- Deterministic TOC Extractor ---
+
+
+def _cluster_indents(x_values: list[float], tol: float = 7.0) -> list[float]:
+    """Cluster x0 values into sorted distinct indent stops (within ±tol pt)."""
+    if not x_values:
+        return [0.0]
+    stops: list[float] = []
+    for x in sorted(x_values):
+        if not stops or x - stops[-1] > tol:
+            stops.append(x)
+    return stops[:4]
+
+
+def _indent_level(x0: float, stops: list[float]) -> int:
+    best_i = 0
+    best_d = abs(x0 - stops[0])
+    for i, sx in enumerate(stops[1:], start=1):
+        d = abs(x0 - sx)
+        if d < best_d:
+            best_d = d
+            best_i = i
+    return min(3, best_i)
+
+
+def extract_toc_from_pdf_page(
+    doc: pymupdf.Document,
+    page: pymupdf.Page,
+    book_id: str,
+    outline_toc: list[tuple[int, str, int]] | None = None,
+    *,
+    spans: list[PageSpan] | None = None,
+) -> tuple[str | None, list[TocItem]]:
+    """Extract hierarchical TOC items + resolved PDF link destinations directly from PDF geometry."""
+    page_spans = collect_page_spans(page) if spans is None else spans
+    if not page_spans:
+        return None, []
+    pw, ph = max(1.0, page.rect.width), max(1.0, page.rect.height)
+    sizes = sorted(s[5] for s in page_spans)
+    median_size = sizes[len(sizes) // 2]
+    rows = [r for r in _merge_spans_into_rows(page_spans) if not _is_margin_artifact(r, ph, median_size)]
+    if not rows:
+        return None, []
+
+    page_heading: str | None = None
+    start_idx = 0
+    if rows:
+        canon_hd = _match_canonical_heading(rows[0].text, _CANONICAL_TOC_HEADINGS)
+        if _TOC_HEADING_RE.match(rows[0].text):
+            page_heading = rows[0].text
+            start_idx = 1
+        elif canon_hd is not None:
+            page_heading = canon_hd
+            start_idx = 1
+
+    body_rows = rows[start_idx:]
+    if not body_rows:
+        return page_heading, []
+
+    links = _extract_goto_links(page)
+    resolver = build_page_resolver(doc, book_id)
+
+    # Pre-split every row once (reused for link/outline calibration and wrapped-title merging)
+    row_parts = [_split_toc_row_parts(r) for r in body_rows]
+
+    # Calibrate local arabic offset from any LINK_GOTO annotations on this TOC page
+    if resolver.arabic_offset is None and links:
+        link_deltas: Counter[int] = Counter()
+        for r, (_t, p_lbl) in zip(body_rows, row_parts):
+            if p_lbl.isdigit():
+                dest = _find_link_for_rect(pymupdf.Rect(r.x0, r.y0, r.x1, r.y1), links)
+                if dest is not None:
+                    link_deltas[dest - int(p_lbl)] += 1
+        if link_deltas:
+            best_d, cnt = link_deltas.most_common(1)[0]
+            if cnt >= 2:
+                resolver.arabic_offset = best_d
+
+    # Fallback calibration: match extracted TOC titles against PDF outline (Book.toc) when offset is unknown
+    if resolver.arabic_offset is None and not resolver.label_map and outline_toc:
+        outline_by_title = {_norm_ws(t).lower(): p_idx for _lvl, t, p_idx in outline_toc if t}
+        outline_deltas: Counter[int] = Counter()
+        for t_str, p_lbl in row_parts:
+            if p_lbl.isdigit():
+                dest = outline_by_title.get(_norm_ws(t_str).lower())
+                if dest is not None:
+                    outline_deltas[dest - int(p_lbl)] += 1
+        if outline_deltas:
+            best_d, cnt = outline_deltas.most_common(1)[0]
+            if cnt >= 2:
+                resolver.arabic_offset = best_d
+
+    # Merge multi-line wrapped TOC titles (unnumbered row immediately followed by indented/same-style numbered row)
+    merged: list[tuple[_VisualRow, str, str, int | None]] = []
+    i = 0
+    while i < len(body_rows):
+        r = body_rows[i]
+        title, page_lbl = row_parts[i]
+        rect = pymupdf.Rect(r.x0, r.y0, r.x1, r.y1)
+        dest = _find_link_for_rect(rect, links) if links else None
+        if not page_lbl and i + 1 < len(body_rows):
+            nxt = body_rows[i + 1]
+            dy = nxt.y0 - r.y1
+            line_h = max(8.0, r.y1 - r.y0)
+            nxt_title, nxt_lbl = row_parts[i + 1]
+            max_dy = line_h * (0.75 if _PART_OR_CHAPTER_RE.match(title) else 1.15)
+            if (
+                nxt_lbl
+                and nxt.is_bold == r.is_bold
+                and abs(nxt.size - r.size) <= 1.2
+                and dy < max_dy
+                and nxt.x0 >= r.x0 - 3.0
+                and not _PART_OR_CHAPTER_RE.match(nxt_title)
+            ):
+                comb_title = f"{title} {nxt_title}".strip()
+                comb_rect = rect | pymupdf.Rect(nxt.x0, nxt.y0, nxt.x1, nxt.y1)
+                comb_dest = dest if dest is not None else (_find_link_for_rect(comb_rect, links) if links else None)
+                merged.append((r, comb_title, nxt_lbl, comb_dest))
+                i += 2
+                continue
+        merged.append((r, title, page_lbl, dest))
+        i += 1
+
+    # Cluster non-centered x0 indent positions to determine exact hierarchy levels
+    left_xs = [r.x0 for r, _t, _p, _d in merged if r.x0 < pw * 0.42] or [r.x0 for r, _t, _p, _d in merged]
+    stops = _cluster_indents(left_xs, tol=7.0)
+
+    has_larger = any(r.size >= median_size * 1.12 for r, *_ in merged)
+    has_explicit_headings = any(
+        not p_lbl or _PART_OR_CHAPTER_RE.match(t) for _r, t, p_lbl, _d in merged
+    )
+    bold_stop0 = sum(1 for r, *_ in merged if r.is_bold and _indent_level(r.x0, stops) == 0)
+    sparse_bold_chapters = (
+        not has_larger
+        and not has_explicit_headings
+        and bold_stop0 > 0
+        and bold_stop0 <= max(2, int(len(merged) * 0.35))
+    )
+
+    prelim: list[tuple[_VisualRow, str, str, int | None, int, bool]] = []
+    for r, title, page_lbl, link_dest in merged:
+        if not title:
+            continue
+        base_lvl = _indent_level(r.x0, stops)
+        is_heading = (
+            r.size >= median_size * 1.12
+            or (not page_lbl and bool(_PART_OR_CHAPTER_RE.match(title) or r.is_bold))
+            or (base_lvl == 0 and bool(_PART_OR_CHAPTER_RE.match(title)))
+            or (base_lvl == 0 and bool(_FRONT_BACK_HEADING_RE.match(title)))
+            or (sparse_bold_chapters and base_lvl == 0 and r.is_bold)
+        )
+        prelim.append((r, title, page_lbl, link_dest, base_lvl, is_heading))
+
+    # Only shift non-heading indent levels by +1 when headings and top-level body entries share indent stop 0.
+    has_prominent_headers = any(is_h for *_, is_h in prelim)
+    shift = 1 if (has_prominent_headers and any(not is_h and bl == 0 for *_, bl, is_h in prelim)) else 0
+
+    items: list[TocItem] = []
+    for r, title, page_lbl, link_dest, base_lvl, is_heading in prelim:
+        lvl = 0 if is_heading else min(3, base_lvl + shift)
+        pdf_idx = link_dest if link_dest is not None else (resolver.resolve(page_lbl) if page_lbl else None)
+        # Safety belt: drop any self-referential running header like "Table of Contents  7" on page 7 itself.
+        if _TOC_HEADING_RE.match(title) and pdf_idx == page.number:
+            continue
+        items.append(
+            TocItem(
+                level=lvl,
+                title=title,
+                page_label=page_lbl,
+                pdf_page_idx=pdf_idx,
+                is_heading=is_heading,
+                is_bold=r.is_bold and not is_heading,
+                is_italic=r.is_italic and not is_heading,
+            )
+        )
+    return page_heading, items
+
+
+# --- Deterministic Index Extractor ---
+
+
+def _parse_index_refs_in_text(
+    text: str,
+    row_rect: pymupdf.Rect | None,
+    links: list[tuple[pymupdf.Rect, int]],
+    resolver: PageResolver | None,
+) -> tuple[str, list[tuple[str, int | None]]]:
+    """Split an index entry into (term_text, [(ref_str, pdf_idx), ...])."""
+    # Look for trailing comma-separated page reference tail (e.g. "lists, 33–45, 71")
+    m = _INDEX_REFS_TAIL_RE.search(text)
+    if not m:
+        return text.strip(), []
+    term = text[: m.start()].strip()
+    ref_chunk = m.group(1)
+    raw_parts = [p.strip() for p in _COMMA_SPLIT_RE.split(ref_chunk) if p.strip()]
+    refs: list[tuple[str, int | None]] = []
+    for tok in raw_parts:
+        if resolver is not None:
+            disp, pdf_idx = resolver.resolve_ref(tok)
+        else:
+            disp, pdf_idx = tok, None
+        if pdf_idx is None and len(raw_parts) == 1 and row_rect is not None and links:
+            pdf_idx = _find_link_for_rect(row_rect, links)
+            if pdf_idx is not None:
+                disp = str(pdf_idx + 1)
+        refs.append((disp, pdf_idx))
+    return term, refs
+
+
+def extract_index_from_pdf_page(
+    doc: pymupdf.Document,
+    page: pymupdf.Page,
+    book_id: str,
+    *,
+    spans: list[PageSpan] | None = None,
+) -> tuple[str | None, list[IndexEntry]]:
+    """Extract column-ordered alphabetical Index entries with hanging indents & clickable page refs."""
+    page_spans = collect_page_spans(page) if spans is None else spans
+    if not page_spans:
+        return None, []
+    pw, ph = max(1.0, page.rect.width), max(1.0, page.rect.height)
+    sizes = sorted(s[5] for s in page_spans)
+    median_size = sizes[len(sizes) // 2]
+
+    # Check for a full-width top "Index" heading before column splitting (allows chapter-opener drop margins)
+    top_rows = _merge_spans_into_rows([s for s in page_spans if (s[1] + s[3]) / 2.0 < 0.30 * ph])
+    page_heading: str | None = None
+    body_min_y = 0.0
+    for tr in top_rows:
+        if not _is_margin_artifact(tr, ph, median_size):
+            canon_idx = _match_canonical_heading(tr.text, _CANONICAL_INDEX_HEADINGS)
+            if _INDEX_HEADING_RE.match(tr.text):
+                page_heading = tr.text
+                body_min_y = tr.y1 + 2.0
+                break
+            if canon_idx is not None:
+                page_heading = canon_idx
+                body_min_y = tr.y1 + 2.0
+                break
+
+    body_spans = [s for s in page_spans if s[1] >= body_min_y]
+    split_x = _detect_column_split(body_spans, pw, ph)
+    if split_x is not None:
+        columns = [
+            [s for s in body_spans if s[2] <= split_x + 4.0],
+            [s for s in body_spans if s[0] >= split_x - 4.0],
+        ]
+    else:
+        columns = [body_spans]
+
+    links = _extract_goto_links(page)
+    resolver = build_page_resolver(doc, book_id)
+
+    # Calibrate arabic offset from LINK_GOTO spans on this Index page when not already resolved
+    if resolver.arabic_offset is None and not resolver.label_map and links:
+        idx_deltas: Counter[int] = Counter()
+        for sp in body_spans:
+            tok = sp[4].strip().rstrip(",;")
+            if tok.isdigit():
+                dest = _find_link_for_rect(pymupdf.Rect(sp[0], sp[1], sp[2], sp[3]), links)
+                if dest is not None:
+                    idx_deltas[dest - int(tok)] += 1
+        if idx_deltas:
+            best_d, cnt = idx_deltas.most_common(1)[0]
+            if cnt >= 2:
+                resolver.arabic_offset = best_d
+
+    entries: list[IndexEntry] = []
+    for col_spans in columns:
+        rows = [r for r in _merge_spans_into_rows(col_spans) if not _is_margin_artifact(r, ph, median_size)]
+        if not rows:
+            continue
+        # Base left margin of this column (ignore lone letter headers if centered)
+        non_hdr_x = [r.x0 for r in rows if not _INDEX_LETTER_RE.match(r.text.strip())]
+        col_x0 = min(non_hdr_x) if non_hdr_x else min(r.x0 for r in rows)
+
+        col_raw: list[tuple[str, int, str, pymupdf.Rect]] = []
+        for r in rows:
+            txt = r.text.strip()
+            rect = pymupdf.Rect(r.x0, r.y0, r.x1, r.y1)
+            if _INDEX_LETTER_RE.match(txt) and (r.is_bold or r.size >= median_size * 1.1 or len(txt) == 1):
+                col_raw.append(("header", 0, txt, rect))
+                continue
+
+            dx = r.x0 - col_x0
+            level = 0 if dx <= 6.0 else (1 if dx <= 22.0 else 2)
+
+            # Merge wrapped continuation lines into the previous entry
+            if col_raw and col_raw[-1][0] == "entry":
+                prev_kind, prev_lvl, prev_txt, prev_rect = col_raw[-1]
+                is_wrap = (
+                    _INDEX_CONTINUATION_START_RE.match(txt) is not None
+                    or prev_txt.endswith((",", "–", "-", "—", ";", "see", "also"))
+                    or (dx > 16.0 and prev_lvl == 0 and not _INDEX_LINE_HAS_REFS_RE.search(prev_txt))
+                )
+                if is_wrap:
+                    sep = "" if prev_txt.endswith(("-", "–", "—")) else " "
+                    col_raw[-1] = (prev_kind, prev_lvl, f"{prev_txt}{sep}{txt}", prev_rect | rect)
+                    continue
+            col_raw.append(("entry", level, txt, rect))
+
+        for kind, level, txt, rect in col_raw:
+            if kind == "header":
+                entries.append(IndexEntry(kind="header", text=txt, level=0))
+            else:
+                term, refs = _parse_index_refs_in_text(txt, rect, links, resolver)
+                entries.append(IndexEntry(kind="entry", text=term, level=level, refs=refs))
+
+    return page_heading, entries
+
+
+# --- Structured LLM Output Parsers (Scanned / Translated Fallback) ---
+
+
+def parse_toc_llm_output(
+    raw_text: str,
+    resolver: PageResolver | None = None,
+) -> tuple[str | None, list[TocItem]]:
+    """Parse structured LEVEL|TITLE|PAGE lines from the TOC LLM fallback."""
+    page_heading: str | None = None
+    items: list[TocItem] = []
+    for raw_ln in (raw_text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("```"):
+            continue
+        parts = [p.strip() for p in ln.split("|")]
+        if len(parts) >= 2 and parts[0].upper() == "H":
+            if page_heading is None and parts[1]:
+                page_heading = parts[1]
+            continue
+        if len(parts) >= 2 and parts[0].isdigit():
+            lvl = max(0, min(3, int(parts[0])))
+            title = _DOT_LEADER_RUN_RE.sub("", parts[1]).rstrip(" .•·—–-")
+            page_lbl = parts[2] if len(parts) >= 3 else ""
+            if not title:
+                continue
+            pdf_idx = resolver.resolve(page_lbl) if (resolver and page_lbl) else None
+            items.append(
+                TocItem(
+                    level=lvl,
+                    title=title,
+                    page_label=page_lbl,
+                    pdf_page_idx=pdf_idx,
+                    is_heading=(lvl == 0),
+                )
+            )
+    return page_heading, items
+
+
+def parse_index_llm_output(
+    raw_text: str,
+    resolver: PageResolver | None = None,
+) -> tuple[str | None, list[IndexEntry]]:
+    """Parse structured H|Letter and LEVEL|TERM|REFS lines from the Index LLM fallback."""
+    page_heading: str | None = None
+    entries: list[IndexEntry] = []
+    for raw_ln in (raw_text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("```"):
+            continue
+        parts = [p.strip() for p in ln.split("|")]
+        if len(parts) >= 2 and parts[0].upper() == "H":
+            if _INDEX_HEADING_RE.match(parts[1]):
+                page_heading = parts[1]
+            elif parts[1]:
+                entries.append(IndexEntry(kind="header", text=parts[1], level=0))
+            continue
+        if len(parts) >= 2 and parts[0].isdigit():
+            lvl = max(0, min(2, int(parts[0])))
+            term = parts[1]
+            ref_str = parts[2] if len(parts) >= 3 else ""
+            refs: list[tuple[str, int | None]] = []
+            if ref_str:
+                for tok in _COMMA_SPLIT_RE.split(ref_str):
+                    t = tok.strip()
+                    if t:
+                        refs.append(resolver.resolve_ref(t) if resolver else (t, None))
+            if term:
+                entries.append(IndexEntry(kind="entry", text=term, level=lvl, refs=refs))
+    return page_heading, entries
+
+
+# --- Canonical HTML Renderers ---
+
+
+def _chapter_header_html(title: str, group_title: str) -> str:
+    label = f"{group_title} · {title}" if (group_title and group_title != title) else title
+    return f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>\n'
+
+
+def _build_searchable_sentences(texts: list[str]) -> list[Sentence]:
+    """Pack clean display strings into searchable Sentence objects with contiguous word ranges."""
+    sentences: list[Sentence] = []
+    word_id = 0
+    for raw in texts:
+        clean = _norm_ws(raw)
+        if not clean:
+            continue
+        wc = len(clean.split())
+        sentences.append(Sentence(sentence_id=len(sentences), text=clean, w0=word_id, word_count=wc))
+        word_id += wc
+    return sentences
+
+
+def render_toc_chapter(
+    chapter_id: int,
+    title: str,
+    group_title: str,
+    page_heading: str | None,
+    items: list[TocItem],
+) -> Chapter:
+    """Render structured TocItems into a clean, clickable print-style TOC Chapter."""
+    parts: list[str] = [_chapter_header_html(title, group_title)]
+    searchable: list[str] = []
+
+    if page_heading:
+        parts.append(f'<h2 class="toc-page-title">{html.escape(page_heading)}</h2>\n')
+        searchable.append(page_heading)
+
+    parts.append('<div class="reader-toc-page">\n')
+    for it in items:
+        cls = f"toc-row-item toc-lvl-{it.level}"
+        if it.is_heading:
+            cls += " is-heading"
+        elif it.is_bold:
+            cls += " is-bold"
+        if it.is_italic:
+            cls += " is-italic"
+        jump_attr = ""
+        if it.pdf_page_idx is not None:
+            cls += " is-clickable"
+            jump_attr = f' data-jump-page="{it.pdf_page_idx}" title="Jump to PDF page {it.pdf_page_idx + 1}"'
+        title_html = html.escape(it.title)
+        display_page = str(it.pdf_page_idx + 1) if it.pdf_page_idx is not None else it.page_label
+        if display_page:
+            leader = "" if it.is_heading else '<span class="toc-leader" aria-hidden="true"></span>'
+            parts.append(
+                f'<div class="{cls}"{jump_attr}>'
+                f'<span class="toc-label">{title_html}</span>'
+                f"{leader}"
+                f'<span class="toc-page">{html.escape(display_page)}</span>'
+                f"</div>\n"
+            )
+            searchable.append(f"{it.title} {display_page}")
+        else:
+            parts.append(f'<div class="{cls}"{jump_attr}><span class="toc-label">{title_html}</span></div>\n')
+            searchable.append(it.title)
+    parts.append("</div>\n")
+
+    return Chapter(
+        chapter_id=chapter_id,
+        title=title,
+        group_title=group_title,
+        sentences=_build_searchable_sentences(searchable),
+        is_parsed=True,
+        rendered_html="".join(parts),
+    )
+
+
+def _format_index_term(term: str) -> str:
+    """Escape an index term and italicize cross-references ('See', 'See also')."""
+    esc = html.escape(term)
+    return _SEE_ALSO_RE.sub(lambda m: f"<em>{m.group(1)}</em>", esc)
+
+
+def render_index_chapter(
+    chapter_id: int,
+    title: str,
+    group_title: str,
+    page_heading: str | None,
+    entries: list[IndexEntry],
+) -> Chapter:
+    """Render structured IndexEntries into a responsive 2-column Index with clickable page links."""
+    parts: list[str] = [_chapter_header_html(title, group_title)]
+    searchable: list[str] = []
+
+    if page_heading:
+        parts.append(f'<h2 class="index-page-title">{html.escape(page_heading)}</h2>\n')
+        searchable.append(page_heading)
+
+    parts.append('<div class="reader-index">\n')
+    for ent in entries:
+        if ent.kind == "header":
+            parts.append(f'<div class="idx-letter">{html.escape(ent.text)}</div>\n')
+            continue
+        term_html = _format_index_term(ent.text)
+        if ent.refs:
+            ref_parts: list[str] = []
+            for r_txt, pdf_idx in ent.refs:
+                if pdf_idx is not None:
+                    ref_parts.append(
+                        f'<a class="idx-page-link" data-jump-page="{pdf_idx}" '
+                        f'title="Jump to PDF page {pdf_idx + 1}">{html.escape(r_txt)}</a>'
+                    )
+                else:
+                    ref_parts.append(f'<span class="idx-page-num">{html.escape(r_txt)}</span>')
+            refs_html = f'<span class="idx-sep">, </span><span class="idx-refs">{", ".join(ref_parts)}</span>'
+            searchable.append(f"{ent.text} {' '.join(r for r, _ in ent.refs)}")
+        else:
+            refs_html = ""
+            searchable.append(ent.text)
+        parts.append(f'<div class="idx-entry idx-lvl-{ent.level}"><span class="idx-term">{term_html}</span>{refs_html}</div>\n')
+    parts.append("</div>\n")
+
+    return Chapter(
+        chapter_id=chapter_id,
+        title=title,
+        group_title=group_title,
+        sentences=_build_searchable_sentences(searchable),
+        is_parsed=True,
+        rendered_html="".join(parts),
+    )
+
+
+# --- Unified Sidebar Navigation TOC Builder ---
+
+
+def _finalize_sidebar_toc(
+    entries: list[tuple[int, str, int]],
+    num_pages: int,
+) -> list[tuple[int, str, int]]:
+    """Normalize a 2-level (lvl 1..2, title, 0-based page_idx) TOC for clean sidebar display.
+
+    - Merges split bare chapter/part numbers ("1" + "Understanding..." on same page)
+    - Drops duplicate same-page level-1 noise & ad/promo clutter
+    - Enforces monotonic page order so active-row tracking & group ranges never glitch
+    - Flattens pointless 1-child accordions into crisp flat rows
+    """
+    cleaned: list[tuple[int, str, int]] = []
+    for lvl, raw_title, page_idx in entries:
+        if not (0 <= page_idx < num_pages):
+            continue
+        title = _norm_ws(str(raw_title))
+        if not title or _PROMO_NOISE_RE.search(title):
+            continue
+        cleaned.append((1 if lvl <= 1 else 2, title, page_idx))
+
+    if not cleaned:
+        return []
+
+    # Merge split bare number/label + title pairs pointing to the exact same page (e.g. "1" + "Getting Started")
+    merged: list[tuple[int, str, int]] = []
+    i = 0
+    while i < len(cleaned):
+        lvl, title, p_idx = cleaned[i]
+        if i + 1 < len(cleaned):
+            n_lvl, n_title, n_idx = cleaned[i + 1]
+            if (
+                p_idx == n_idx
+                and n_lvl == lvl
+                and _BARE_SECTION_NUM_RE.match(title)
+                and not _BARE_SECTION_NUM_RE.match(n_title)
+            ):
+                base = title.rstrip(".:")
+                if _NAMED_SECTION_PREFIX_RE.match(base):
+                    comb = f"{base}: {n_title}"
+                else:
+                    comb = f"{base}. {n_title}"
+                merged.append((lvl, comb, p_idx))
+                i += 2
+                continue
+        merged.append((lvl, title, p_idx))
+        i += 1
+
+    # Group into level-1 parents + deduplicated monotonic level-2 children
+    groups: list[tuple[str, int, list[tuple[str, int]]]] = []
+    max_l1_page = -1
+    for lvl, title, p_idx in merged:
+        if lvl == 1 or not groups:
+            if p_idx < max_l1_page:
+                continue
+            if groups and groups[-1][1] == p_idx:
+                # Two level-1 entries on the exact same page (e.g. title + subtitle, Preface + blurb): keep the first
+                continue
+            groups.append((title, p_idx, []))
+            max_l1_page = p_idx
+        else:
+            g_title, g_page, children = groups[-1]
+            if p_idx < g_page:
+                continue
+            if title.lower() == g_title.lower():
+                continue
+            if children and p_idx <= children[-1][1]:
+                continue
+            children.append((title, p_idx))
+
+    # Emit final flat/2-level list; flatten trivial 1-child groups so no random 1-item accordions appear
+    out: list[tuple[int, str, int]] = []
+    for g_title, g_page, children in groups:
+        out.append((1, g_title, g_page))
+        if len(children) >= 2:
+            for c_title, c_page in children:
+                out.append((2, c_title, c_page))
+    return out
+
+
+def _clean_raw_outline(raw_toc: list, num_pages: int) -> tuple[list[tuple[int, str, int]], dict[str, float]]:
+    """Clean a raw PyMuPDF doc.get_toc() list and measure structural noise metrics."""
+    valid = [
+        (int(lvl), _norm_ws(str(title)), int(page) - 1)
+        for lvl, title, page in raw_toc
+        if title and 1 <= int(page) <= num_pages
+    ]
+    if not valid:
+        return [], {"bare_nums": 0.0, "same_page_l1_ratio": 0.0}
+
+    # Unwrap single root wrapper node (e.g. whole book nested under one top-level Book Title bookmark)
+    while len(valid) >= 3:
+        min_lvl = min(lvl for lvl, _, _ in valid)
+        top_indices = [idx for idx, (lvl, _, _) in enumerate(valid) if lvl == min_lvl]
+        if len(top_indices) == 1 and top_indices[0] == 0:
+            valid = valid[1:]
+        else:
+            break
+
+    min_lvl = min(lvl for lvl, _, _ in valid)
+    normed = [(lvl - min_lvl + 1, title, p_idx) for lvl, title, p_idx in valid if title and (lvl - min_lvl + 1) <= 2]
+
+    bare_nums = sum(1 for _l, t, _p in normed if _BARE_SECTION_NUM_RE.match(t))
+    l1_pages = [p for l, _t, p in normed if l == 1]
+    same_page_l1 = sum(1 for a, b in zip(l1_pages, l1_pages[1:]) if a == b)
+    same_page_l1_ratio = same_page_l1 / max(1, len(l1_pages))
+
+    cleaned = _finalize_sidebar_toc(normed, num_pages)
+    return cleaned, {"bare_nums": float(bare_nums), "same_page_l1_ratio": same_page_l1_ratio}
+
+
+def extract_book_toc_from_pages(
+    doc: pymupdf.Document,
+    book_id: str,
+    outline_toc: list[tuple[int, str, int]] | None = None,
+) -> list[tuple[int, str, int]]:
+    """Scan front pages of a digital PDF for printed Table of Contents pages and build a sidebar TOC."""
+    num_pages = len(doc)
+    if num_pages < 3:
+        return []
+
+    hint_by_page: dict[int, str] = {}
+    if outline_toc:
+        for _lvl, title, p_idx in outline_toc:
+            if p_idx not in hint_by_page:
+                hint_by_page[p_idx] = title
+
+    scan_limit = min(32, num_pages)
+    toc_pages: list[tuple[int, list[TocItem]]] = []
+    first_heading: str | None = None
+    found_brief = False
+    gap_after_toc = 0
+
+    for p_idx in range(scan_limit):
+        hint = hint_by_page.get(p_idx, "")
+        page = doc[p_idx]
+        page_spans = collect_page_spans(page)
+        kind = classify_pdf_page(page, hint, allow_short_toc_continuation=bool(toc_pages), spans=page_spans)
+        if kind == "toc":
+            page_hd, items = extract_toc_from_pdf_page(doc, page, book_id, outline_toc=outline_toc, spans=page_spans)
+            if not items:
+                continue
+            is_brief = bool(page_hd and _BRIEF_TOC_HEADING_RE.match(page_hd)) or bool(
+                hint and _BRIEF_TOC_HEADING_RE.match(hint)
+            )
+            if is_brief:
+                toc_pages = [(p_idx, items)]
+                first_heading = page_hd or "Brief Contents"
+                found_brief = True
+                gap_after_toc = 0
+                continue
+            if found_brief:
+                # Stop once Brief Contents finishes rather than merging into a 15-page Contents in Detail
+                if page_hd and _TOC_HEADING_RE.match(page_hd):
+                    break
+                if len(toc_pages) < 4:
+                    toc_pages.append((p_idx, items))
+                    gap_after_toc = 0
+                    continue
+                break
+            if not toc_pages:
+                first_heading = page_hd or "Table of Contents"
+            toc_pages.append((p_idx, items))
+            gap_after_toc = 0
+            if len(toc_pages) >= 12:
+                break
+        elif toc_pages:
+            gap_after_toc += 1
+            if gap_after_toc >= 2:
+                break
+
+    if not toc_pages:
+        return []
+
+    per_page_items: list[tuple[bool, list[TocItem]]] = []
+    book_has_headings = False
+    for _p_idx, items in toc_pages:
+        resolved = [it for it in items if it.pdf_page_idx is not None and 0 <= it.pdf_page_idx < num_pages]
+        if not resolved:
+            continue
+        page_has_h = any(it.is_heading for it in resolved)
+        if page_has_h:
+            book_has_headings = True
+        per_page_items.append((page_has_h, resolved))
+
+    if not per_page_items:
+        return []
+
+    raw_entries: list[tuple[int, str, int]] = []
+    first_toc_page = toc_pages[0][0]
+    for page_has_h, items in per_page_items:
+        for it in items:
+            if it.pdf_page_idx is None:
+                continue
+            if book_has_headings:
+                if it.is_heading:
+                    raw_entries.append((1, it.title, it.pdf_page_idx))
+                else:
+                    rel_depth = it.level - (1 if page_has_h else 0)
+                    if rel_depth <= 0:
+                        raw_entries.append((2, it.title, it.pdf_page_idx))
+            else:
+                if it.level <= 1:
+                    raw_entries.append((it.level + 1, it.title, it.pdf_page_idx))
+
+    if not raw_entries:
+        return []
+
+    # Include a convenient top-level jump back to the book's clickable Table of Contents page
+    if all(p != first_toc_page for _l, _t, p in raw_entries) and first_toc_page < raw_entries[0][2]:
+        raw_entries.insert(0, (1, first_heading or "Table of Contents", first_toc_page))
+
+    return _finalize_sidebar_toc(raw_entries, num_pages)
+
+
+def build_sidebar_toc(
+    doc: pymupdf.Document,
+    book_id: str,
+    raw_toc: list,
+) -> list[tuple[int, str, int]]:
+    """Build a clean, predictable 2-level sidebar TOC from embedded outline and/or printed TOC pages."""
+    num_pages = len(doc)
+    if num_pages == 0:
+        return []
+
+    outline_toc, stats = _clean_raw_outline(raw_toc, num_pages)
+    l1_count = sum(1 for lvl, _, _ in outline_toc if lvl == 1)
+    max_page = max((p for _, _, p in outline_toc), default=0)
+    coverage = (max_page + 1) / max(1, num_pages)
+
+    is_noisy = (
+        stats["bare_nums"] >= 2
+        or stats["same_page_l1_ratio"] > 0.18
+        or l1_count > max(35, int(num_pages * 0.22))
+    )
+    is_sparse = len(outline_toc) < 3 or coverage < 0.40
+
+    if not is_noisy and not is_sparse:
+        return outline_toc
+
+    printed_toc = extract_book_toc_from_pages(doc, book_id, outline_toc=outline_toc)
+    if not printed_toc:
+        return outline_toc
+
+    p_l1 = sum(1 for lvl, _, _ in printed_toc if lvl == 1)
+    p_max = max((p for _, _, p in printed_toc), default=0)
+    p_cov = (p_max + 1) / max(1, num_pages)
+    p_chapters = sum(1 for lvl, t, _ in printed_toc if lvl == 1 and _CHAPTER_LIKE_RE.match(t))
+
+    if len(outline_toc) < 3 and len(printed_toc) >= 3:
+        return printed_toc
+    if is_sparse and len(printed_toc) >= 3 and p_cov >= 0.45:
+        return printed_toc
+    if is_noisy and p_l1 >= 3 and p_cov >= 0.50 and (p_chapters >= 2 or p_l1 <= l1_count):
+        return printed_toc
+    return outline_toc

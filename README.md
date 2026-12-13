@@ -10,16 +10,18 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** power
 ## Features
 
 - **60fps Read-Along & Seeking:** Highlights each word in sync with Pocket TTS audio (`requestAnimationFrame` runs only while playing for 0% idle CPU). Click any word to jump playback, or step word-by-word and sentence-by-sentence with keyboard shortcuts.
-- **Print-Grade Reflowable Formatting:** Parses PDF pages into rich Markdown (headings, **bold**/*italic*, syntax-highlighted code blocks with filename/listing header bars & styled terminal prompts, print-style Table of Contents with dotted leaders & right-aligned page numbers, KaTeX LaTeX math, striped tables, Note/Tip/Warning/Exercise & titled sidebar callout cards, footnotes, and strikethrough) with optional live translation, and preserves full rich HTML formatting in EPUBs. Blank PDF pages are skipped locally with zero API calls.
+- **Print-Grade Reflowable Formatting:** Parses PDF pages into rich Markdown (headings, **bold**/*italic*, syntax-highlighted code blocks with filename/listing header bars & styled terminal prompts, KaTeX LaTeX math, striped tables, Note/Tip/Warning/Exercise & titled sidebar callout cards, footnotes, and strikethrough) with optional live translation, and preserves full rich HTML formatting in EPUBs. Blank PDF pages are skipped locally with zero API calls.
+- **Deterministic TOC & 2-Column Index Framework:** Automatically detects PDF Table of Contents and Back-of-Book Index pages, extracts clean hierarchy, wrapped titles, dot-leader rows, alphabetical letter headers, and 2-column reading order directly from PDF geometry (~2 ms, **0 LLM calls** on digital PDFs) with dedicated structured LLM fallbacks for scanned or translated books. Resolves printed page numbers (via PDF links, `/PageLabels`, margin probing, and outlines) so **clicking any TOC row or Index page number jumps directly to that page**.
 - **Code- & Math-Aware Narration:** Fenced code blocks, standalone code lines, and LaTeX math are rendered cleanly on screen while being **automatically skipped by TTS**, so technical books read naturally without narrating raw syntax.
 - **Inline Figures, Vector Diagrams, Lightbox Zoom & Captions:** Extracts both embedded raster images and vector PDF diagrams/charts (via PyMuPDF drawing clustering) with vertical position hints for accurate placement, styled `<figcaption>` captions, and click-to-zoom lightbox viewing, while skipping full-page backgrounds, shared unused XObjects, and chapter-opener prose frames.
-- **Side-by-Side Original PDF Preview:** Press `O` (or click the header PDF icon) to toggle the original PDF page right beside the converted text—never leaves your spot or opens a new tab, auto-syncs as you turn pages or scroll, and uses an in-memory LRU render cache.
-- **Nested Table of Contents & Resizable Sidebar:** Extracts a clean 2-level Table of Contents from PDF outlines (or scaled page sections when no outline exists) with live muted/crisp parsed status, per-chapter progress counts, auto-scroll tracking, an inline `p. N / Total` jump box (`P`), and a drag-to-resize sidebar edge (persisted automatically).
-- **Live Priority Queue:** Parses pages via a priority queue (`MINREADER_LLM_PARALLEL`, default `1`) centered on your current reading position, with a live header queue indicator (`[ ● 5 ‹‹ 6 ‹ 7 ]`) and integrated **Pause / Resume** toggle. Navigating to an unparsed page or running a lookup automatically preempts speculative background pages so urgent requests run immediately. Includes an optional **Background-parse full book** toggle.
-- **Local Dictionary & "Explain This":** Double-click any word, `Alt + Click`, or drag-select any phrase or code snippet (`✦ Explain`) for an instant context-aware definition or explanation from your configured LLM.
+- **Side-by-Side Original PDF Preview:** Press `O` (or click the header PDF icon) to toggle the original PDF page right beside the converted text—never leaves your spot or opens a new tab, auto-syncs as you turn pages or scroll, supports **drag-to-resize** on its left edge (persisted automatically), and uses an in-memory LRU render cache.
+- **Unified Sidebar Table of Contents, Notes & Resizable Sidebar:** Automatically builds a clean 2-level sidebar TOC (and synced `CHAPTER · PAGE` dividers) by normalizing PDF outlines (unwrapping single-root books, merging split chapter numbers, dropping duplicate subtitles, and flattening 1-child accordions) and automatically falling back to printed Table of Contents pages when a PDF's outline is missing or noisy. Includes live muted/crisp parsed status, per-chapter progress counts, auto-scroll tracking, a **Notes** tab for saved bookmarks and highlights with **Markdown export**, and a drag-to-resize sidebar edge (persisted automatically).
+- **Live Priority Queue:** Parses pages via a priority queue (`MINREADER_LLM_PARALLEL`, default `1`) centered on your current reading position, with a compact header queue pill (`● 25/226`) showing full queue details on hover and an integrated **Pause / Resume** toggle. Navigating to an unparsed page or running a lookup automatically preempts speculative background pages so urgent requests run immediately. Includes an optional **Background-parse full book** toggle.
+- **Local Dictionary, "Explain This" & Follow-Up Q&A:** Double-click any word, `Alt + Click`, or drag-select any phrase or code snippet (`Highlight | Copy | ✦ Explain`) for an instant context-aware definition or explanation, then ask follow-up questions directly inside the card using the current page as context.
+- **Highlights, Bookmarks & Copy Buttons:** Highlight passages in 4 colors (`amber`, `green`, `blue`, `pink`), press `B` to bookmark pages, export all notes to `.md`, and copy any code block, terminal command, callout box, or explanation in one click.
 - **In-Book Search:** Press `/` or `Ctrl+K` to search across all parsed pages/chapters with highlighted snippets and jump straight to any match.
 - **Built-In + Zero-Shot Cloned Voices:** Ships with Pocket TTS's 8 built-in voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) plus instant voice cloning from any `.wav` / `.mp3` / `.flac` / `.ogg` / `.safetensors` prompt in `~/.cache/minreader/voices/`.
-- **Clean Reading UI & Library:** Opens on a bookshelf **Library** landing page (cover art, reading/parse progress bars, and one-click cache removal). Built with NiceGUI—**Continuous Scroll** or **Page** view (with full-height left/right tap zones), **Focus Mode** (`F`), **20 color schemes**, an **`Aa` Typography & Layout** menu (curated + local system fonts, 1px sizing, fluid screen-relative `Narrow`/`Medium`/`Wide`/`Full` widths, line spacing, alignment, book-indent paragraphs, and fluid **2-Page Spread**), and instant `0.75x`–`2.0x` playback speed.
+- **Calm Reading UI & Bookshelf Library:** Opens on a visual **Library** landing page with automatic **Page-1 PDF / EPUB cover thumbnails**, local **resume-where-you-left-off** tracking, and one-click cache removal. Includes a 2px reading-progress hairline, an **always-on auto-hiding header** (reveals on top-edge hover or scroll-up), a **collapsible bottom TTS & page-jump bar** (collapses in place to a compact corner pill with live `p. N / Total`, press `P` to jump from anywhere), unified **`Aa` Appearance** popover (**Typography** + **20 color schemes**), **Continuous Scroll** or **Page** view (with full-height left/right tap zones), fluid **2-Page Spread**, and a keyboard shortcuts cheat sheet (`?`).
 - **Optional Hardcover.app Sync:** Auto-link books on open, auto-resume to your saved Hardcover page, and sync reading progress on pause, page/chapter advance, or manual **Sync Now** (zero API calls while scrolling).
 
 ---
@@ -146,13 +148,15 @@ find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
 | `Shift + ←` / `Shift + →` | Jump to previous / next sentence |
 | `[` / `]` | Previous / next page or chapter |
 | `P` | Jump to a specific PDF page (type page number + `Enter`) |
-| `O` | Toggle side-by-side **Original PDF** page preview |
+| `O` | Toggle side-by-side **Original PDF** page preview (drag left edge to resize) |
+| `B` | Bookmark / unbookmark current page or chapter |
 | `/` or `Ctrl + K` | Search across parsed pages/chapters |
-| `F` | Toggle Focus Mode (auto-hides header & controls until mouse moves) |
-| `Esc` | Close Lookup card, Original PDF preview, or Focus Mode |
+| `?` | Show / hide Keyboard Shortcuts cheat sheet |
+| `Esc` | Close active overlay (Lightbox, Shortcuts, Lookup, or PDF preview) |
 | **Click any word** | Jump highlight & playback directly to that word |
-| **Double-click**, **Select text**, or **`Alt + Click`** | Open Local Dictionary / **Explain This** |
-| **Drag sidebar edge** | Resize sidebar width (double-click edge to reset to `320px`) |
+| **Double-click** or **`Alt + Click`** | Instant word definition |
+| **Select text** | **Highlight**, **Copy**, or **✦ Explain** (with follow-up Q&A) |
+| **Drag sidebar / PDF edge** | Resize panel width (double-click edge to reset) |
 
 ---
 
@@ -186,21 +190,22 @@ Example:
 
 All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\minreader\`):
 
-- **`settings.json`** — UI, typography, theme, and API preferences (reading position is never persisted locally).
-- **`books/{sha256}/`** — Self-contained folder per book holding `meta.json`, `original.json`, any translated `{lang}.json`, optional `hardcover.json`, `media/` for extracted images, and `source.pdf` for PDFs (for resuming parsing and side-by-side original PDF page previews; removed automatically when deleting the book from the Library).
+- **`settings.json`** — UI, typography, theme, layout, and API preferences.
+- **`books/{sha256}/`** — Self-contained folder per book holding `meta.json` (including saved reading position), `cover.jpg` (auto-extracted cover thumbnail), `annotations.json` (bookmarks & highlights), `original.json`, any translated `{lang}.json`, optional `hardcover.json`, `media/` for extracted images, and `source.pdf` for PDFs (removed automatically when deleting the book from the Library).
 - **`voices/`** — Optional custom voice prompts for Pocket TTS zero-shot cloning.
 - **TTS audio** — Content-hashed in-memory LRU cache only (never written to disk).
 
 ```text
 .
 ├── main.py                  # NiceGUI web app, playback state, priority parse queue, settings, HTTP routes
-├── parser.py                # PDF (multimodal LLM → Markdown + PyMuPDF images), EPUB (ebooklib), SHA-256 cache
+├── parser.py                # PDF (structured TOC/Index + multimodal LLM → Markdown + PyMuPDF images), EPUB, SHA-256 cache
+├── structured_pages.py      # Deterministic PDF TOC & 2-column Index classifier, geometry extractors, page-jump resolver & renderers
 ├── tts.py                   # Kyutai Pocket TTS wrapper, voice-state caching, word timings, in-memory LRU cache
 ├── hardcover.py             # Optional async Hardcover.app GraphQL client (linking & progress sync)
 ├── models.py                # Dataclasses & compact JSON serialization
 ├── static/
 │   ├── reader.css           # 20 color schemes, fluid Markdown & typography styles, tap zones & floating controls
-│   └── reader.js            # 60fps word highlight sync, O(log N) lazy scroll, Focus Mode, lookup triggers
+│   └── reader.js            # 60fps word highlight sync, O(log N) lazy scroll, auto-hide header, lookup triggers
 ├── tests/
 │   └── test_core.py         # Unit tests for serialization, chapter grouping, caching, Markdown spans, and TTS rules
 ├── .github/workflows/
