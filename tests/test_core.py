@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import pathlib
 import tempfile
 import unittest
@@ -858,6 +859,15 @@ class TestCore(unittest.TestCase):
         self.assertIn("<mark>Python</mark>", highlight_snippet("Learning Python today!", "python"))
         self.assertEqual(config.safe_filename_slug("Café: Python 3!", ascii_only=True), "Caf_Python_3")
         self.assertEqual(config.safe_filename_slug("!!!", fallback="book"), "book")
+
+        prev_level = logging.getLogger().level
+        try:
+            self.assertEqual(config.configure_logging("WARNING"), logging.WARNING)
+            self.assertEqual(logging.getLogger("httpx").level, logging.WARNING)
+            self.assertEqual(config.configure_logging("DEBUG"), logging.DEBUG)
+            self.assertEqual(logging.getLogger("httpx").level, logging.WARNING)
+        finally:
+            logging.getLogger().setLevel(prev_level)
 
 
 if __name__ == "__main__":

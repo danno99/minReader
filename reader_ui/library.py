@@ -304,6 +304,14 @@ class LibraryMixin:
         self.state.chapter_idx = resume_ch
         self.opened_chapter_idx = resume_ch
         self.last_saved_pos = (book.book_id, resume_ch)
+        logger.info(
+            "Opened %r (%s, resume=%d/%d, cached=%s)",
+            book.title,
+            book.source_format,
+            resume_ch + 1,
+            len(book.chapters),
+            from_cache,
+        )
         self.book_annotations = load_annotations(book.book_id)
         self._hide_library()
         self.book_title_label.set_text(book.title)

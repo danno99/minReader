@@ -195,6 +195,7 @@ find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
 | — | `MINREADER_SETTINGS_PATH` | `~/.cache/minreader/settings.json` | Persisted UI & playback preferences |
 | — | `HF_TOKEN` | *(empty)* | Optional Hugging Face token for Pocket TTS voice cloning |
 | — | `MINREADER_HARDCOVER_TOKEN` | *(empty)* | Optional Hardcover.app Bearer token |
+| `--log-level` | `MINREADER_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `--open` | — | `false` | Open the reader in your default browser on startup |
 
 Example:

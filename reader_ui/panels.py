@@ -233,6 +233,7 @@ class PanelsMixin:
 
         short_name = chap_name if len(chap_name) <= 68 else chap_name[:65] + "…"
         suffix = f" ({parsed_in_group}/{total_in_group}p)" if total_in_group > 1 and parsed_in_group < total_in_group else ""
+        logger.info("Recapping chapter %r (%d/%d pages)", chap_name, parsed_in_group, total_in_group)
         my_gen = self._open_lookup_session(f"✦ Recap: {short_name}{suffix}")
         await self._run_lookup_call(
             my_gen,

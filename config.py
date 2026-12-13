@@ -20,6 +20,38 @@ DEFAULT_LLM_API_KEY = os.environ.get("MINREADER_LLM_API_KEY", "")
 DEFAULT_LANGUAGE = "Original"
 PDF_RENDER_DPI = max(72, int(os.environ.get("MINREADER_PDF_DPI", "144")))
 LLM_PARALLEL = max(1, int(os.environ.get("MINREADER_LLM_PARALLEL", "1")))
+DEFAULT_LOG_LEVEL = os.environ.get("MINREADER_LOG_LEVEL", "INFO").strip().upper() or "INFO"
+LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)-20s | %(message)s"
+LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+
+_QUIET_LOGGERS = (
+    "httpx",
+    "httpcore",
+    "pocket_tts",
+    "huggingface_hub",
+    "urllib3",
+    "ebooklib",
+    "PIL",
+    "multipart",
+    "uvicorn.access",
+)
+
+
+def configure_logging(level_name: str | None = None) -> int:
+    """Configure standard timestamped logging across minReader and quiet noisy third-party loggers."""
+    raw = (level_name or os.environ.get("MINREADER_LOG_LEVEL") or DEFAULT_LOG_LEVEL).strip().upper()
+    level = getattr(logging, raw, logging.INFO)
+    if not isinstance(level, int):
+        level = logging.INFO
+    logging.basicConfig(
+        level=level,
+        format=LOG_FORMAT,
+        datefmt=LOG_DATEFMT,
+        force=True,
+    )
+    for name in _QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+    return level
 
 SETTINGS_PATH = Path(
     os.environ.get("MINREADER_SETTINGS_PATH", str(CACHE_ROOT / "settings.json"))

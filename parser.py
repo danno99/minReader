@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import logging
 import mimetypes
 import os
 import posixpath
 import re
 import tempfile
+import time
 from pathlib import Path
 
 import ebooklib
@@ -53,6 +55,8 @@ from structured_pages import (
     render_index_chapter,
     render_toc_chapter,
 )
+
+logger = logging.getLogger(__name__)
 
 # Common abbreviations that should not trigger a sentence break.
 _ABBREVIATIONS = frozenset({
@@ -757,6 +761,7 @@ async def parse_pdf_page_async(
         if existing.is_parsed:
             return existing
 
+        t0 = time.perf_counter()
         mode, direct_chapter, page_jpg, img_items, img_hints, resolver = await asyncio.to_thread(
             _prepare_pdf_page,
             book,
@@ -765,8 +770,10 @@ async def parse_pdf_page_async(
             existing.group_title,
             target_language,
         )
+        parse_kind = mode
         chapter: Chapter | None = direct_chapter if mode == "direct" else None
         if chapter is None and mode in ("toc", "index") and page_jpg is not None:
+            parse_kind = f"llm-{mode}"
             raw_structured = await llm_parse_structured_page_async(
                 page_jpg,
                 mode,
@@ -785,6 +792,7 @@ async def parse_pdf_page_async(
                     chapter = render_index_chapter(page_idx, existing.title, existing.group_title, heading, entries)
 
         if chapter is None:
+            parse_kind = "blank" if page_jpg is None else "llm-prose"
             md_text = (
                 ""
                 if page_jpg is None
@@ -811,6 +819,14 @@ async def parse_pdf_page_async(
 
         book.chapters[page_idx] = chapter
         schedule_save_cached_book(book, target_language)
+        logger.info(
+            "Parsed %r p.%d/%d (%s, %.2fs)",
+            book.title,
+            page_idx + 1,
+            len(book.chapters),
+            parse_kind,
+            time.perf_counter() - t0,
+        )
         return chapter
 
 
@@ -1000,6 +1016,7 @@ def parse_book_bytes(
     cache_lang = target_language if suffix == ".pdf" else "Original"
     cached = load_cached_book(sha256_hex, target_language=cache_lang)
     if cached is not None:
+        logger.info("Loaded %r (%s, %d sections) from cache", cached.title, cached.source_format, len(cached.chapters))
         return cached, True
 
     if suffix == ".pdf":
@@ -1009,6 +1026,7 @@ def parse_book_bytes(
             save_cover_from_image_bytes(sha256_hex, data, "pdf")
             book.pdf_bytes = None
             save_cached_book(book, target_language=cache_lang)
+        logger.info("Indexed PDF %r (%d pages, %d TOC items)", book.title, len(book.chapters), len(book.toc))
         return book, False
 
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
@@ -1020,6 +1038,7 @@ def parse_book_bytes(
         if book.title == tmp_path.stem:
             book.title = Path(filename).stem
         save_cached_book(book)
+        logger.info("Parsed EPUB %r (%d chapters, %d images)", book.title, len(book.chapters), len(book.media))
         return book, False
     finally:
         tmp_path.unlink(missing_ok=True)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import re
+import time
 
 import httpx
 import markdown2
@@ -14,6 +16,7 @@ from structured_pages import INDEX_LLM_SYSTEM_PROMPT, TOC_LLM_SYSTEM_PROMPT
 
 _http_client: httpx.AsyncClient | None = None
 _NO_THINKING_KWARGS_ENDPOINTS: set[str] = set()
+logger = logging.getLogger(__name__)
 
 _THINK_BLOCK_RE = re.compile(
     r"<(?:think|thought)>.*?</(?:think|thought)>\s*|<\|channel>thought.*?<channel\|>\s*",
@@ -79,6 +82,7 @@ async def post_chat_completion_async(
         body["model"] = llm_model.strip()
     headers = {"Authorization": f"Bearer {llm_api_key.strip()}"} if llm_api_key and llm_api_key.strip() else {}
     client = _get_http_client()
+    t0 = time.perf_counter()
     try:
         if endpoint in _NO_THINKING_KWARGS_ENDPOINTS:
             resp = await client.post(endpoint, json=body, headers=headers)
@@ -93,12 +97,21 @@ async def post_chat_completion_async(
                 resp = await client.post(endpoint, json=body, headers=headers)
                 if resp.is_success:
                     _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
+                    logger.info("Endpoint %s rejected thinking kwargs; caching plain request mode", endpoint)
         resp.raise_for_status()
         data = resp.json()
+        logger.debug(
+            "POST %s -> %d (%.2fs, model=%s)",
+            endpoint,
+            resp.status_code,
+            time.perf_counter() - t0,
+            body.get("model") or "default",
+        )
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         detail = str(exc) or type(exc).__name__
+        logger.warning("%s at %s: %s", error_prefix, endpoint, detail)
         raise RuntimeError(f"{error_prefix} at {endpoint}: {detail}") from exc
     content = str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
     return strip_thinking(content)

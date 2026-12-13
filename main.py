@@ -12,7 +12,8 @@ import config
 from reader_ui import ReaderSession
 from routes import register_routes
 
-logging.basicConfig(level=logging.INFO)
+config.configure_logging()
+logger = logging.getLogger(__name__)
 register_routes()
 
 
@@ -41,6 +42,13 @@ def _parse_args() -> argparse.Namespace:
         help=f"Default llama.cpp server URL for PDF parsing (default: {config.DEFAULT_LLM_URL} or MINREADER_LLM_URL)",
     )
     parser.add_argument(
+        "--log-level",
+        default=config.DEFAULT_LOG_LEVEL,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        type=str.upper,
+        help=f"Logging verbosity (default: {config.DEFAULT_LOG_LEVEL} or MINREADER_LOG_LEVEL)",
+    )
+    parser.add_argument(
         "--open",
         action="store_true",
         help="Automatically open the reader in your default web browser",
@@ -50,13 +58,22 @@ def _parse_args() -> argparse.Namespace:
 
 if __name__ in {"__main__", "__mp_main__"}:
     args = _parse_args()
+    log_level = config.configure_logging(args.log_level)
     if args.llm_url:
         os.environ["MINREADER_LLM_URL"] = args.llm_url
         config.DEFAULT_LLM_URL = args.llm_url
+    logger.info(
+        "Starting minReader on http://%s:%d (llm=%s, parallel=%d)",
+        args.host,
+        args.port,
+        config.DEFAULT_LLM_URL,
+        config.LLM_PARALLEL,
+    )
     ui.run(
         title="minReader",
         host=args.host,
         port=args.port,
         reload=False,
         show=args.open,
+        uvicorn_logging_level="info" if log_level <= logging.DEBUG else "warning",
     )

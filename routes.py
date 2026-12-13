@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from urllib.parse import quote
 
@@ -32,10 +33,12 @@ media_store: dict[str, MediaItem] = {}
 
 STATIC_DIR = Path(__file__).parent / "static"
 _registered = False
+logger = logging.getLogger(__name__)
 
 
 async def _on_app_shutdown() -> None:
     """Flush pending cache writes and close shared HTTP/PDF/TTS resources cleanly."""
+    logger.info("Shutting down minReader — flushing pending caches")
     flush_pending_saves()
     close_cached_pdf_doc()
     await close_http_client_async()
@@ -126,13 +129,15 @@ def register_routes() -> None:
         utf8_slug = safe_filename_slug(book.title, fallback=ascii_slug)
         disp = f'attachment; filename="{ascii_slug}.{fmt_clean}"; filename*=UTF-8\'\'{quote(utf8_slug)}.{fmt_clean}'
         if fmt_clean == "md":
-            md_text = await asyncio.to_thread(export_book_markdown, book)
+            md_bytes = (await asyncio.to_thread(export_book_markdown, book)).encode("utf-8")
+            logger.info("Exported %r as .md (%d bytes)", book.title, len(md_bytes))
             return Response(
-                content=md_text.encode("utf-8"),
+                content=md_bytes,
                 media_type="text/markdown; charset=utf-8",
                 headers={"Content-Disposition": disp},
             )
         epub_bytes = await asyncio.to_thread(export_book_epub, book)
+        logger.info("Exported %r as .epub (%d bytes)", book.title, len(epub_bytes))
         return Response(
             content=epub_bytes,
             media_type="application/epub+zip",

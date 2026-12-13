@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import json
+import logging
 import re
 import shutil
 import threading
@@ -29,6 +30,7 @@ _pending_saves_lock = threading.Lock()
 _pending_saves: dict[tuple[str, str], tuple[Book, str, threading.Timer]] = {}
 
 _LANG_SLUG_RE = re.compile(r"[^a-z0-9]+")
+logger = logging.getLogger(__name__)
 
 
 def is_safe_book_id(book_id: str) -> bool:
@@ -329,6 +331,7 @@ def delete_cached_book(sha256_hex: str) -> None:
     target = book_cache_dir(sha256_hex)
     if target.exists() and target.is_dir():
         shutil.rmtree(target, ignore_errors=True)
+        logger.info("Deleted cached book %s", sha256_hex[:12])
 
 
 def schedule_save_cached_book(
