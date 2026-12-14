@@ -69,6 +69,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.in_library = True
         self.book_generation = 0
         self.pending_pages: set[int] = set()
+        self.force_vision_pages: set[int] = set()
         self.active_workers: dict[int, asyncio.Task] = {}
         self.page_waiters: dict[int, list[asyncio.Future]] = {}
         self.inflight_llm_count = 0
@@ -819,7 +820,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
 
                 self.reparse_page_btn = ui.button(
                     icon="refresh", on_click=self.reparse_current_page
-                ).props("flat round dense size=sm").tooltip("Re-parse current page")
+                ).props("flat round dense size=sm").tooltip("Re-parse current page (Vision)")
                 self.reparse_page_btn.set_visibility(False)
 
                 self._build_settings_popover()

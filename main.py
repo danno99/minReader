@@ -13,7 +13,7 @@ from reader_ui import ReaderSession
 from routes import register_routes
 
 config.configure_logging()
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("minreader")
 register_routes()
 
 
@@ -58,7 +58,7 @@ def _parse_args() -> argparse.Namespace:
 
 if __name__ in {"__main__", "__mp_main__"}:
     args = _parse_args()
-    log_level = config.configure_logging(args.log_level)
+    config.configure_logging(args.log_level)
     if args.llm_url:
         os.environ["MINREADER_LLM_URL"] = args.llm_url
         config.DEFAULT_LLM_URL = args.llm_url
@@ -75,5 +75,7 @@ if __name__ in {"__main__", "__mp_main__"}:
         port=args.port,
         reload=False,
         show=args.open,
-        uvicorn_logging_level="info" if log_level <= logging.DEBUG else "warning",
+        show_welcome_message=False,
+        uvicorn_logging_level="warning",
+        log_config=None,
     )

@@ -19,7 +19,7 @@ DEFAULT_LLM_MODEL = os.environ.get("MINREADER_LLM_MODEL", "")
 DEFAULT_LLM_API_KEY = os.environ.get("MINREADER_LLM_API_KEY", "")
 DEFAULT_LANGUAGE = "Original"
 PDF_RENDER_DPI = max(72, int(os.environ.get("MINREADER_PDF_DPI", "144")))
-LLM_PARALLEL = max(1, int(os.environ.get("MINREADER_LLM_PARALLEL", "1")))
+LLM_PARALLEL = max(1, int(os.environ.get("MINREADER_LLM_PARALLEL", "2")))
 DEFAULT_LOG_LEVEL = os.environ.get("MINREADER_LOG_LEVEL", "INFO").strip().upper() or "INFO"
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)-20s | %(message)s"
 LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
@@ -74,6 +74,7 @@ _SETTING_KEYS = (
     "llm_api_key",
     "target_language",
     "background_parse",
+    "smart_hybrid",
     "hardcover_token",
     "hardcover_auto_sync",
     "hf_token",
@@ -160,6 +161,7 @@ class ReaderState:
     llm_api_key: str = field(default_factory=lambda: DEFAULT_LLM_API_KEY)
     target_language: str = DEFAULT_LANGUAGE
     background_parse: bool = True
+    smart_hybrid: bool = True
     hardcover_token: str = DEFAULT_HARDCOVER_TOKEN
     hardcover_auto_sync: bool = True
     hardcover_book: HardcoverBook | None = None

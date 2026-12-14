@@ -307,7 +307,8 @@ class PanelsMixin:
             save_reading_position(expected_book_id, target_idx, 0)
             await self.render_chapter(target_idx, record_history=False)
             unit = "Page" if self.state.book.source_format == "pdf" else "Chapter"
-            ui.notify(f"Synced from Hardcover: {unit} {target_idx + 1}", type="info")
+            with self.client:
+                ui.notify(f"Synced from Hardcover: {unit} {target_idx + 1}", type="info")
 
     async def _auto_link_hc_bg(self, expected_book_id: str, title: str) -> None:
         if not self.state.hardcover_token.strip() or not title.strip():
@@ -338,7 +339,8 @@ class PanelsMixin:
             if best.progress_pages and best.progress_pages > 1:
                 await self._maybe_auto_jump_hc(expected_book_id, best)
             else:
-                ui.notify(f"Hardcover: linked “{best.title}”", type="info")
+                with self.client:
+                    ui.notify(f"Hardcover: linked “{best.title}”", type="info")
         except Exception as exc:
             logger.debug("Hardcover auto-link skipped: %s", exc)
 
@@ -752,6 +754,14 @@ class PanelsMixin:
                         value=self.state.background_parse,
                         on_change=_bind_setting("background_parse", bool, _after_bg_parse),
                     ).props("dense size=xs color=primary").classes("text-xs opacity-85")
+
+                    ui.switch(
+                        "Smart hybrid PDF parsing (faster)",
+                        value=self.state.smart_hybrid,
+                        on_change=_bind_setting("smart_hybrid", bool),
+                    ).props("dense size=xs color=primary").classes("text-xs opacity-85").tooltip(
+                        "Direct zero-LLM Markdown on clean prose/code pages; Vision on figures, tables, callouts & math"
+                    )
 
                     ui.separator().classes("my-1 opacity-20")
                     ui.label("Hardcover.app").classes("aa-section-label m-0")

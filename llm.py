@@ -157,6 +157,8 @@ async def llm_parse_page_async(
     img_hints: list[str] | None = None,
     llm_model: str = DEFAULT_LLM_MODEL,
     llm_api_key: str = DEFAULT_LLM_API_KEY,
+    *,
+    has_callout: bool = False,
 ) -> str:
     """Send a rendered PDF page image to an OpenAI-compatible multimodal LLM and return Markdown."""
     translate_clause = (
@@ -169,7 +171,8 @@ async def llm_parse_page_async(
         "You convert document pages into clean, faithful Markdown in top-to-bottom reading order.\n"
         "- Merge wrapped prose lines and de-hyphenate split words into smooth sentences.\n"
         "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections, `####` for minor bold/italic subheadings like `On Windows`) for every heading—never leave headings as plain or italic paragraphs.\n"
-        "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), bullet/numbered lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callouts and shaded exercise/sidebar boxes (such as TRY IT YOURSELF—keep the heading and all its exercise items inside the `>` blockquote).\n"
+        "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), bullet/numbered lists, and tables.\n"
+        "- Wrap ANY visually distinct shaded, tinted, colored-background, or bordered sidebar/callout/exercise box (such as NOTE, TIP, WARNING, TRY IT YOURSELF, or titled topic boxes) in a single Markdown `>` blockquote—prefix its heading, every paragraph/list item, and every blank line inside the box with `>`. Never render a shaded/colored box as plain unquoted text.\n"
         "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks (with language name when obvious, e.g. ```python).\n"
         "- Use LaTeX math ($...$ inline, $$...$$ display) for mathematical equations and formulas.\n"
         "- Omit running page headers, footers (such as section names or roman/arabic page numbers in the top/bottom margin), and standalone page numbers.\n"
@@ -182,10 +185,16 @@ async def llm_parse_page_async(
         user_text = (
             f"Convert this page to Markdown. This page has {num_images} embedded image(s)/screenshot(s){hint_clause}: "
             "output a standalone line [[FIGURE]] at the exact spot where each image appears (even at the very top of the page), "
-            "followed by its italicized caption if present. Do not transcribe text inside screenshots."
+            "followed immediately by its own caption or description (for side-by-side grids, pair each [[FIGURE]] with its caption "
+            "one by one left-to-right instead of grouping all [[FIGURE]] lines together). Do not transcribe text inside screenshots."
         )
     else:
         user_text = "Convert this page to Markdown."
+    if has_callout:
+        user_text += (
+            " Note: This page contains a shaded/colored sidebar or callout box—"
+            "wrap its title heading and every paragraph inside it in a single Markdown `>` blockquote."
+        )
 
     return await post_vision_completion_async(
         page_jpg,
@@ -196,6 +205,43 @@ async def llm_parse_page_async(
         llm_api_key=llm_api_key,
         temperature=0.1,
         frequency_penalty=0.2,
+    )
+
+
+async def llm_parse_text_page_async(
+    markdown_text: str,
+    llm_url: str = DEFAULT_LLM_URL,
+    target_language: str = DEFAULT_LANGUAGE,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+) -> str:
+    """Translate or polish pre-extracted digital PDF Markdown via a fast text-only LLM call."""
+    translate_clause = (
+        f"Translate all prose and headings naturally into {target_language} while keeping fenced code blocks and inline code verbatim."
+        if target_language and target_language.lower() != "original"
+        else "Keep the text in its original language and fix any broken spacing or formatting."
+    )
+    system_prompt = (
+        "You receive Markdown extracted from a digital book page.\n"
+        f"- {translate_clause}\n"
+        "- Preserve Markdown structure: headings (#/##/###), lists, blockquotes (>), **bold**, *italic*, inline `code`, and fenced ``` code blocks.\n"
+        "- Output ONLY the raw Markdown—no commentary, and do NOT wrap the whole page in a ```markdown fence."
+    )
+    payload: dict = {
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": markdown_text},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 4096,
+        "frequency_penalty": 0.15,
+    }
+    return await post_chat_completion_async(
+        llm_url,
+        payload,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        error_prefix="Text-layer page parse failed",
     )
 
 

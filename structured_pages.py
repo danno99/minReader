@@ -30,8 +30,16 @@ _REF_RANGE_RE = re.compile(
 )
 _HDR_SECTION_NUM_RE = re.compile(r"\b(?:chapter|part|section)\s+\d+\b", re.IGNORECASE)
 _INT_TOKEN_RE = re.compile(r"\b\d{1,4}\b")
-_INDEX_REFS_TAIL_RE = re.compile(
+_INDEX_REFS_COMMA_RE = re.compile(
     r",\s*((?:(?:\d{1,4}|[ivxlcdm]{1,6})(?:\s*[-\u2010-\u2015\u2212]\s*(?:\d{1,4}|[ivxlcdm]{1,6}))?(?:[fn]|ff)?(?:\s*,\s*)?)+)\s*$",
+    re.IGNORECASE,
+)
+_INDEX_REFS_SPACE_RE = re.compile(
+    r"\s+((?:\d{1,4}(?:\s*[-\u2010-\u2015\u2212]\s*\d{1,4})?(?:[fn]|ff)?(?:\s*,\s*)?)+)\s*$",
+    re.IGNORECASE,
+)
+_INDEX_NON_REF_PREFIX_RE = re.compile(
+    r"\b(?:python|chapter|part|section|appendix|figure|fig\.|table|listing|level|stage|phase|step|version|http|tls|ssl|ipv|gpt|llama|qwen|claude|gemini|v)$",
     re.IGNORECASE,
 )
 _NAMED_SECTION_PREFIX_RE = re.compile(r"^(?:part|chapter|appendix|section)\b", re.IGNORECASE)
@@ -67,7 +75,10 @@ _CANONICAL_INDEX_HEADINGS = {
     "authorindex": "Author Index",
     "generalindex": "General Index",
 }
-_DOT_LEADER_RUN_RE = re.compile(r"(?:\s*\.\s*){3,}|\.{3,}")
+_UNMAPPED_GLYPH_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]+")
+_PLAIN_INDEX_NUM_RE = re.compile(r"^\d[\d,\s\-\u2010-\u2015\u2212]*$")
+_DOT_LEADER_RUN_RE = re.compile(r"(?:\s*[.\ufffd\ue000-\uf8ff]\s*){3,}|[.\ufffd\ue000-\uf8ff]{3,}")
+_LEADER_SPAN_ONLY_RE = re.compile(r"^[\s.•·—–\-\x00-\x1f\x7f\ufffd\ue000-\uf8ff]+$")
 _TRAILING_PAGE_SEP_RE = re.compile(
     r"(?:\s*[—–\-•·|]\s*|\s*(?:\.\s*){2,}\s*)(\d{1,4}|[ivxlcdm]{1,7})\s*$",
     re.IGNORECASE,
@@ -78,7 +89,7 @@ _TRAILING_PAGE_SPACE_RE = re.compile(
 )
 _INDEX_LETTER_RE = re.compile(r"^(?:[A-Z]|Symbols?|Numbers?)$")
 _INDEX_LINE_HAS_REFS_RE = re.compile(
-    r"(?:,\s*\d{1,4}(?:\s*[-\u2010-\u2015\u2212]\s*\d{1,4})?(?:[fn]|ff)?\s*$|,\s*[ivxlcdm]{1,6}\s*$|\bsee\s+(?:also\s+)?\w)",
+    r"(?:(?:,\s*|\s+)\d{1,4}(?:\s*[-\u2010-\u2015\u2212]\s*\d{1,4})?(?:[fn]|ff)?(?:\s*,\s*\d{1,4}(?:\s*[-\u2010-\u2015\u2212]\s*\d{1,4})?(?:[fn]|ff)?)*\s*$|,\s*[ivxlcdm]{1,6}\s*$|\bsee\s+(?:also\s+)?\w)",
     re.IGNORECASE,
 )
 _INDEX_CONTINUATION_START_RE = re.compile(r"^(?:\d{1,4}\b|[-\u2010-\u2015\u2212]\s*\d|see\s+(?:also\s+)?)", re.IGNORECASE)
@@ -363,12 +374,19 @@ def _is_margin_artifact(row: _VisualRow, ph: float, median_size: float) -> bool:
     txt = row.text.strip()
     if _PAGE_TOKEN_RE.match(txt):
         return True
-    if row.size <= median_size * 1.08 and len(txt) <= 72:
-        # Running TOC/Index header or footer paired with a page number (e.g. "Table of Contents  vi", "vii  Contents", "Index  204")
-        for hdr_re in (_RUNNING_HDR_LEFT_NUM_RE, _RUNNING_HDR_RIGHT_NUM_RE):
-            m = hdr_re.match(txt)
-            if m:
-                label = m.group(1).strip(" .•·—–-")
+    # Catch short single-token footer/header page numbers even with shifted/corrupted small-caps CMaps (e.g. xxi -> YYJ)
+    if (y_mid > 0.915 * ph or y_mid < 0.065 * ph) and " " not in txt and len(txt) <= 6 and row.size <= median_size * 1.15:
+        return True
+    if row.size <= median_size * 1.15 and len(txt) <= 72:
+        # Running TOC/Index header or footer paired with a page number (including CMap-shifted tokens like "YYJJ Contents")
+        parts = txt.split(None, 1)
+        rparts = txt.rsplit(None, 1)
+        for cand_tok, cand_lbl in (
+            ((parts[0], parts[1]) if len(parts) == 2 else ("", "")),
+            ((rparts[1], rparts[0]) if len(rparts) == 2 else ("", "")),
+        ):
+            if len(cand_tok) <= 7:
+                label = cand_lbl.strip(" .•·—–-")
                 if _TOC_HEADING_RE.match(label) or _INDEX_HEADING_RE.match(label):
                     return True
         # Small/italic running header like "Contents" or "Index" in outer margin (larger bold page title is kept)
@@ -477,26 +495,74 @@ def _detect_column_split(
     ph: float,
 ) -> float | None:
     """Detect a clean 2-column vertical gutter near the center of the page (returns split_x or None)."""
-    # Exclude top 12% (often full-width "Index" title) and bottom 7% (footer)
+    # Exclude top 12% (often full-width "Index"/"Contents" title) and bottom 7% (footer)
     body = [s for s in spans if 0.12 * ph <= (s[1] + s[3]) / 2.0 <= 0.93 * ph]
     if len(body) < 16:
         return None
-    left_count = sum(1 for s in body if s[2] < pw * 0.52)
-    right_count = sum(1 for s in body if s[0] > pw * 0.46)
+    # Ignore full-width bold/larger Part & Chapter banners when measuring column crossings
+    sizes = sorted(s[5] for s in body)
+    med_sz = sizes[len(sizes) // 2]
+    reg_body = [s for s in body if s[5] <= med_sz * 1.05 and not s[6]]
+    probe = reg_body if len(reg_body) >= 16 else body
+
+    left_count = sum(1 for s in probe if s[2] < pw * 0.52)
+    right_count = sum(1 for s in probe if s[0] > pw * 0.46)
     if left_count < 6 or right_count < 6:
         return None
+
+    min_x0 = min(s[0] for s in probe)
+    max_x1 = max(s[2] for s in probe)
+    mid_x = (min_x0 + max_x1) / 2.0
+    max_cross = max(1, int(len(probe) * 0.03))
+
+    # Collect valid candidate gutter positions (every 0.5% from 38% to 62% of page width)
+    # and group contiguous candidates into intervals so we pick the widest true column gutter
+    # (not a narrow hanging-indent gap between section numbers like "1.8" and titles).
+    valid: list[tuple[float, int, int]] = []
+    for step in range(76, 125):
+        cx = pw * (step / 200.0)
+        cross = sum(1 for s in probe if s[0] < cx - 2.0 and s[2] > cx + 2.0)
+        if cross > max_cross:
+            continue
+        l_cnt = sum(1 for s in probe if s[2] <= cx + 2.0)
+        r_cnt = sum(1 for s in probe if s[0] >= cx - 2.0)
+        if l_cnt < 6 or r_cnt < 6:
+            continue
+        near_right = [s[4].strip() for s in probe if cx - 2.0 <= s[0] <= cx + pw * 0.10]
+        if near_right:
+            plain_num_right = sum(1 for t in near_right if _PLAIN_INDEX_NUM_RE.match(t))
+            num_penalty = 1 if (plain_num_right / len(near_right)) >= 0.45 else 0
+        else:
+            num_penalty = 1
+        valid.append((cx, cross, num_penalty))
+    if not valid:
+        return None
+
+    step_dx = pw / 200.0
+    intervals: list[list[tuple[float, int, int]]] = []
+    for cand in valid:
+        if (
+            intervals
+            and abs(cand[0] - intervals[-1][-1][0]) <= step_dx * 1.25
+            and cand[1] == intervals[-1][-1][1]
+            and cand[2] == intervals[-1][-1][2]
+        ):
+            intervals[-1].append(cand)
+        else:
+            intervals.append([cand])
+
+    best_score: tuple[int, int, float, float] | None = None
     best_x: float | None = None
-    best_cross = len(body)
-    # Scan candidate gutter x-positions from 40% to 60% of page width
-    for pct in range(40, 61):
-        cx = pw * (pct / 100.0)
-        cross = sum(1 for s in body if s[0] < cx - 2.0 and s[2] > cx + 2.0)
-        if cross < best_cross:
-            best_cross = cross
-            best_x = cx
-    if best_x is not None and best_cross <= max(1, int(len(body) * 0.03)):
-        return best_x
-    return None
+    for grp in intervals:
+        g_mid = (grp[0][0] + grp[-1][0]) / 2.0
+        g_width = grp[-1][0] - grp[0][0]
+        cross = grp[0][1]
+        num_penalty = grp[0][2]
+        score = (cross, num_penalty, -round(g_width, 1), abs(g_mid - mid_x))
+        if best_score is None or score < best_score:
+            best_score = score
+            best_x = g_mid
+    return best_x
 
 
 # --- Page Classifier ---
@@ -504,32 +570,35 @@ def _detect_column_split(
 
 def _split_toc_row_parts(row: _VisualRow) -> tuple[str, str]:
     """Split a visual TOC row into (clean_title, page_label) using span geometry + separator regex."""
+    def _clean_title(raw: str) -> str:
+        t = _UNMAPPED_GLYPH_RE.sub(" ", _DOT_LEADER_RUN_RE.sub(" ", raw))
+        return _LEADING_BULLET_RE.sub("", _norm_ws(t)).rstrip(" .•·—–-")
+
     spans = row.spans
     if len(spans) >= 2:
         rx0, _rx1, rtxt, _rsz, _rb, _rit = spans[-1]
-        rtok = rtxt.strip()
+        rtok = _UNMAPPED_GLYPH_RE.sub("", rtxt).strip()
         if _is_valid_page_token(rtok):
-            # Look at the span immediately before the page number (skipping dot-leader spans)
+            # Look at the span immediately before the page number (skipping dot-leader / tab-glyph spans)
             left_spans = list(spans[:-1])
             has_dots = False
             while left_spans and (
                 _DOT_LEADER_RUN_RE.fullmatch(left_spans[-1][2].strip())
-                or left_spans[-1][2].strip() in (".", "•", "·", "—", "–", "-")
+                or _LEADER_SPAN_ONLY_RE.fullmatch(left_spans[-1][2])
             ):
                 has_dots = True
                 left_spans.pop()
             if left_spans:
                 gap = rx0 - left_spans[-1][1]
                 if has_dots or gap >= 12.0:
-                    title = _norm_ws(" ".join(s[2].strip() for s in left_spans))
-                    title = _LEADING_BULLET_RE.sub("", _DOT_LEADER_RUN_RE.sub("", title)).rstrip(" .•·—–-")
+                    title = _clean_title(" ".join(s[2].strip() for s in left_spans))
                     if title:
                         return title, rtok
 
-    cleaned = _DOT_LEADER_RUN_RE.sub(" — ", row.text)
+    cleaned = _UNMAPPED_GLYPH_RE.sub(" — ", _DOT_LEADER_RUN_RE.sub(" — ", row.text))
     m = _TRAILING_PAGE_SEP_RE.search(cleaned)
     if m and m.start() > 0 and _is_valid_page_token(m.group(1)):
-        title = _LEADING_BULLET_RE.sub("", cleaned[: m.start()]).rstrip(" .•·—–-")
+        title = _clean_title(cleaned[: m.start()])
         if title:
             return title, m.group(1)
     m2 = _TRAILING_PAGE_SPACE_RE.search(cleaned)
@@ -537,10 +606,13 @@ def _split_toc_row_parts(row: _VisualRow) -> tuple[str, str]:
         tok = m2.group(1)
         # Without a dot leader or wide column gap, ignore uppercase Roman letters (often split uppercase words).
         if tok.isdigit() or tok.islower():
-            title = _LEADING_BULLET_RE.sub("", cleaned[: m2.start()]).rstrip(" .•·—–-")
-            if title and not title.lower().endswith(("chapter", "part", "section", "figure", "table", "listing", "exercise", "version")):
+            title = _clean_title(cleaned[: m2.start()])
+            if title and not title.lower().endswith((
+                "chapter", "part", "section", "figure", "table", "listing", "exercise", "version",
+                "windows", "python", "ios", "android", "linux", "macos", "os", "http", "tls",
+            )):
                 return title, tok
-    return _LEADING_BULLET_RE.sub("", _DOT_LEADER_RUN_RE.sub("", row.text)).strip(), ""
+    return _clean_title(row.text), ""
 
 
 def classify_pdf_page(
@@ -602,12 +674,14 @@ def classify_pdf_page(
         idx_ref_lines >= 2 or (idx_ref_lines >= 1 and idx_ratio >= 0.40 and avg_words_idx <= 10.0)
     ):
         return "index"
-    if split_x is not None and idx_ref_lines >= 12 and idx_ratio >= 0.45 and avg_words_idx <= 9.5:
-        return "index"
-    if idx_letter_headers >= 2 and idx_ref_lines >= 10 and idx_ratio >= 0.45 and avg_words_idx <= 9.5:
-        return "index"
+    if not (gt_is_toc or top_heading_toc):
+        if split_x is not None and idx_ref_lines >= 12 and idx_ratio >= 0.45 and avg_words_idx <= 9.5:
+            return "index"
+        if idx_letter_headers >= 2 and idx_ref_lines >= 10 and idx_ratio >= 0.45 and avg_words_idx <= 9.5:
+            return "index"
 
     # --- TOC detection ---
+    toc_rows = col_rows if (split_x is not None and col_rows and (gt_is_toc or top_heading_toc)) else full_rows
     # Guard against normal prose pages with long multi-sentence paragraphs
     long_prose_rows = sum(1 for r in full_rows if len(r.text) > 105 and not _DOT_LEADER_RUN_RE.search(r.text))
     if long_prose_rows >= 4 and not (gt_is_toc or top_heading_toc):
@@ -615,7 +689,7 @@ def classify_pdf_page(
 
     toc_hits = 0
     toc_nums: list[int] = []
-    for r in full_rows:
+    for r in toc_rows:
         if _TOC_HEADING_RE.match(r.text):
             continue
         _t, p_lbl = _split_toc_row_parts(r)
@@ -626,9 +700,9 @@ def classify_pdf_page(
                 if p_lbl.isdigit():
                     toc_nums.append(val)
 
-    non_heading_rows = max(1, sum(1 for r in full_rows if not _TOC_HEADING_RE.match(r.text)))
+    non_heading_rows = max(1, sum(1 for r in toc_rows if not _TOC_HEADING_RE.match(r.text)))
     toc_ratio = toc_hits / non_heading_rows
-    avg_words = sum(len(r.text.split()) for r in full_rows) / max(1, len(full_rows))
+    avg_words = sum(len(r.text.split()) for r in toc_rows) / max(1, len(toc_rows))
 
     if (gt_is_toc or top_heading_toc) and (toc_hits >= 2 or toc_ratio >= 0.35):
         return "toc"
@@ -707,6 +781,77 @@ def extract_toc_from_pdf_page(
     if not body_rows:
         return page_heading, []
 
+    # Support 2-column TOCs (including band-wise chapter layouts where each chapter has 2 side-by-side columns).
+    col_shift_by_id: dict[int, float] = {}
+    body_min_y = (rows[0].y1 + 2.0) if start_idx == 1 else 0.0
+    body_spans = [s for s in page_spans if s[1] >= body_min_y]
+    split_x = _detect_column_split(body_spans, pw, ph)
+    if split_x is not None:
+        l_rows = [
+            r
+            for r in _merge_spans_into_rows([s for s in body_spans if s[2] <= split_x + 4.0])
+            if not _is_margin_artifact(r, ph, median_size)
+        ]
+        r_rows = [
+            r
+            for r in _merge_spans_into_rows([s for s in body_spans if s[0] >= split_x - 4.0])
+            if not _is_margin_artifact(r, ph, median_size)
+        ]
+        l_hits = sum(1 for r in l_rows if _split_toc_row_parts(r)[1])
+        r_hits = sum(1 for r in r_rows if _split_toc_row_parts(r)[1])
+        r_alpha = sum(1 for r in r_rows if any(ch.isalpha() for ch in r.text))
+        if l_hits >= 4 and r_hits >= 4 and r_alpha >= 3:
+            # Identify full-width / standalone Part & Chapter banners that restart the 2 columns below them.
+            banners: list[_VisualRow] = []
+            for r in body_rows:
+                _t, p_lbl = _split_toc_row_parts(r)
+                is_part_or_ch = bool(_PART_OR_CHAPTER_RE.match(r.text))
+                if p_lbl and not is_part_or_ch:
+                    continue
+                if not (r.is_bold or r.size >= median_size * 1.08 or is_part_or_ch):
+                    continue
+                r_cy = (r.y0 + r.y1) * 0.5
+                has_right_twin = any(abs(((rr.y0 + rr.y1) * 0.5) - r_cy) <= 4.0 for rr in r_rows)
+                if (r.x0 < split_x < r.x1) or not has_right_twin:
+                    banners.append(r)
+
+            l_col_x0 = min(r.x0 for r in l_rows)
+            r_col_x0 = min(r.x0 for r in r_rows)
+            r_shift = max(0.0, r_col_x0 - l_col_x0)
+
+            def _in_band(r: _VisualRow, y_lo: float, y_hi: float) -> bool:
+                cy = (r.y0 + r.y1) * 0.5
+                return y_lo <= cy < y_hi
+
+            ordered_rows: list[_VisualRow] = []
+            banner_ys = [b.y0 for b in banners]
+            # Any entries before the first banner
+            first_y = banner_ys[0] if banner_ys else float("inf")
+            for lr in l_rows:
+                if _in_band(lr, 0.0, first_y):
+                    ordered_rows.append(lr)
+            for rr in r_rows:
+                if _in_band(rr, 0.0, first_y):
+                    col_shift_by_id[id(rr)] = r_shift
+                    ordered_rows.append(rr)
+            # Each banner followed by its left column then right column
+            for b_idx, banner in enumerate(banners):
+                ordered_rows.append(banner)
+                y_lo = banner.y1 + 1.0
+                y_hi = banner_ys[b_idx + 1] if b_idx + 1 < len(banner_ys) else float("inf")
+                for lr in l_rows:
+                    if _in_band(lr, y_lo, y_hi):
+                        ordered_rows.append(lr)
+                for rr in r_rows:
+                    if _in_band(rr, y_lo, y_hi):
+                        col_shift_by_id[id(rr)] = r_shift
+                        ordered_rows.append(rr)
+            if ordered_rows:
+                body_rows = ordered_rows
+
+    def _norm_x0(r: _VisualRow) -> float:
+        return r.x0 - col_shift_by_id.get(id(r), 0.0)
+
     links = _extract_goto_links(page)
     resolver = build_page_resolver(doc, book_id)
 
@@ -758,8 +903,8 @@ def extract_toc_from_pdf_page(
                 nxt_lbl
                 and nxt.is_bold == r.is_bold
                 and abs(nxt.size - r.size) <= 1.2
-                and dy < max_dy
-                and nxt.x0 >= r.x0 - 3.0
+                and -2.0 <= dy < max_dy
+                and _norm_x0(nxt) >= _norm_x0(r) - 3.0
                 and not _PART_OR_CHAPTER_RE.match(nxt_title)
             ):
                 comb_title = f"{title} {nxt_title}".strip()
@@ -772,14 +917,14 @@ def extract_toc_from_pdf_page(
         i += 1
 
     # Cluster non-centered x0 indent positions to determine exact hierarchy levels
-    left_xs = [r.x0 for r, _t, _p, _d in merged if r.x0 < pw * 0.42] or [r.x0 for r, _t, _p, _d in merged]
+    left_xs = [_norm_x0(r) for r, _t, _p, _d in merged if _norm_x0(r) < pw * 0.42] or [_norm_x0(r) for r, _t, _p, _d in merged]
     stops = _cluster_indents(left_xs, tol=7.0)
 
     has_larger = any(r.size >= median_size * 1.12 for r, *_ in merged)
     has_explicit_headings = any(
         not p_lbl or _PART_OR_CHAPTER_RE.match(t) for _r, t, p_lbl, _d in merged
     )
-    bold_stop0 = sum(1 for r, *_ in merged if r.is_bold and _indent_level(r.x0, stops) == 0)
+    bold_stop0 = sum(1 for r, *_ in merged if r.is_bold and _indent_level(_norm_x0(r), stops) == 0)
     sparse_bold_chapters = (
         not has_larger
         and not has_explicit_headings
@@ -791,7 +936,7 @@ def extract_toc_from_pdf_page(
     for r, title, page_lbl, link_dest in merged:
         if not title:
             continue
-        base_lvl = _indent_level(r.x0, stops)
+        base_lvl = _indent_level(_norm_x0(r), stops)
         is_heading = (
             r.size >= median_size * 1.12
             or (not page_lbl and bool(_PART_OR_CHAPTER_RE.match(title) or r.is_bold))
@@ -836,11 +981,21 @@ def _parse_index_refs_in_text(
     resolver: PageResolver | None,
 ) -> tuple[str, list[tuple[str, int | None]]]:
     """Split an index entry into (term_text, [(ref_str, pdf_idx), ...])."""
-    # Look for trailing comma-separated page reference tail (e.g. "lists, 33–45, 71")
-    m = _INDEX_REFS_TAIL_RE.search(text)
+    # Support both classic comma-separated ("lists, 33–45, 71") and Packt space/tab-separated ("preparing 168, 169")
+    m_comma = _INDEX_REFS_COMMA_RE.search(text)
+    m_space = _INDEX_REFS_SPACE_RE.search(text)
+    if m_space is not None:
+        prefix = text[: m_space.start()].strip()
+        if not prefix or _INDEX_NON_REF_PREFIX_RE.search(prefix):
+            m_space = None
+    m: re.Match | None
+    if m_comma is not None and m_space is not None:
+        m = m_space if m_space.start() < m_comma.start() else m_comma
+    else:
+        m = m_comma or m_space
     if not m:
-        return text.strip(), []
-    term = text[: m.start()].strip()
+        return _norm_ws(_UNMAPPED_GLYPH_RE.sub(" ", text)), []
+    term = _norm_ws(_UNMAPPED_GLYPH_RE.sub(" ", text[: m.start()]))
     ref_chunk = m.group(1)
     raw_parts = [p.strip() for p in _COMMA_SPLIT_RE.split(ref_chunk) if p.strip()]
     refs: list[tuple[str, int | None]] = []
@@ -920,8 +1075,12 @@ def extract_index_from_pdf_page(
         rows = [r for r in _merge_spans_into_rows(col_spans) if not _is_margin_artifact(r, ph, median_size)]
         if not rows:
             continue
-        # Base left margin of this column (ignore lone letter headers if centered)
-        non_hdr_x = [r.x0 for r in rows if not _INDEX_LETTER_RE.match(r.text.strip())]
+        # Base left margin of this column (ignore lone letter headers and numeric-only rows)
+        non_hdr_x = [
+            r.x0
+            for r in rows
+            if not _INDEX_LETTER_RE.match(r.text.strip()) and any(ch.isalpha() for ch in r.text)
+        ]
         col_x0 = min(non_hdr_x) if non_hdr_x else min(r.x0 for r in rows)
 
         col_raw: list[tuple[str, int, str, pymupdf.Rect]] = []
@@ -941,7 +1100,7 @@ def extract_index_from_pdf_page(
                 is_wrap = (
                     _INDEX_CONTINUATION_START_RE.match(txt) is not None
                     or prev_txt.endswith((",", "–", "-", "—", ";", "see", "also"))
-                    or (dx > 16.0 and prev_lvl == 0 and not _INDEX_LINE_HAS_REFS_RE.search(prev_txt))
+                    or (dx > 20.0 and prev_lvl == 0 and not _INDEX_LINE_HAS_REFS_RE.search(prev_txt))
                 )
                 if is_wrap:
                     sep = "" if prev_txt.endswith(("-", "–", "—")) else " "

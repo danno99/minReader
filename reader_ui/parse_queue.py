@@ -43,6 +43,7 @@ class ParseQueueMixin:
 
     def _cancel_parse_tasks(self) -> None:
         self.pending_pages.clear()
+        self.force_vision_pages.clear()
         for task in list(self.active_workers.values()):
             if not task.done():
                 task.cancel()
@@ -120,6 +121,7 @@ class ParseQueueMixin:
     async def _run_page_worker(self, book: Book, page_idx: int) -> None:
         self._set_llm_busy(1)
         err: BaseException | None = None
+        force_vision = page_idx in self.force_vision_pages
         try:
             await parse_pdf_page_async(
                 book,
@@ -128,6 +130,7 @@ class ParseQueueMixin:
                 target_language=self.state.target_language,
                 llm_model=self.state.llm_model,
                 llm_api_key=self.state.llm_api_key,
+                use_text_layer=self.state.smart_hybrid and not force_vision,
             )
             for mid, item in book.media.items():
                 if mid not in media_store:
@@ -144,6 +147,7 @@ class ParseQueueMixin:
             err = exc
             logger.warning("Page %d parse failed: %s", page_idx + 1, exc)
         finally:
+            self.force_vision_pages.discard(page_idx)
             self._set_llm_busy(-1)
             if self.active_workers.get(page_idx) is asyncio.current_task():
                 self.active_workers.pop(page_idx, None)
@@ -189,10 +193,11 @@ class ParseQueueMixin:
             ui.notify("Original PDF not found for re-parsing.", type="warning")
             return
         book = self.state.book
+        self.force_vision_pages.add(idx)
         book.chapters[idx].is_parsed = False
         await self.render_chapter(idx, preserve_scroll_dom=True)
         if self.state.book is book and 0 <= idx < len(book.chapters) and book.chapters[idx].is_parsed:
-            ui.notify(f"Re-parsed {book.chapters[idx].title}", type="positive")
+            ui.notify(f"Re-parsed {book.chapters[idx].title} (Vision)", type="positive")
 
     def _update_header_status(self, suffix: str = "") -> None:
         total = len(self.state.book.chapters)
