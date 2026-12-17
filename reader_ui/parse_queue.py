@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import heapq
-import json
 import logging
 
 from nicegui import ui
@@ -12,8 +11,8 @@ from nicegui import ui
 from config import LLM_PARALLEL
 from models import Book
 from parser import parse_pdf_page_async
-from routes import media_store
-from storage import has_pdf_source
+from routes import register_media_items
+from storage import cache_write_lock, has_pdf_source
 
 logger = logging.getLogger(__name__)
 
@@ -58,13 +57,17 @@ class ParseQueueMixin:
     async def _preempt_background_pages(self, exclude: int | None = None) -> None:
         """Cancel in-flight speculative pages (no active waiters) and re-queue them so urgent work runs first."""
         cancelled: list[asyncio.Task] = []
-        for p_idx, task in list(self.active_workers.items()):
-            if p_idx != exclude and p_idx not in self.page_waiters and not task.done():
-                task.cancel()
-                self.pending_pages.add(p_idx)
-                cancelled.append(task)
-        if cancelled:
-            await asyncio.gather(*cancelled, return_exceptions=True)
+        self._preempting = True
+        try:
+            for p_idx, task in list(self.active_workers.items()):
+                if p_idx != exclude and p_idx not in self.page_waiters and not task.done():
+                    task.cancel()
+                    self.pending_pages.add(p_idx)
+                    cancelled.append(task)
+            if cancelled:
+                await asyncio.gather(*cancelled, return_exceptions=True)
+        finally:
+            self._preempting = False
 
     async def toggle_parse_pause(self) -> None:
         self.parse_paused = not self.parse_paused
@@ -78,6 +81,8 @@ class ParseQueueMixin:
 
     def _pump_queue(self, book: Book) -> None:
         """Fill free LLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
+        if getattr(self, "_preempting", False):
+            return
         if self.state.book is not book or book.source_format != "pdf" or not has_pdf_source(book):
             return
         while self.lookup_inflight == 0 and len(self.active_workers) < LLM_PARALLEL and self.pending_pages:
@@ -132,20 +137,23 @@ class ParseQueueMixin:
                 llm_api_key=self.state.llm_api_key,
                 use_text_layer=self.state.smart_hybrid and not force_vision,
             )
-            for mid, item in book.media.items():
-                if mid not in media_store:
-                    media_store[mid] = item
+            page_prefix = f"{book.book_id[:12]}-p{page_idx + 1}-"
+            with cache_write_lock:
+                new_media = [(mid, item) for mid, item in book.media.items() if mid.startswith(page_prefix)]
+            if new_media:
+                register_media_items(new_media)
             if self.state.book is book:
                 self._refresh_toc_parsed_state(book, page_idx)
                 if self.state.continuous_scroll and 0 <= page_idx < len(book.chapters):
-                    inner = self._render_chapter_html(book.chapters[page_idx])
-                    self.js(f"window.minReader.updateSectionHtml({page_idx}, {json.dumps(inner)});")
+                    self.js(f"window.minReader.notifyPageParsed({page_idx});")
         except asyncio.CancelledError:
             err = asyncio.CancelledError()
             raise
         except Exception as exc:
             err = exc
             logger.warning("Page %d parse failed: %s", page_idx + 1, exc)
+            if self.state.book is book:
+                self.js(f"window.minReader.notifyPageFailed({page_idx});")
         finally:
             self.force_vision_pages.discard(page_idx)
             self._set_llm_busy(-1)
@@ -169,8 +177,6 @@ class ParseQueueMixin:
         self.page_waiters.setdefault(page_idx, []).append(fut)
         try:
             self._schedule_batch(book, page_idx)
-            if book.chapters[page_idx].is_parsed:
-                return
             await fut
         finally:
             waiters = self.page_waiters.get(page_idx)
@@ -193,10 +199,22 @@ class ParseQueueMixin:
             ui.notify("Original PDF not found for re-parsing.", type="warning")
             return
         book = self.state.book
+        prev_chapter = book.chapters[idx]
+        was_parsed = prev_chapter.is_parsed
         self.force_vision_pages.add(idx)
-        book.chapters[idx].is_parsed = False
-        await self.render_chapter(idx, preserve_scroll_dom=True)
-        if self.state.book is book and 0 <= idx < len(book.chapters) and book.chapters[idx].is_parsed:
+        prev_chapter.is_parsed = False
+        try:
+            await self.render_chapter(idx, preserve_scroll_dom=True)
+        finally:
+            if (
+                self.state.book is book
+                and 0 <= idx < len(book.chapters)
+                and book.chapters[idx] is prev_chapter
+                and not prev_chapter.is_parsed
+                and was_parsed
+            ):
+                prev_chapter.is_parsed = True
+        if self.state.book is book and 0 <= idx < len(book.chapters) and book.chapters[idx].is_parsed and book.chapters[idx] is not prev_chapter:
             ui.notify(f"Re-parsed {book.chapters[idx].title} (Vision)", type="positive")
 
     def _update_header_status(self, suffix: str = "") -> None:

@@ -14,6 +14,7 @@ from config import (
     FONT_PRESETS,
     LANGUAGE_OPTIONS,
     LIGHT_THEMES,
+    PDF_PREVIEW_DPI,
     THEME_OPTIONS,
     font_css,
     save_settings,
@@ -67,7 +68,9 @@ class PanelsMixin:
             f'<img src="{src}" alt="Original PDF page {idx + 1}" class="pdf-preview-img" />'
         )
         if idx + 1 < len(self.state.book.chapters):
-            asyncio.create_task(asyncio.to_thread(render_pdf_page_image, self.state.book.book_id, idx + 1, 150))
+            asyncio.create_task(
+                asyncio.to_thread(render_pdf_page_image, self.state.book.book_id, idx + 1, PDF_PREVIEW_DPI)
+            )
 
     def _set_pdf_preview_open(self, open_state: bool) -> None:
         if open_state and not self._has_source_pdf():
@@ -179,7 +182,7 @@ class PanelsMixin:
 
     async def on_lookup_followup(self, _e=None) -> None:
         q = str(self.lookup_followup_input.value or "").strip()
-        if not q or not self.lookup_card.visible:
+        if not q or not self.lookup_card.visible or self.lookup_inflight > 0:
             return
         self.lookup_followup_input.set_value("")
         ch = self.state.current_chapter
@@ -542,7 +545,10 @@ class PanelsMixin:
 
     async def load_local_fonts(self, silent_only: bool = False) -> None:
         flag = "true" if silent_only else "false"
-        res = await self.client.run_javascript(f"window.minReader.loadLocalFonts({flag});", timeout=15.0)
+        try:
+            res = await self.client.run_javascript(f"window.minReader.loadLocalFonts({flag});", timeout=15.0)
+        except Exception:
+            return
         if not isinstance(res, dict) or not res.get("supported"):
             if not silent_only:
                 ui.notify("Local font discovery requires a Chromium browser (Chrome, Edge, Brave).", type="info")

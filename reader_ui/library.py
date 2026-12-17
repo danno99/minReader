@@ -8,17 +8,16 @@ import logging
 
 from nicegui import ui
 
-from config import DEFAULT_LANGUAGE
 from hardcover import load_hardcover_link, map_hc_page_to_chapter_idx
 from models import Book
 from parser import parse_book_bytes
-from routes import media_store
+from routes import clear_session_book, register_media_items, set_session_book
 from storage import (
     delete_cached_book,
     flush_pending_saves,
     list_cached_books,
     load_annotations,
-    load_cached_book,
+    load_cached_book_or_default,
     load_reading_position,
     save_reading_position,
 )
@@ -224,7 +223,7 @@ class LibraryMixin:
                                 .classes("library-delete-btn")
                                 .tooltip("Remove from cache")
                             )
-                            del_btn.on("click.stop", lambda _ev, b_id=bid, t=title: self.remove_cached_book(b_id, t))
+                            del_btn.on("click.stop", lambda _ev, b_id=bid, t=title: self._confirm_remove_cached_book(b_id, t))
 
                         ui.label(title).classes("library-card-title")
                         if authors:
@@ -242,26 +241,32 @@ class LibraryMixin:
         self.parse_paused = False
         self._maybe_schedule_hc_sync()
         self._cancel_all_work()
-        if self.state.book.book_id:
-            save_reading_position(self.state.book.book_id, self.state.chapter_idx, self.state.sentence_idx)
-        flush_pending_saves()
+        prev_book_id = self.state.book.book_id
+        prev_ch, prev_sent = self.state.chapter_idx, self.state.sentence_idx
+
+        def _flush_prev() -> None:
+            if prev_book_id:
+                save_reading_position(prev_book_id, prev_ch, prev_sent)
+            flush_pending_saves()
+
+        asyncio.create_task(asyncio.to_thread(_flush_prev))
         self.on_close_lookup()
         self.drawer.hide()
         self.in_library = True
         self.last_saved_pos = None
+        self._last_page_jump_sig = None
         self.editing_note_key = None
         self.nav_back.clear()
         self.nav_forward.clear()
+        clear_session_book(self.client.id)
         self.book_annotations = {"bookmarks": [], "highlights": []}
         self.js(
-            "window.minReader.clearScrollObserver();"
+            "window.minReader.clearCanvas();"
             "window.minReader.setProgress(0);"
             "window.minReader.setInLibrary(true);"
         )
         self.state.book = Book(book_id="", title="", source_format="epub")
         self.state.hardcover_book = None
-        media_store.clear()
-        self.canvas_html.set_content("")
         self.search_input.set_value("")
         self._clear_toc_state()
         self._refresh_notes_panel()
@@ -270,7 +275,33 @@ class LibraryMixin:
         self._update_header_status()
         self.book_title_label.set_text("Library")
         self.library_view.set_visibility(True)
-        self.refresh_library_grid()
+        asyncio.create_task(self._refresh_library_grid_async())
+
+    async def _refresh_library_grid_async(self) -> None:
+        self.library_books_cache = await asyncio.to_thread(list_cached_books)
+        if self.in_library:
+            self.refresh_library_grid(reload_disk=False)
+
+    def _confirm_remove_cached_book(self, book_id: str, title: str) -> None:
+        with ui.dialog() as dlg, ui.card().classes("p-5 max-w-sm"):
+            ui.label(f"Remove “{title}”?").classes("text-base font-semibold")
+            ui.label(
+                "This deletes cached pages, bookmarks, highlights, and notes for this book."
+            ).classes("subtle-meta text-sm mt-1")
+            with ui.row().classes("w-full justify-end gap-2 mt-4"):
+                ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps")
+
+                async def _do_delete() -> None:
+                    dlg.close()
+                    await self.remove_cached_book_async(book_id, title)
+
+                ui.button("Remove", on_click=_do_delete).props("unelevated dense no-caps color=negative")
+        dlg.open()
+
+    async def remove_cached_book_async(self, book_id: str, title: str) -> None:
+        await asyncio.to_thread(delete_cached_book, book_id)
+        ui.notify(f"Removed “{title}” from cache", type="info")
+        await self._refresh_library_grid_async()
 
     def remove_cached_book(self, book_id: str, title: str) -> None:
         delete_cached_book(book_id)
@@ -283,8 +314,8 @@ class LibraryMixin:
         self.nav_back.clear()
         self.nav_forward.clear()
         self._cancel_hc_sync_debounce()
-        media_store.clear()
-        media_store.update(book.media)
+        register_media_items(book.media)
+        set_session_book(self.client.id, book)
         self.state.book = book
         self.state.hardcover_book = load_hardcover_link(book.book_id)
         if (
@@ -338,10 +369,7 @@ class LibraryMixin:
         self.book_generation += 1
         my_gen = self.book_generation
         self._cancel_all_work()
-        book = await asyncio.to_thread(
-            lambda: load_cached_book(book_id, self.state.target_language)
-            or load_cached_book(book_id, DEFAULT_LANGUAGE)
-        )
+        book = await asyncio.to_thread(load_cached_book_or_default, book_id, self.state.target_language)
         if my_gen != self.book_generation:
             return
         if book is None or not book.chapters:

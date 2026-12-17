@@ -3,33 +3,79 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from nicegui import app
 
-from config import DEFAULT_LANGUAGE, safe_filename_slug
+from config import DEFAULT_LANGUAGE, PDF_PREVIEW_DPI, chapter_divider_label, safe_filename_slug
 from exporter import export_book_epub, export_book_markdown
 from hardcover import close_hc_client_async
 from llm import close_http_client_async
-from models import MediaItem
+from models import Book, Chapter, MediaItem
 from storage import (
     book_cover_path,
     close_cached_pdf_doc,
     flush_pending_saves,
     is_safe_book_id,
-    load_cached_book,
+    load_cached_book_or_default,
     render_pdf_page_image,
 )
 from tts import TTSEngine
 
 # Shared TTS engine (loads model once, shares LRU cache across requests).
 tts_engine = TTSEngine()
-# In-memory store for extracted PDF/EPUB images served via /api/media/{media_id}.
-media_store: dict[str, MediaItem] = {}
+# Bounded multi-tab-safe in-memory store for extracted PDF/EPUB images served via /api/media/{media_id}.
+media_store: OrderedDict[str, MediaItem] = OrderedDict()
+_MEDIA_STORE_MAX = 512
+# Bounded per-tab active Book registry for fast HTTP chapter hydration (/api/chapters/{session_id}).
+_session_books: OrderedDict[str, Book] = OrderedDict()
+_SESSION_BOOKS_MAX = 32
+
+
+def render_chapter_html(chapter: Chapter) -> str:
+    """Render a chapter's pre-built HTML (or waiting placeholder for unparsed PDF pages)."""
+    label = chapter_divider_label(chapter)
+    if not chapter.is_parsed:
+        return (
+            f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>\n'
+            f'<p class="reader-placeholder">'
+            f"<span>Waiting to parse {html.escape(chapter.title)}...</span>"
+            f"</p>"
+        )
+    return chapter.rendered_html or f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>'
+
+
+def register_media_items(items: dict[str, MediaItem] | list[tuple[str, MediaItem]]) -> None:
+    """Register media items into the bounded LRU media_store without clearing other open tabs."""
+    pairs = items.items() if isinstance(items, dict) else items
+    for mid, item in pairs:
+        media_store[mid] = item
+        media_store.move_to_end(mid)
+    while len(media_store) > _MEDIA_STORE_MAX:
+        media_store.popitem(last=False)
+
+
+def set_session_book(session_id: str, book: Book | None) -> None:
+    """Associate a browser tab session_id with its currently open Book for HTTP chapter streaming."""
+    if not session_id:
+        return
+    if book is None or not book.book_id:
+        _session_books.pop(session_id, None)
+        return
+    _session_books[session_id] = book
+    _session_books.move_to_end(session_id)
+    while len(_session_books) > _SESSION_BOOKS_MAX:
+        _session_books.popitem(last=False)
+
+
+def clear_session_book(session_id: str) -> None:
+    _session_books.pop(session_id, None)
 
 STATIC_DIR = Path(__file__).parent / "static"
 _registered = False
@@ -60,20 +106,86 @@ def register_routes() -> None:
     async def health_check() -> JSONResponse:
         return JSONResponse({"status": "ok", "tts_loaded": tts_engine.is_loaded})
 
+    @app.get("/api/chapters/{session_id}")
+    async def get_session_chapters(session_id: str, indices: str = "") -> JSONResponse:
+        book = _session_books.get(session_id)
+        if book is None:
+            raise HTTPException(status_code=404, detail="Session book not found")
+        _session_books.move_to_end(session_id)
+        total = len(book.chapters)
+        out: dict[str, dict[str, object]] = {}
+        count = 0
+        for tok in indices.split(","):
+            if count >= 32:
+                break
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                idx = int(tok)
+            except ValueError:
+                continue
+            if 0 <= idx < total and str(idx) not in out:
+                ch = book.chapters[idx]
+                out[str(idx)] = {"html": render_chapter_html(ch), "parsed": ch.is_parsed}
+                count += 1
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/audio/{cache_key}")
-    async def get_audio(cache_key: str) -> Response:
+    async def get_audio(cache_key: str, request: Request) -> Response:
         item = tts_engine.get_cached(cache_key)
         if item is None:
             raise HTTPException(status_code=404, detail="Audio chunk not found in cache")
+        data = item.wav_bytes
+        total = len(data)
+        range_hdr = request.headers.get("range")
+        if range_hdr and range_hdr.startswith("bytes="):
+            spec = range_hdr[6:].split(",", 1)[0].strip()
+            start_s, _, end_s = spec.partition("-")
+            try:
+                if start_s == "":
+                    suffix = int(end_s)
+                    if suffix <= 0:
+                        return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
+                    start = max(0, total - suffix)
+                    end = total - 1
+                else:
+                    start = int(start_s)
+                    end = min(int(end_s), total - 1) if end_s else total - 1
+                if start >= total or start < 0 or start > end:
+                    return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
+                return Response(
+                    content=data[start : end + 1],
+                    status_code=206,
+                    media_type="audio/wav",
+                    headers={
+                        "Cache-Control": "public, max-age=3600",
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": f"bytes {start}-{end}/{total}",
+                        "Content-Length": str(end - start + 1),
+                    },
+                )
+            except ValueError:
+                pass
         return Response(
-            content=item.wav_bytes,
+            content=data,
             media_type="audio/wav",
-            headers={"Cache-Control": "public, max-age=3600", "Accept-Ranges": "bytes"},
+            headers={
+                "Cache-Control": "public, max-age=3600",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(total),
+            },
         )
 
     @app.get("/api/media/{media_id}")
     async def get_media(media_id: str) -> Response:
         item = media_store.get(media_id)
+        if item is None:
+            for b in reversed(_session_books.values()):
+                item = b.media.get(media_id)
+                if item is not None:
+                    register_media_items([(media_id, item)])
+                    break
         if item is None:
             raise HTTPException(status_code=404, detail="Media item not found")
         if item.disk_path is not None and item.disk_path.exists():
@@ -90,7 +202,7 @@ def register_routes() -> None:
 
     @app.get("/api/pdf-page/{book_id}/{page_idx}")
     async def get_pdf_page(book_id: str, page_idx: int) -> Response:
-        jpg_bytes = await asyncio.to_thread(render_pdf_page_image, book_id, page_idx, 150)
+        jpg_bytes = await asyncio.to_thread(render_pdf_page_image, book_id, page_idx, PDF_PREVIEW_DPI)
         if jpg_bytes is None:
             raise HTTPException(status_code=404, detail="PDF page preview unavailable")
         return Response(
@@ -119,10 +231,8 @@ def register_routes() -> None:
         fmt_clean = fmt.lower().strip()
         if fmt_clean not in ("md", "epub"):
             raise HTTPException(status_code=400, detail="Unsupported export format")
-        flush_pending_saves()
-        book = await asyncio.to_thread(
-            lambda: load_cached_book(book_id, lang) or load_cached_book(book_id, DEFAULT_LANGUAGE)
-        )
+        await asyncio.to_thread(flush_pending_saves)
+        book = await asyncio.to_thread(load_cached_book_or_default, book_id, lang)
         if book is None or not book.chapters:
             raise HTTPException(status_code=404, detail="Cached book not found")
         ascii_slug = safe_filename_slug(book.title, ascii_only=True)

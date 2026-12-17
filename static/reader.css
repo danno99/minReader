@@ -51,7 +51,7 @@ html[data-theme], body {
   --q-primary: var(--accent) !important;
 }
 
-* {
+html, body, .sidebar-scroll, .pdf-preview-body, .lookup-body, .reader-canvas pre {
   scrollbar-width: thin;
   scrollbar-color: var(--border-subtle) transparent;
 }
@@ -74,8 +74,8 @@ html, body {
   background-color: var(--bg-bar) !important;
   color: var(--text-primary) !important;
   border-bottom: 1px solid var(--border-subtle);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   min-height: 52px;
 }
 
@@ -233,6 +233,7 @@ html, body {
   border-bottom: 1px solid var(--border-subtle);
   content-visibility: auto;
   contain-intrinsic-size: auto 420px;
+  scroll-margin-top: 64px;
 }
 
 .reader-section:last-child {
@@ -316,7 +317,6 @@ html, body {
 
 .reader-canvas p {
   margin-bottom: 1.25em;
-  text-wrap: pretty;
 }
 
 .reader-canvas h1,
@@ -522,7 +522,6 @@ html, body {
   text-indent: -1.15em !important;
 }
 
-.reader-canvas .idx-entry.idx-lvl-0 { padding-left: 1.15em; }
 .reader-canvas .idx-entry.idx-lvl-1 { padding-left: 2.3em; }
 .reader-canvas .idx-entry.idx-lvl-2 { padding-left: 3.4em; }
 
@@ -785,6 +784,16 @@ blockquote:hover > .block-copy-btn,
   color: var(--text-secondary);
 }
 
+.reader-canvas .table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 1.2em 0;
+}
+
+.reader-canvas .table-wrap table {
+  margin: 0;
+}
+
 .reader-canvas table {
   width: 100%;
   border-collapse: collapse;
@@ -795,13 +804,23 @@ blockquote:hover > .block-copy-btn,
 .reader-canvas th,
 .reader-canvas td {
   border: 1px solid var(--border-subtle);
-  padding: 0.45rem 0.65rem;
+  padding: 0.42rem 0.6rem;
   text-align: left;
 }
 
 .reader-canvas th {
   background-color: var(--bg-pill);
   font-weight: 650;
+}
+
+.reader-canvas th[colspan] {
+  text-align: center;
+}
+
+.reader-canvas tr.table-subheader td {
+  background-color: var(--bg-pill);
+  font-weight: 600;
+  font-style: italic;
 }
 
 .reader-canvas tbody tr:nth-child(even) {
@@ -814,7 +833,6 @@ blockquote:hover > .block-copy-btn,
   margin: 0 -0.04em;
   border-radius: 5px;
   cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease, box-shadow 100ms ease;
 }
 
 .reader-canvas .w:hover {
@@ -849,8 +867,10 @@ blockquote:hover > .block-copy-btn,
   border: 1px solid var(--border-subtle);
   border-radius: 999px;
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.24), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  will-change: transform;
+  contain: layout style;
   padding: 0.35rem 0.55rem 0.35rem 0.45rem;
   display: flex;
   align-items: center;
@@ -1447,8 +1467,7 @@ body.is-resizing-sidebar * {
   max-width: 94cqi !important;
 }
 
-.reader-canvas.two-column > .reader-section,
-.reader-canvas.two-column:not(:has(> .reader-section)) {
+.reader-canvas.two-column > .reader-section {
   columns: 2 34ch;
   column-gap: clamp(2rem, 5cqi, 5rem);
   column-rule: 1px solid var(--border-subtle);
@@ -1461,6 +1480,7 @@ body.is-resizing-sidebar * {
 .reader-canvas.two-column pre,
 .reader-canvas.two-column figure,
 .reader-canvas.two-column blockquote,
+.reader-canvas.two-column .table-wrap,
 .reader-canvas.two-column table {
   break-inside: avoid;
   page-break-inside: avoid;

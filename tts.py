@@ -155,7 +155,7 @@ class TTSEngine:
             os.environ["HF_TOKEN"] = tok
         else:
             os.environ.pop("HF_TOKEN", None)
-        with self._load_lock:
+        with self._synth_lock, self._load_lock:
             self._model = None
             self._voice_states.clear()
 
@@ -182,7 +182,7 @@ class TTSEngine:
         return list(found.keys())
 
     def get_voices(self) -> list[str]:
-        self.load()
+        """Return available built-in + custom voice names immediately without blocking on model load."""
         custom = self._scan_custom_voices()
         merged = list(BUILTIN_VOICES)
         for name in custom:
@@ -192,18 +192,21 @@ class TTSEngine:
 
     def _get_voice_state(self, model: TTSModel, voice: str) -> Any:
         name = voice or DEFAULT_VOICE
-        if name not in self._voice_states:
-            if name not in _BUILTIN_VOICE_SET and name not in self._custom_voice_paths:
-                self._scan_custom_voices()
-            if name in self._custom_voice_paths:
-                prompt_arg = str(self._custom_voice_paths[name])
-            elif name in _BUILTIN_VOICE_SET:
-                prompt_arg = name
-            else:
-                prompt_arg = DEFAULT_VOICE
+        if name not in _BUILTIN_VOICE_SET and name not in self._custom_voice_paths:
+            self._scan_custom_voices()
+        if name in self._custom_voice_paths:
+            cache_key = name
+            prompt_arg = str(self._custom_voice_paths[name])
+        elif name in _BUILTIN_VOICE_SET:
+            cache_key = name
+            prompt_arg = name
+        else:
+            cache_key = DEFAULT_VOICE
+            prompt_arg = DEFAULT_VOICE
+        if cache_key not in self._voice_states:
             logger.info("Loading Pocket TTS voice state: %s", prompt_arg)
-            self._voice_states[name] = model.get_state_for_audio_prompt(prompt_arg)
-        return self._voice_states[name]
+            self._voice_states[cache_key] = model.get_state_for_audio_prompt(prompt_arg)
+        return self._voice_states[cache_key]
 
     def get_cached(self, cache_key: str) -> SynthesizedSentence | None:
         with self._cache_lock:
@@ -291,7 +294,7 @@ class TTSEngine:
                 audio = model.generate_audio(v_state, spoken_text)
                 if hasattr(audio, "detach"):
                     audio = audio.detach().cpu().numpy()
-                samples = np.asarray(audio, dtype=np.float32).squeeze()
+                samples = np.atleast_1d(np.asarray(audio, dtype=np.float32).squeeze())
                 if samples.ndim > 1:
                     samples = samples[0]
 
@@ -377,7 +380,11 @@ class TTSEngine:
                 with self._cache_lock:
                     self._in_flight.discard(key)
 
-        self._executor.submit(_worker)
+        try:
+            self._executor.submit(_worker)
+        except RuntimeError:
+            with self._cache_lock:
+                self._in_flight.discard(key)
 
     def shutdown(self) -> None:
         """Stop the TTS worker thread cleanly on application shutdown."""

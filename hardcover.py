@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from models import CACHE_BOOKS_DIR
+from models import CACHE_BOOKS_DIR, atomic_write_json
 
 logger = logging.getLogger(__name__)
 
@@ -118,11 +118,7 @@ def load_hardcover_link(book_sha: str) -> HardcoverBook | None:
 def save_hardcover_link(book_sha: str, hc_book: HardcoverBook) -> None:
     if not book_sha:
         return
-    path = _link_path(book_sha)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(hc_book.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_json(_link_path(book_sha), hc_book.to_dict(), indent=2)
 
 
 def delete_hardcover_link(book_sha: str) -> None:
@@ -319,10 +315,14 @@ async def sync_progress_async(
             {"bookId": hc_book.book_id, "statusId": target_status, "editionId": hc_book.edition_id},
             "insert_user_book",
         )
-        if ub_res.get("id"):
-            hc_book.user_book_id = int(ub_res["id"])
+        inserted_id = int(ub_res["id"]) if ub_res.get("id") else None
+        if inserted_id is not None:
+            hc_book.user_book_id = inserted_id
         hc_book.status_id = target_status
         hc_book = await fetch_user_book_state_async(token, hc_book)
+        if hc_book.user_book_id is None and inserted_id is not None:
+            hc_book.user_book_id = inserted_id
+            hc_book.status_id = target_status
     elif hc_book.status_id != target_status:
         upd_ub = """
         mutation UpdateUserBook($id: Int!, $statusId: Int!) {

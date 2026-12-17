@@ -15,10 +15,165 @@
     pendingMetaHandler: null,
     lastReportedChapter: null,
     sections: null,
+    sessionId: '',
+    mode: 'none',
+    singlePageIdx: null,
+    mountGen: 0,
+    navGen: 0,
+    audioGen: 0,
+    pendingMountPromise: null,
     requestedChapters: new Set(),
+    hydratedSet: new Set(),
+    inflightHydrate: new Map(),
+    chapterSeq: new Map(),
     suppressObserverUntil: 0,
     highlights: [],
   };
+
+  const HYDRATE_BACK = 8;
+  const HYDRATE_AHEAD = 10;
+  const EVICT_RADIUS = 20;
+
+  function getCanvas() {
+    return document.querySelector('.reader-canvas');
+  }
+
+  function applyPlaybackRate(audio, playbackRate) {
+    const rate = Math.max(0.5, Math.min(3.0, Number(playbackRate) || 1.0));
+    audio.preservesPitch = true;
+    audio.playbackRate = rate;
+  }
+
+  function clearPendingMeta(audio) {
+    if (audio && state.pendingMetaHandler) {
+      audio.removeEventListener('loadedmetadata', state.pendingMetaHandler);
+      state.pendingMetaHandler = null;
+    }
+  }
+
+  function evictFarSections(centerIdx) {
+    if (!state.sections || state.sections.length <= 40 || state.hydratedSet.size <= 32) return;
+    // Batched read pass first to avoid interleaved read/write layout thrashing.
+    const toEvict = [];
+    state.hydratedSet.forEach((idx) => {
+      if (Math.abs(idx - centerIdx) <= EVICT_RADIUS) return;
+      if (idx === state.playingChapterIdx || idx === state.activeChapterIdx) return;
+      const sec = state.sections[idx];
+      if (!sec || !sec.isConnected) {
+        state.hydratedSet.delete(idx);
+        return;
+      }
+      if (state.activeWordEl && sec.contains(state.activeWordEl)) return;
+      const rect = sec.getBoundingClientRect();
+      toEvict.push({ idx, sec, height: Math.round(rect.height) });
+    });
+    for (let i = 0; i < toEvict.length; i++) {
+      const { idx, sec, height } = toEvict[i];
+      sec.style.minHeight = Math.max(40, height || 420) + 'px';
+      sec.innerHTML = '';
+      sec.dataset.hydrated = '0';
+      state.hydratedSet.delete(idx);
+    }
+  }
+
+  function fetchAndHydrate(indices, centerIdx, force) {
+    if (!state.sessionId || !indices.length) return Promise.resolve();
+    const gen = state.mountGen;
+    const toFetch = [];
+    const reqSeqs = new Map();
+    const waitPromises = [];
+    for (let i = 0; i < indices.length; i++) {
+      const idx = indices[i];
+      if (!force) {
+        if (state.hydratedSet.has(idx)) continue;
+        const existing = state.inflightHydrate.get(idx);
+        if (existing) {
+          waitPromises.push(existing);
+          continue;
+        }
+      }
+      const nextSeq = (state.chapterSeq.get(idx) || 0) + 1;
+      state.chapterSeq.set(idx, nextSeq);
+      reqSeqs.set(idx, nextSeq);
+      toFetch.push(idx);
+    }
+    if (!toFetch.length) {
+      return waitPromises.length ? Promise.all(waitPromises) : Promise.resolve();
+    }
+    const fetchPromise = (async () => {
+      try {
+        const url = '/api/chapters/' + encodeURIComponent(state.sessionId) + '?indices=' + toFetch.join(',');
+        const resp = await fetch(url, { cache: 'no-store' });
+        if (!resp.ok || gen !== state.mountGen) return;
+        const data = await resp.json();
+        if (gen !== state.mountGen) return;
+        const keys = Object.keys(data);
+        let scrollDelta = 0;
+        for (let i = 0; i < keys.length; i++) {
+          const idx = parseInt(keys[i], 10);
+          // Ignore stale responses if a newer force-refresh for this chapter superseded us.
+          if (state.chapterSeq.get(idx) !== reqSeqs.get(idx)) continue;
+          const entry = data[keys[i]];
+          const el = document.getElementById('chapter-' + idx);
+          if (el && entry && typeof entry.html === 'string') {
+            const beforeRect = el.getBoundingClientRect();
+            const isAboveViewport = beforeRect.bottom < 0;
+            if (state.activeWordEl && el.contains(state.activeWordEl)) {
+              state.activeWordEl = null;
+              state.activeChapterIdx = null;
+              state.activeWordId = null;
+            }
+            el.innerHTML = entry.html;
+            el.dataset.parsed = entry.parsed ? '1' : '0';
+            el.dataset.hydrated = '1';
+            el.style.minHeight = '';
+            state.hydratedSet.add(idx);
+            enhanceContent(el, idx);
+            if (isAboveViewport) {
+              const afterH = el.getBoundingClientRect().height;
+              scrollDelta += (afterH - beforeRect.height);
+            }
+          }
+        }
+        if (Math.abs(scrollDelta) > 1 && performance.now() >= state.suppressObserverUntil) {
+          window.scrollBy(0, scrollDelta);
+        }
+        if (typeof centerIdx === 'number') evictFarSections(centerIdx);
+      } catch (e) {
+      } finally {
+        if (gen === state.mountGen) {
+          for (let i = 0; i < toFetch.length; i++) {
+            if (state.inflightHydrate.get(toFetch[i]) === fetchPromise) {
+              state.inflightHydrate.delete(toFetch[i]);
+            }
+          }
+        }
+      }
+    })();
+    for (let i = 0; i < toFetch.length; i++) {
+      state.inflightHydrate.set(toFetch[i], fetchPromise);
+    }
+    waitPromises.push(fetchPromise);
+    return waitPromises.length === 1 ? fetchPromise : Promise.all(waitPromises);
+  }
+
+  function hydrateWindowAround(centerIdx, back, ahead) {
+    if (!state.sections || !state.sections.length) return Promise.resolve();
+    const lo = Math.max(0, centerIdx - back);
+    const hi = Math.min(state.sections.length - 1, centerIdx + ahead);
+    const list = [];
+    for (let i = lo; i <= hi; i++) list.push(i);
+    return fetchAndHydrate(list, centerIdx, false);
+  }
+
+  async function ensureChapterReady(chapterIdx, back, ahead) {
+    if (state.pendingMountPromise) {
+      try { await state.pendingMountPromise; } catch (e) {}
+    }
+    if (state.mode === 'continuous' && state.sections && chapterIdx >= 0 && chapterIdx < state.sections.length) {
+      await hydrateWindowAround(chapterIdx, back, ahead);
+    }
+  }
 
   function getAudio() {
     return document.getElementById('reader-audio');
@@ -29,29 +184,41 @@
   }
 
   function setHighlight(chapterIdx, wordId, shouldScroll) {
-    if (chapterIdx === state.activeChapterIdx && wordId === state.activeWordId) return;
+    if (
+      chapterIdx === state.activeChapterIdx &&
+      wordId === state.activeWordId &&
+      (chapterIdx === null || (state.activeWordEl && state.activeWordEl.isConnected))
+    ) {
+      return;
+    }
     if (state.activeWordEl) {
       state.activeWordEl.classList.remove('active-word');
       state.activeWordEl = null;
     }
+    if (chapterIdx === null || wordId === null) {
+      state.activeChapterIdx = null;
+      state.activeWordId = null;
+      return;
+    }
+    const el = document.getElementById('w' + chapterIdx + '-' + wordId);
+    if (!el) {
+      state.activeChapterIdx = null;
+      state.activeWordId = null;
+      return;
+    }
     state.activeChapterIdx = chapterIdx;
     state.activeWordId = wordId;
-    if (chapterIdx !== null && wordId !== null) {
-      const el = document.getElementById('w' + chapterIdx + '-' + wordId);
-      if (el) {
-        state.activeWordEl = el;
-        el.classList.add('active-word');
-        if (shouldScroll) {
-          const rect = el.getBoundingClientRect();
-          const vh = window.innerHeight || document.documentElement.clientHeight;
-          const topMargin = 110;
-          const bottomMargin = 150;
-          const now = performance.now();
-          if ((rect.top < topMargin || rect.bottom > vh - bottomMargin) && (now - state.lastScrollTime > 250)) {
-            state.lastScrollTime = now;
-            el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-          }
-        }
+    state.activeWordEl = el;
+    el.classList.add('active-word');
+    if (shouldScroll) {
+      const rect = el.getBoundingClientRect();
+      const vh = window.innerHeight || document.documentElement.clientHeight;
+      const topMargin = 110;
+      const bottomMargin = 150;
+      const now = performance.now();
+      if ((rect.top < topMargin || rect.bottom > vh - bottomMargin) && (now - state.lastScrollTime > 250)) {
+        state.lastScrollTime = now;
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
       }
     }
   }
@@ -105,29 +272,32 @@
   }
 
   window.minReader = {
-    loadAndPlay(url, timings, startSec, chapterIdx, wordId, autoPlay, playbackRate) {
+    loadAndPlay(url, timings, startSec, chapterIdx, wordId, autoPlay, playbackRate, gen) {
       const audio = getAudio();
       if (!audio) return;
       state.timings = timings || [];
       state.playingChapterIdx = chapterIdx;
-      setHighlight(chapterIdx, wordId, true);
+      if (typeof gen === 'number') state.audioGen = gen;
+      const myAudioGen = state.audioGen;
 
-      const rate = Math.max(0.5, Math.min(3.0, Number(playbackRate) || 1.0));
+      ensureChapterReady(chapterIdx, 3, 5).then(() => {
+        if (state.audioGen === myAudioGen) setHighlight(chapterIdx, wordId, true);
+      });
+
       const startPlayback = () => {
+        if (state.audioGen !== myAudioGen) return;
         try {
-          audio.preservesPitch = true;
-          audio.playbackRate = rate;
+          applyPlaybackRate(audio, playbackRate);
           audio.currentTime = Math.max(0, startSec || 0);
         } catch (e) {}
         if (autoPlay) {
-          audio.play().catch(() => {});
+          audio.play().catch(() => {
+            if (state.audioGen === myAudioGen) emit('audio-error', { gen: myAudioGen });
+          });
         }
       };
 
-      if (state.pendingMetaHandler) {
-        audio.removeEventListener('loadedmetadata', state.pendingMetaHandler);
-        state.pendingMetaHandler = null;
-      }
+      clearPendingMeta(audio);
       if (audio.dataset.srcUrl === url && audio.readyState >= 1) {
         startPlayback();
       } else {
@@ -147,10 +317,8 @@
     setPlaybackRate(playbackRate) {
       const audio = getAudio();
       if (!audio) return;
-      const rate = Math.max(0.5, Math.min(3.0, Number(playbackRate) || 1.0));
       try {
-        audio.preservesPitch = true;
-        audio.playbackRate = rate;
+        applyPlaybackRate(audio, playbackRate);
       } catch (e) {}
     },
 
@@ -158,30 +326,41 @@
       const audio = getAudio();
       if (!audio) return;
       state.playingChapterIdx = chapterIdx;
-      setHighlight(chapterIdx, wordId, true);
+      const myAudioGen = state.audioGen;
+      ensureChapterReady(chapterIdx, 3, 5).then(() => {
+        if (state.audioGen === myAudioGen) setHighlight(chapterIdx, wordId, true);
+      });
       try {
         audio.currentTime = Math.max(0, startSec || 0);
       } catch (e) {}
       if (autoPlay && audio.paused) {
-        audio.play().catch(() => {});
+        audio.play().catch(() => {
+          if (state.audioGen === myAudioGen) emit('audio-error', { gen: myAudioGen });
+        });
       }
     },
 
     play() {
       const audio = getAudio();
       if (audio && audio.src) {
-        audio.play().catch(() => {});
+        const myAudioGen = state.audioGen;
+        audio.play().catch(() => {
+          if (state.audioGen === myAudioGen) emit('audio-error', { gen: myAudioGen });
+        });
       }
     },
 
     pause() {
       const audio = getAudio();
+      clearPendingMeta(audio);
       if (audio) audio.pause();
     },
 
     stop() {
       stopSyncLoop();
+      state.audioGen += 1;
       const audio = getAudio();
+      clearPendingMeta(audio);
       if (audio) {
         audio.pause();
         audio.removeAttribute('src');
@@ -191,16 +370,26 @@
       setHighlight(null, null, false);
     },
 
-    highlightOnly(chapterIdx, wordId) {
+    async highlightOnly(chapterIdx, wordId, gen) {
       state.playingChapterIdx = chapterIdx;
-      setHighlight(chapterIdx, wordId, true);
+      if (typeof gen === 'number') state.audioGen = gen;
+      const myAudioGen = state.audioGen;
+      await ensureChapterReady(chapterIdx, 3, 5);
+      if (state.audioGen === myAudioGen) setHighlight(chapterIdx, wordId, true);
     },
 
-    jumpToWord(chapterIdx, wordId) {
-      state.suppressObserverUntil = performance.now() + 700;
+    async jumpToWord(chapterIdx, wordId) {
+      state.navGen += 1;
+      const myNavGen = state.navGen;
+      state.suppressObserverUntil = performance.now() + 900;
       state.requestedChapters.clear();
       state.playingChapterIdx = chapterIdx;
+      state.lastReportedChapter = chapterIdx;
+      await ensureChapterReady(chapterIdx, 3, 5);
+      if (state.navGen !== myNavGen) return;
+      state.suppressObserverUntil = performance.now() + 500;
       const apply = () => {
+        if (state.navGen !== myNavGen) return;
         const el = document.getElementById('w' + chapterIdx + '-' + wordId);
         if (el) {
           setHighlight(chapterIdx, wordId, false);
@@ -217,25 +406,161 @@
       return { chapter_idx: state.activeChapterIdx, word_id: state.activeWordId };
     },
 
-    scrollToChapter(chapterIdx, instant) {
+    async scrollToChapter(chapterIdx, instant) {
+      state.navGen += 1;
+      const myNavGen = state.navGen;
+      if (instant) {
+        state.suppressObserverUntil = performance.now() + 900;
+        state.requestedChapters.clear();
+        state.lastReportedChapter = chapterIdx;
+      }
+      await ensureChapterReady(chapterIdx, 2, 4);
+      if (state.navGen !== myNavGen) return;
       const el = document.getElementById('chapter-' + chapterIdx);
       if (el) {
-        if (instant) {
-          state.suppressObserverUntil = performance.now() + 500;
-          state.requestedChapters.clear();
-        }
+        if (instant) state.suppressObserverUntil = performance.now() + 450;
         el.scrollIntoView({ block: 'start', behavior: instant ? 'auto' : 'smooth' });
+      }
+      // Expand buffer lazily after landing so jump feels instantaneous.
+      hydrateWindowAround(chapterIdx, HYDRATE_BACK, HYDRATE_AHEAD);
+    },
+
+    mountContinuous(sessionId, totalChapters, targetIdx, parsedBits) {
+      const canvas = getCanvas();
+      if (!canvas) return;
+      state.mountGen += 1;
+      state.navGen += 1;
+      const gen = state.mountGen;
+      state.sessionId = sessionId;
+      state.mode = 'continuous';
+      state.singlePageIdx = null;
+      state.playingChapterIdx = targetIdx;
+      state.requestedChapters.clear();
+      state.hydratedSet.clear();
+      state.inflightHydrate.clear();
+      state.chapterSeq.clear();
+      state.lastReportedChapter = targetIdx;
+      state.suppressObserverUntil = performance.now() + 1200;
+
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < totalChapters; i++) {
+        const sec = document.createElement('section');
+        sec.id = 'chapter-' + i;
+        sec.dataset.chapter = String(i);
+        sec.dataset.parsed = (parsedBits && parsedBits.charAt(i) === '1') ? '1' : '0';
+        sec.dataset.hydrated = '0';
+        sec.className = 'reader-section';
+        sec.style.minHeight = '420px';
+        frag.appendChild(sec);
+      }
+      canvas.replaceChildren(frag);
+      state.sections = canvas.querySelectorAll('.reader-section');
+      attachContentObservers();
+
+      // Phase 1: hydrate only the immediate viewport [targetIdx-1 .. targetIdx+2] for instant paint,
+      // then scroll to targetIdx and lazily fill the surrounding buffer.
+      const p = hydrateWindowAround(targetIdx, 1, 2).then(() => {
+        if (gen !== state.mountGen) return;
+        state.suppressObserverUntil = performance.now() + 500;
+        if (targetIdx > 0) {
+          const sec = document.getElementById('chapter-' + targetIdx);
+          if (sec) sec.scrollIntoView({ block: 'start', behavior: 'auto' });
+        } else {
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        }
+        setTimeout(() => {
+          if (gen === state.mountGen) hydrateWindowAround(targetIdx, HYDRATE_BACK, HYDRATE_AHEAD);
+        }, 60);
+      });
+      state.pendingMountPromise = p;
+    },
+
+    mountSinglePage(sessionId, chapterIdx) {
+      const canvas = getCanvas();
+      if (!canvas) return;
+      state.mountGen += 1;
+      const gen = state.mountGen;
+      state.sessionId = sessionId;
+      state.mode = 'page';
+      state.singlePageIdx = chapterIdx;
+      state.playingChapterIdx = chapterIdx;
+      state.sections = null;
+      state.requestedChapters.clear();
+      state.hydratedSet.clear();
+      state.inflightHydrate.clear();
+      state.chapterSeq.clear();
+      state.lastReportedChapter = chapterIdx;
+
+      const p = (async () => {
+        try {
+          const url = '/api/chapters/' + encodeURIComponent(sessionId) + '?indices=' + chapterIdx;
+          const resp = await fetch(url, { cache: 'no-store' });
+          if (!resp.ok || gen !== state.mountGen) return;
+          const data = await resp.json();
+          if (gen !== state.mountGen) return;
+          const entry = data[String(chapterIdx)];
+          if (entry && typeof entry.html === 'string') {
+            const sec = document.createElement('section');
+            sec.id = 'chapter-' + chapterIdx;
+            sec.dataset.chapter = String(chapterIdx);
+            sec.dataset.parsed = entry.parsed ? '1' : '0';
+            sec.dataset.hydrated = '1';
+            sec.className = 'reader-section';
+            sec.innerHTML = entry.html;
+            canvas.replaceChildren(sec);
+            enhanceContent(sec, chapterIdx);
+            window.scrollTo({ top: 0, behavior: 'auto' });
+          }
+        } catch (e) {}
+      })();
+      state.pendingMountPromise = p;
+    },
+
+    setCanvasHtml(htmlStr) {
+      const canvas = getCanvas();
+      if (!canvas) return;
+      state.mountGen += 1;
+      state.pendingMountPromise = null;
+      canvas.innerHTML = htmlStr || '';
+      enhanceContent(canvas, null);
+    },
+
+    clearCanvas() {
+      state.mountGen += 1;
+      state.navGen += 1;
+      state.pendingMountPromise = null;
+      state.sessionId = '';
+      state.mode = 'none';
+      state.singlePageIdx = null;
+      state.sections = null;
+      state.highlights = [];
+      state.requestedChapters.clear();
+      state.hydratedSet.clear();
+      state.inflightHydrate.clear();
+      state.chapterSeq.clear();
+      state.lastReportedChapter = null;
+      setHighlight(null, null, false);
+      const canvas = getCanvas();
+      if (canvas) canvas.innerHTML = '';
+    },
+
+    notifyPageParsed(chapterIdx) {
+      state.requestedChapters.delete(chapterIdx);
+      if (state.mode !== 'continuous' || !state.sections) return;
+      const sec = state.sections[chapterIdx];
+      if (!sec) return;
+      sec.dataset.parsed = '1';
+      const center = state.lastReportedChapter !== null ? state.lastReportedChapter : (state.playingChapterIdx || 0);
+      if (
+        state.hydratedSet.has(chapterIdx) ||
+        state.inflightHydrate.has(chapterIdx) ||
+        Math.abs(chapterIdx - center) <= HYDRATE_AHEAD + 2
+      ) {
+        fetchAndHydrate([chapterIdx], null, true);
       }
     },
 
-    updateSectionHtml(chapterIdx, innerHtml) {
-      const el = document.getElementById('chapter-' + chapterIdx);
-      if (el) {
-        el.innerHTML = innerHtml;
-        el.dataset.parsed = '1';
-        enhanceContent(el);
-        paintHighlightsIn(el, chapterIdx);
-      }
+    notifyPageFailed(chapterIdx) {
       state.requestedChapters.delete(chapterIdx);
     },
 
@@ -288,13 +613,8 @@
     checkVisibleUnparsed() {
       if (performance.now() < state.suppressObserverUntil) return;
       if (!state.sections || !state.sections.length) return;
-      if (!state.sections[0].isConnected) {
-        state.sections = document.querySelectorAll('.reader-section');
-        if (!state.sections.length) return;
-      }
       const sections = state.sections;
       const n = sections.length;
-      if (!n) return;
 
       const vh = window.innerHeight || document.documentElement.clientHeight;
       const margin = 900;
@@ -346,6 +666,8 @@
         state.lastReportedChapter = activeIdx;
         emit('chapter-active', { chapter_idx: activeIdx });
       }
+      hydrateWindowAround(lo, HYDRATE_BACK, HYDRATE_AHEAD);
+      evictFarSections(lo);
       if (bestUnparsedIdx !== null) {
         state.requestedChapters.add(bestUnparsedIdx);
         emit('chapter-visible', { chapter_idx: bestUnparsedIdx });
@@ -368,22 +690,17 @@
       else run();
     },
 
-    initScrollObserver() {
-      state.requestedChapters.clear();
-      state.lastReportedChapter = null;
-      state.sections = document.querySelectorAll('.reader-section');
-      attachContentObservers();
-    },
-
     clearScrollObserver() {
       state.sections = null;
       state.requestedChapters.clear();
+      state.hydratedSet.clear();
+      state.inflightHydrate.clear();
+      state.chapterSeq.clear();
       state.lastReportedChapter = null;
     },
 
     applyTheme(theme) {
       document.documentElement.setAttribute('data-theme', theme);
-      attachContentObservers();
     },
 
     applyTypography(fontCss, fontSizePx, maxWidth, lineHeight, textAlign, paraStyle, twoColumn) {
@@ -463,6 +780,7 @@
   let lastScrollCheck = 0;
   window.addEventListener('scroll', function() {
     hideExplainBtn();
+    if (state.inLibrary || !state.sections || !state.sections.length) return;
     const now = performance.now();
     if (now - lastScrollCheck >= 150) {
       lastScrollCheck = now;
@@ -589,7 +907,7 @@
   let pendingLookup = null;
 
   function hideExplainBtn() {
-    if (explainBtn) explainBtn.style.display = 'none';
+    if (explainBtn && explainBtn.style.display !== 'none') explainBtn.style.display = 'none';
     pendingLookup = null;
   }
 
@@ -668,7 +986,7 @@
   }
 
   document.addEventListener('mouseup', function(e) {
-    if (e.detail >= 2) return;
+    if (e.detail === 2) return;
     if (explainBtn && explainBtn.contains(e.target)) return;
     setTimeout(function() {
       const sel = window.getSelection();
@@ -820,18 +1138,15 @@
       if (word) emit('lookup-request', { text: word, context: getBlockContext(target) });
       return;
     }
-    const idStr = target.id || '';
-    const dash = idStr.indexOf('-');
-    const chIdx = (idStr.charAt(0) === 'w' && dash > 1) ? parseInt(idStr.slice(1, dash), 10) : NaN;
-    const wordId = dash >= 0 ? parseInt(idStr.slice(dash + 1), 10) : NaN;
-    if (!Number.isNaN(chIdx) && !Number.isNaN(wordId)) {
+    const parsed = parseWordSpanId(target);
+    if (parsed) {
       cancelPendingWordClick();
       wordClickTimer = setTimeout(function() {
         wordClickTimer = null;
         const activeSel = window.getSelection ? window.getSelection().toString().trim() : '';
         if (activeSel) return;
-        emit('word-click', { chapter_idx: chIdx, word_id: wordId });
-      }, 300);
+        emit('word-click', { chapter_idx: parsed.ch, word_id: parsed.wid });
+      }, 180);
     }
   });
 
@@ -933,7 +1248,7 @@
     } catch (e) {}
   }
 
-  function enhanceContent(root) {
+  function enhanceContent(root, onlyChapterIdx = null) {
     if (!root || !root.querySelectorAll) return;
     const codes = root.querySelectorAll('pre > code:not([data-hl="1"])');
     for (let i = 0; i < codes.length; i++) {
@@ -943,48 +1258,29 @@
     for (let i = 0; i < copyTargets.length; i++) {
       attachCopyButton(copyTargets[i]);
     }
-    if (root.matches && root.matches('pre:not([data-copy="1"]), blockquote:not([data-copy="1"])')) {
-      attachCopyButton(root);
-    }
     if (root.closest && root.closest('.reader-canvas')) {
-      paintHighlightsIn(root, null);
+      paintHighlightsIn(root, onlyChapterIdx);
     }
     renderMathIn(root);
   }
 
   function attachContentObservers() {
-    const targets = document.querySelectorAll('.reader-canvas, .lookup-body');
+    // Only observe the small .lookup-body card; .reader-canvas is enhanced explicitly on HTTP hydration.
+    const targets = document.querySelectorAll('.lookup-body');
     targets.forEach((el) => {
       if (el.dataset.obsAttached) return;
       el.dataset.obsAttached = '1';
       enhanceContent(el);
-      const pendingRoots = new Set();
       let rafPending = false;
-      const obs = new MutationObserver((mutations) => {
-        if (el.classList.contains('lookup-body')) {
-          el.dataset.katex = '0';
-          pendingRoots.add(el);
-        } else {
-          for (let i = 0; i < mutations.length; i++) {
-            const added = mutations[i].addedNodes;
-            for (let j = 0; j < added.length; j++) {
-              const node = added[j];
-              if (node.nodeType === 1) pendingRoots.add(node);
-            }
-          }
-          if (!pendingRoots.size) return;
-        }
+      const obs = new MutationObserver(() => {
+        el.dataset.katex = '0';
         if (rafPending) return;
         rafPending = true;
         requestAnimationFrame(() => {
           rafPending = false;
-          const roots = Array.from(pendingRoots);
-          pendingRoots.clear();
           obs.disconnect();
           try {
-            for (let i = 0; i < roots.length; i++) {
-              if (roots[i].isConnected) enhanceContent(roots[i]);
-            }
+            if (el.isConnected) enhanceContent(el);
           } finally {
             obs.observe(el, { childList: true, subtree: true });
           }
@@ -1011,7 +1307,11 @@
     audio.addEventListener('pause', stopSyncLoop);
     audio.addEventListener('ended', function() {
       stopSyncLoop();
-      emit('audio-ended', {});
+      emit('audio-ended', { gen: state.audioGen });
+    });
+    audio.addEventListener('error', function() {
+      stopSyncLoop();
+      if (audio.src) emit('audio-error', { gen: state.audioGen });
     });
   }
 
@@ -1054,7 +1354,8 @@
       if (e.key === '?') { e.preventDefault(); emit('toggle-shortcuts', {}); return; }
       if (k === '/') { e.preventDefault(); emit('open-search', {}); return; }
     }
-    if (e.code === 'Space') {
+    const noMods = !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (noMods && e.code === 'Space') {
       e.preventDefault();
       emit('reader-key', { action: 'toggle' });
     } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'ArrowLeft') {
@@ -1063,16 +1364,16 @@
     } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'ArrowRight') {
       e.preventDefault();
       emit('reader-key', { action: 'nav-forward' });
-    } else if (e.code === 'ArrowRight') {
+    } else if (noMods && e.code === 'ArrowRight') {
       e.preventDefault();
       emit('reader-key', { action: e.shiftKey ? 'next-sentence' : 'next-word' });
-    } else if (e.code === 'ArrowLeft') {
+    } else if (noMods && e.code === 'ArrowLeft') {
       e.preventDefault();
       emit('reader-key', { action: e.shiftKey ? 'prev-sentence' : 'prev-word' });
-    } else if (e.key === '[') {
+    } else if (noMods && e.key === '[') {
       e.preventDefault();
       emit('reader-key', { action: 'prev-page' });
-    } else if (e.key === ']') {
+    } else if (noMods && e.key === ']') {
       e.preventDefault();
       emit('reader-key', { action: 'next-page' });
     }

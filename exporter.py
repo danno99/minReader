@@ -40,22 +40,22 @@ def _collapse_ws(text: str) -> str:
 def export_annotations_markdown(book_title: str, annotations: dict) -> str:
     """Render a book's bookmarks and highlights (including personal notes) as a clean Markdown document."""
     lines: list[str] = [f"# {book_title or 'Reading Notes'}", ""]
-    bookmarks = sorted(annotations.get("bookmarks") or [], key=lambda b: int(b.get("chapter_idx", 0)))
+    bookmarks = sorted(annotations.get("bookmarks") or [], key=lambda b: int(b.get("chapter_idx") or 0))
     highlights = sorted(
         annotations.get("highlights") or [],
-        key=lambda h: (int(h.get("chapter_idx", 0)), int(h.get("start_wid") or 0)),
+        key=lambda h: (int(h.get("chapter_idx") or 0), int(h.get("start_wid") or 0)),
     )
     if bookmarks:
         lines.extend(["## Bookmarks", ""])
         for bm in bookmarks:
-            label = str(bm.get("label") or f"Section {int(bm.get('chapter_idx', 0)) + 1}")
+            label = str(bm.get("label") or f"Section {int(bm.get('chapter_idx') or 0) + 1}")
             note = _collapse_ws(str(bm.get("note") or ""))
             lines.append(f"- {label} — {note}" if note else f"- {label}")
         lines.append("")
     if highlights:
         lines.extend(["## Highlights", ""])
         for hl in highlights:
-            loc = str(hl.get("label") or f"Section {int(hl.get('chapter_idx', 0)) + 1}")
+            loc = str(hl.get("label") or f"Section {int(hl.get('chapter_idx') or 0) + 1}")
             quote = str(hl.get("text") or "").strip().replace("\n", "\n> ")
             lines.extend([f"### {loc}", "", f"> {quote}"])
             note = str(hl.get("note") or "").strip()
@@ -118,7 +118,8 @@ def _inline_node_to_md(node) -> str:
         s = inner.strip()
         return f"*{s}*" if s else ""
     if name == "code":
-        return f"`{node.get_text()}`"
+        raw = node.get_text()
+        return f"`` {raw} ``" if "`" in raw else f"`{raw}`"
     if name in ("del", "s"):
         s = inner.strip()
         return f"~~{s}~~" if s else ""
@@ -153,7 +154,8 @@ def _block_nodes_to_md(nodes, list_depth: int = 0) -> list[str]:
             lang = str(node.get("data-lang") or "").strip()
             code_el = node.find("code")
             raw_code = (code_el.get_text() if code_el else node.get_text()).strip("\n")
-            out.append(f"```{lang}\n{raw_code}\n```")
+            fence = "````" if "```" in raw_code else "```"
+            out.append(f"{fence}{lang}\n{raw_code}\n{fence}")
         elif name == "div" and "code-block-wrap" in cls:
             t_div = node.find("div", class_="code-block-title")
             pre = node.find("pre")
@@ -292,6 +294,7 @@ def export_book_epub(book: Book) -> bytes:
 
     for idx, (sec_title, chapters) in enumerate(sections, start=1):
         body_chunks: list[str] = []
+        first_soup: BeautifulSoup | None = None
         for ch in chapters:
             soup = _clean_export_soup(ch.rendered_html)
             for img in list(soup.find_all("img")):
@@ -318,12 +321,13 @@ def export_book_epub(book: Book) -> bytes:
                         img.decompose()
             chunk = "".join(str(c) for c in soup.contents).strip()
             if chunk:
+                if first_soup is None:
+                    first_soup = soup
                 body_chunks.append(chunk)
         if not body_chunks:
             continue
         body_html = "\n".join(body_chunks)
-        first_soup = BeautifulSoup(body_chunks[0], "html.parser")
-        first_h = first_soup.find(["h1", "h2"])
+        first_h = first_soup.find(["h1", "h2"]) if first_soup is not None else None
         has_matching_h = bool(
             first_h is not None and _collapse_ws(first_h.get_text(" ", strip=True)).lower() == sec_title.lower()
         )

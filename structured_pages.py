@@ -30,12 +30,14 @@ _REF_RANGE_RE = re.compile(
 )
 _HDR_SECTION_NUM_RE = re.compile(r"\b(?:chapter|part|section)\s+\d+\b", re.IGNORECASE)
 _INT_TOKEN_RE = re.compile(r"\b\d{1,4}\b")
+_INDEX_REF_ITEM = r"(?:\d{1,4}|[ivxlcdm]{1,6})(?:\s*[-\u2010-\u2015\u2212]\s*(?:\d{1,4}|[ivxlcdm]{1,6}))?(?:[fn]|ff)?"
+_INDEX_REF_ARABIC = r"\d{1,4}(?:\s*[-\u2010-\u2015\u2212]\s*\d{1,4})?(?:[fn]|ff)?"
 _INDEX_REFS_COMMA_RE = re.compile(
-    r",\s*((?:(?:\d{1,4}|[ivxlcdm]{1,6})(?:\s*[-\u2010-\u2015\u2212]\s*(?:\d{1,4}|[ivxlcdm]{1,6}))?(?:[fn]|ff)?(?:\s*,\s*)?)+)\s*$",
+    rf",\s*({_INDEX_REF_ITEM}(?:\s*,\s*{_INDEX_REF_ITEM})*)\s*$",
     re.IGNORECASE,
 )
 _INDEX_REFS_SPACE_RE = re.compile(
-    r"\s+((?:\d{1,4}(?:\s*[-\u2010-\u2015\u2212]\s*\d{1,4})?(?:[fn]|ff)?(?:\s*,\s*)?)+)\s*$",
+    rf"\s+({_INDEX_REF_ARABIC}(?:\s*,\s*{_INDEX_REF_ARABIC})*)\s*$",
     re.IGNORECASE,
 )
 _INDEX_NON_REF_PREFIX_RE = re.compile(
@@ -77,7 +79,7 @@ _CANONICAL_INDEX_HEADINGS = {
 }
 _UNMAPPED_GLYPH_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]+")
 _PLAIN_INDEX_NUM_RE = re.compile(r"^\d[\d,\s\-\u2010-\u2015\u2212]*$")
-_DOT_LEADER_RUN_RE = re.compile(r"(?:\s*[.\ufffd\ue000-\uf8ff]\s*){3,}|[.\ufffd\ue000-\uf8ff]{3,}")
+_DOT_LEADER_RUN_RE = re.compile(r"\s*(?:[.\ufffd\ue000-\uf8ff]\s*){3,}")
 _LEADER_SPAN_ONLY_RE = re.compile(r"^[\s.•·—–\-\x00-\x1f\x7f\ufffd\ue000-\uf8ff]+$")
 _TRAILING_PAGE_SEP_RE = re.compile(
     r"(?:\s*[—–\-•·|]\s*|\s*(?:\.\s*){2,}\s*)(\d{1,4}|[ivxlcdm]{1,7})\s*$",
@@ -152,8 +154,7 @@ def _match_canonical_heading(text: str, table: dict[str, str]) -> str | None:
 
 
 def _is_valid_page_token(tok: str) -> bool:
-    t = tok.strip()
-    return bool(t) and bool(_PAGE_TOKEN_RE.match(t)) and (_parse_page_token(t) is not None)
+    return _parse_page_token(tok) is not None
 
 
 def _parse_page_token(tok: str) -> int | None:
@@ -309,8 +310,36 @@ def _probe_margin_offset(doc: pymupdf.Document) -> int | None:
     return best_delta if count >= 2 else None
 
 
+def _to_roman(n: int) -> str:
+    if n <= 0 or n >= 4000:
+        return str(n)
+    out: list[str] = []
+    for val, sym in (
+        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
+        (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
+        (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+    ):
+        while n >= val:
+            out.append(sym)
+            n -= val
+    return "".join(out)
+
+
+def _format_page_label(style: str, num: int, prefix: str) -> str:
+    if style == "D":
+        body = str(num)
+    elif style in ("r", "R"):
+        body = _to_roman(num)
+    elif style in ("a", "A") and num >= 1:
+        letter = chr(ord("a") + ((num - 1) % 26))
+        body = letter * (((num - 1) // 26) + 1)
+    else:
+        body = ""
+    return f"{prefix}{body}".strip().lower()
+
+
 def build_page_resolver(doc: pymupdf.Document, book_id: str) -> PageResolver:
-    """Build or retrieve a cached PageResolver using PDF /PageLabels and margin probing."""
+    """Build or retrieve a cached PageResolver using PDF /PageLabels rules (O(rules), no full-doc page load) and margin probing."""
     with _resolver_lock:
         cached = _resolver_cache.get(book_id)
         if cached is not None:
@@ -318,12 +347,32 @@ def build_page_resolver(doc: pymupdf.Document, book_id: str) -> PageResolver:
 
     num_pages = len(doc)
     label_map: dict[str, int] = {}
-    has_custom_labels = bool(doc.get_page_labels())
+    raw_rules = doc.get_page_labels() or []
+    # Treat a single trivial default rule (1-based decimal from page 0 with no prefix) as uncustom.
+    is_trivial_default = (
+        len(raw_rules) == 1
+        and int(raw_rules[0].get("startpage", 0)) == 0
+        and str(raw_rules[0].get("style") or "") == "D"
+        and int(raw_rules[0].get("firstpagenum", 1)) == 1
+        and not str(raw_rules[0].get("prefix") or "")
+    )
+    has_custom_labels = bool(raw_rules) and not is_trivial_default
     if has_custom_labels:
-        for i in range(num_pages):
-            lbl = (doc[i].get_label() or "").strip().lower()
-            if lbl and lbl not in label_map:
-                label_map[lbl] = i
+        sorted_rules = sorted(raw_rules, key=lambda r: int(r.get("startpage", 0)))
+        for idx, rule in enumerate(sorted_rules):
+            start_p = max(0, int(rule.get("startpage", 0)))
+            end_p = (
+                min(num_pages, int(sorted_rules[idx + 1].get("startpage", num_pages)))
+                if idx + 1 < len(sorted_rules)
+                else num_pages
+            )
+            style = str(rule.get("style") or "")
+            first_num = int(rule.get("firstpagenum", 1))
+            prefix = str(rule.get("prefix") or "")
+            for p_i in range(start_p, end_p):
+                lbl = _format_page_label(style, first_num + (p_i - start_p), prefix)
+                if lbl and lbl not in label_map:
+                    label_map[lbl] = p_i
 
     arabic_offset = None if has_custom_labels else _probe_margin_offset(doc)
     resolver = PageResolver(num_pages=num_pages, label_map=label_map, arabic_offset=arabic_offset)
@@ -337,11 +386,29 @@ def build_page_resolver(doc: pymupdf.Document, book_id: str) -> PageResolver:
 
 PageSpan = tuple[float, float, float, float, str, float, bool, bool]
 
+_BOLD_FONT_KEYWORDS = ("bold", "heavy", "black", "demi", "semibold")
+_ITALIC_FONT_KEYWORDS = ("italic", "oblique", "slant")
 
-def collect_page_spans(page: pymupdf.Page) -> list[PageSpan]:
+
+def is_bold_font(font: str, flags: int) -> bool:
+    if flags & 16:
+        return True
+    fl = font.lower()
+    return any(kw in fl for kw in _BOLD_FONT_KEYWORDS)
+
+
+def is_italic_font(font: str, flags: int) -> bool:
+    if flags & 2:
+        return True
+    fl = font.lower()
+    return any(kw in fl for kw in _ITALIC_FONT_KEYWORDS)
+
+
+def collect_page_spans(page: pymupdf.Page, *, text_dict: dict | None = None) -> list[PageSpan]:
     """Return raw text spans (x0, y0, x1, y1, text, size, is_bold, is_italic) on `page`."""
     out: list[PageSpan] = []
-    for blk in page.get_text("dict").get("blocks", ()):
+    raw_dict = page.get_text("dict") if text_dict is None else text_dict
+    for blk in raw_dict.get("blocks", ()):
         if blk.get("type") != 0:
             continue
         for ln in blk.get("lines", ()):
@@ -353,10 +420,19 @@ def collect_page_spans(page: pymupdf.Page) -> list[PageSpan]:
                 if not bbox:
                     continue
                 flags = int(sp.get("flags", 0))
-                font_name = str(sp.get("font", "")).lower()
-                is_bold = bool(flags & 16) or any(k in font_name for k in ("bold", "heavy", "black", "demi", "semibold"))
-                is_italic = bool(flags & 2) or any(k in font_name for k in ("italic", "oblique"))
-                out.append((bbox[0], bbox[1], bbox[2], bbox[3], txt, float(sp.get("size", 10.0)), is_bold, is_italic))
+                font_name = str(sp.get("font", ""))
+                out.append(
+                    (
+                        bbox[0],
+                        bbox[1],
+                        bbox[2],
+                        bbox[3],
+                        txt,
+                        float(sp.get("size", 10.0)),
+                        is_bold_font(font_name, flags),
+                        is_italic_font(font_name, flags),
+                    )
+                )
     return out
 
 
@@ -768,14 +844,13 @@ def extract_toc_from_pdf_page(
 
     page_heading: str | None = None
     start_idx = 0
-    if rows:
-        canon_hd = _match_canonical_heading(rows[0].text, _CANONICAL_TOC_HEADINGS)
-        if _TOC_HEADING_RE.match(rows[0].text):
-            page_heading = rows[0].text
-            start_idx = 1
-        elif canon_hd is not None:
-            page_heading = canon_hd
-            start_idx = 1
+    canon_hd = _match_canonical_heading(rows[0].text, _CANONICAL_TOC_HEADINGS)
+    if _TOC_HEADING_RE.match(rows[0].text):
+        page_heading = rows[0].text
+        start_idx = 1
+    elif canon_hd is not None:
+        page_heading = canon_hd
+        start_idx = 1
 
     body_rows = rows[start_idx:]
     if not body_rows:

@@ -93,13 +93,28 @@ async def post_chat_completion_async(
                 "thinking_budget_tokens": 0,
             }
             resp = await client.post(endpoint, json=req_payload, headers=headers)
-            if resp.status_code == 400:
+            if resp.status_code in (400, 422):
                 resp = await client.post(endpoint, json=body, headers=headers)
                 if resp.is_success:
                     _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
                     logger.info("Endpoint %s rejected thinking kwargs; caching plain request mode", endpoint)
-        resp.raise_for_status()
+        if resp.is_error:
+            body_preview = (resp.text or "").strip()[:300]
+            raise RuntimeError(f"HTTP {resp.status_code}" + (f": {body_preview}" if body_preview else ""))
         data = resp.json()
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Unexpected JSON response type: {type(data).__name__}")
+        if data.get("error"):
+            err_obj = data["error"]
+            err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+            raise RuntimeError(f"API error: {err_msg}")
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise RuntimeError("API returned empty choices list")
+        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+        if not isinstance(msg, dict):
+            raise RuntimeError("API response missing choices[0].message")
+        content = str(msg.get("content") or "")
         logger.debug(
             "POST %s -> %d (%.2fs, model=%s)",
             endpoint,
@@ -113,7 +128,6 @@ async def post_chat_completion_async(
         detail = str(exc) or type(exc).__name__
         logger.warning("%s at %s: %s", error_prefix, endpoint, detail)
         raise RuntimeError(f"{error_prefix} at {endpoint}: {detail}") from exc
-    content = str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
     return strip_thinking(content)
 
 
@@ -189,7 +203,14 @@ async def llm_parse_page_async(
             "one by one left-to-right instead of grouping all [[FIGURE]] lines together). Do not transcribe text inside screenshots."
         )
     else:
-        user_text = "Convert this page to Markdown."
+        user_text = (
+            "Convert this page to Markdown. If the page contains any visual diagram, chart, illustration, "
+            "or photograph, output a standalone line [[FIGURE_BOX: ymin, xmin, ymax, xmax]] "
+            "(integers 0–1000: top, left, bottom, right edges of the graphic in this image, tightly enclosing "
+            "the graphic and its diagram labels, excluding its caption) at the exact spot where it appears, "
+            "followed by its caption; do not transcribe diagram labels into prose or ASCII art. "
+            "Do NOT use FIGURE_BOX for text tables, code blocks, equations, or shaded text callout boxes."
+        )
     if has_callout:
         user_text += (
             " Note: This page contains a shaded/colored sidebar or callout box—"

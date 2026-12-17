@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hardcover import DEFAULT_HARDCOVER_TOKEN, HardcoverBook
-from models import CACHE_ROOT, Book, Chapter
+from models import CACHE_ROOT, Book, Chapter, atomic_write_json
 from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence
 
 logger = logging.getLogger(__name__)
@@ -19,6 +19,7 @@ DEFAULT_LLM_MODEL = os.environ.get("MINREADER_LLM_MODEL", "")
 DEFAULT_LLM_API_KEY = os.environ.get("MINREADER_LLM_API_KEY", "")
 DEFAULT_LANGUAGE = "Original"
 PDF_RENDER_DPI = max(72, int(os.environ.get("MINREADER_PDF_DPI", "144")))
+PDF_PREVIEW_DPI = 150
 LLM_PARALLEL = max(1, int(os.environ.get("MINREADER_LLM_PARALLEL", "2")))
 DEFAULT_LOG_LEVEL = os.environ.get("MINREADER_LOG_LEVEL", "INFO").strip().upper() or "INFO"
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)-20s | %(message)s"
@@ -194,11 +195,8 @@ def load_settings() -> dict:
 def save_settings(state: ReaderState) -> None:
     """Atomically persist UI preferences (never stores reading position)."""
     try:
-        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         payload = {k: getattr(state, k) for k in _SETTING_KEYS}
-        tmp = SETTINGS_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        tmp.replace(SETTINGS_PATH)
+        atomic_write_json(SETTINGS_PATH, payload, indent=2)
     except Exception as exc:
         logger.warning("Could not save settings to %s: %s", SETTINGS_PATH, exc)
 
@@ -216,18 +214,25 @@ def apply_saved_settings(state: ReaderState) -> None:
             continue
         if key == "target_language" and val not in LANGUAGE_OPTIONS:
             continue
-        if key == "font_size":
-            val = max(14, min(30, int(val)))
-        elif key == "line_height":
-            val = max(1.3, min(2.4, float(val)))
-        elif key == "sidebar_width":
-            val = max(200, min(900, int(val)))
-        elif key == "pdf_preview_width_vw":
-            val = max(22, min(62, int(val)))
-        elif key in ("llm_url", "llm_model", "llm_api_key", "hardcover_token", "hf_token"):
-            val = str(val or "").strip()
-            if key == "llm_url" and not val:
-                val = DEFAULT_LLM_URL
+        try:
+            if key == "font_size":
+                val = max(14, min(30, int(val)))
+            elif key == "line_height":
+                val = max(1.3, min(2.4, float(val)))
+            elif key == "sidebar_width":
+                val = max(200, min(900, int(val)))
+            elif key == "pdf_preview_width_vw":
+                val = max(22, min(62, int(val)))
+            elif key == "font_name":
+                val = str(val or "").strip()
+                if not val:
+                    continue
+            elif key in ("llm_url", "llm_model", "llm_api_key", "hardcover_token", "hf_token"):
+                val = str(val or "").strip()
+                if key == "llm_url" and not val:
+                    val = DEFAULT_LLM_URL
+        except (TypeError, ValueError):
+            continue
         setattr(state, key, val)
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import bisect
 import html
 import json
 import time
@@ -13,7 +15,7 @@ from nicegui import ui
 from config import chapter_divider_label, safe_filename_slug
 from exporter import export_annotations_markdown
 from models import Book
-from storage import flush_pending_saves, save_annotations
+from storage import save_annotations
 
 _HL_COLORS = ("amber", "green", "blue", "pink")
 
@@ -98,12 +100,8 @@ class AnnotationsMixin:
         self._sync_pdf_preview(idx)
         if not self.toc_entries:
             return
-        chosen = self.toc_entries[0]
-        best_page = -1
-        for entry in self.toc_entries:
-            if best_page < entry[0] <= idx:
-                best_page = entry[0]
-                chosen = entry
+        pos = bisect.bisect_right(self.toc_entry_pages, idx) - 1
+        chosen = self.toc_entries[max(0, pos)]
         _page, new_el, new_exp = chosen
         if self.active_toc_el is not None and self.active_toc_el is not new_el:
             try:
@@ -148,6 +146,7 @@ class AnnotationsMixin:
     def _clear_toc_state(self) -> None:
         self.chapter_list_container.clear()
         self.toc_entries.clear()
+        self.toc_entry_pages: list[int] = []
         self.toc_rows_by_page.clear()
         self.toc_group_expansions.clear()
         self.active_toc_el = None
@@ -226,6 +225,8 @@ class AnnotationsMixin:
                         last_group = g_title
                         _add_toc_row(g_title, idx, show_page=True)
 
+        self.toc_entries.sort(key=lambda entry: entry[0])
+        self.toc_entry_pages = [entry[0] for entry in self.toc_entries]
         self._set_active_chapter_button(self.state.chapter_idx)
         self._update_pdf_preview_availability()
 
@@ -348,12 +349,24 @@ class AnnotationsMixin:
             self.search_results_container.set_visibility(False)
             self.chapter_list_container.set_visibility(False)
 
-    def _save_and_refresh_notes(self) -> None:
+    def _save_and_refresh_notes(self, *, highlights_changed: bool = True) -> None:
         if self.state.book.book_id:
-            save_annotations(self.state.book.book_id, self.book_annotations)
+            snap = {
+                "bookmarks": list(self.book_annotations["bookmarks"]),
+                "highlights": list(self.book_annotations["highlights"]),
+            }
+            asyncio.create_task(asyncio.to_thread(save_annotations, self.state.book.book_id, snap))
         self._update_bookmark_btn()
-        self._push_highlights_to_client()
+        if highlights_changed:
+            self._push_highlights_to_client()
         self._refresh_notes_panel()
+
+    def _remove_bookmark(self, ch_idx: int) -> None:
+        if self.editing_note_key == ("bm", ch_idx):
+            self.editing_note_key = None
+        self.book_annotations["bookmarks"] = [
+            b for b in self.book_annotations["bookmarks"] if int(b.get("chapter_idx", -1)) != ch_idx
+        ]
 
     def toggle_bookmark(self, _e=None) -> None:
         if self.in_library or not self.state.book.book_id or not self.state.book.chapters:
@@ -361,15 +374,13 @@ class AnnotationsMixin:
         idx = self.state.chapter_idx
         bms = self.book_annotations["bookmarks"]
         if any(int(b.get("chapter_idx", -1)) == idx for b in bms):
-            if self.editing_note_key == ("bm", idx):
-                self.editing_note_key = None
-            self.book_annotations["bookmarks"] = [b for b in bms if int(b.get("chapter_idx", -1)) != idx]
+            self._remove_bookmark(idx)
             ui.notify("Bookmark removed", type="info", timeout=1400)
         else:
             lbl = self._current_location_label(idx)
             bms.append({"chapter_idx": idx, "label": lbl, "created_at": time.time()})
             ui.notify(f"Bookmarked {lbl}", type="positive", timeout=1600)
-        self._save_and_refresh_notes()
+        self._save_and_refresh_notes(highlights_changed=False)
 
     def on_add_highlight(self, e) -> None:
         if self.in_library or not self.state.book.book_id:
@@ -395,12 +406,8 @@ class AnnotationsMixin:
         ui.notify("Highlight saved", type="positive", timeout=1400)
 
     def _delete_bookmark(self, ch_idx: int) -> None:
-        if self.editing_note_key == ("bm", ch_idx):
-            self.editing_note_key = None
-        self.book_annotations["bookmarks"] = [
-            b for b in self.book_annotations["bookmarks"] if int(b.get("chapter_idx", -1)) != ch_idx
-        ]
-        self._save_and_refresh_notes()
+        self._remove_bookmark(ch_idx)
+        self._save_and_refresh_notes(highlights_changed=False)
 
     def _delete_highlight(self, hl_id: str) -> None:
         if self.editing_note_key == ("hl", hl_id):
@@ -427,7 +434,7 @@ class AnnotationsMixin:
                     item.pop("note", None)
                 break
         self.editing_note_key = None
-        self._save_and_refresh_notes()
+        self._save_and_refresh_notes(highlights_changed=False)
 
     def _cycle_highlight_color(self, hl_id: str) -> None:
         for h in self.book_annotations["highlights"]:
@@ -453,7 +460,6 @@ class AnnotationsMixin:
         if parsed_cnt == 0:
             ui.notify("No parsed pages to export yet.", type="warning")
             return
-        flush_pending_saves()
         url = f"/api/export/{quote(self.state.book.book_id)}/{fmt}?lang={quote(self.state.target_language)}"
         self.js(f"window.minReader.downloadUrl({json.dumps(url)});")
         total_cnt = len(self.state.book.chapters)

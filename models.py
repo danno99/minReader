@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,35 @@ CACHE_ROOT = Path(
 CACHE_BOOKS_DIR = Path(
     os.environ.get("MINREADER_CACHE_DIR", str(CACHE_ROOT / "books"))
 )
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write bytes to path via a unique temporary sibling file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_json(path: Path, data: dict[str, Any], *, indent: int | None = None) -> None:
+    """Atomically write a JSON object to path via a unique temporary sibling file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    text = (
+        json.dumps(data, ensure_ascii=False, indent=indent)
+        if indent is not None
+        else json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    )
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 @dataclass(slots=True)
@@ -67,10 +98,7 @@ class MediaItem:
             dest = media_dir / file_name
             if self.disk_path != dest:
                 if not dest.exists():
-                    media_dir.mkdir(parents=True, exist_ok=True)
-                    tmp = dest.with_suffix(dest.suffix + ".tmp")
-                    tmp.write_bytes(self.data)
-                    tmp.replace(dest)
+                    atomic_write_bytes(dest, self.data)
                 self.disk_path = dest
                 self._data = b""
             return {

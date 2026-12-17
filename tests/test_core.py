@@ -1321,6 +1321,29 @@ class TestCore(unittest.TestCase):
         self.assertIn("compared with that of Windows 95. Windows NT 4.0", hybrid_w95)
         self.assertNotIn("\n95. ", hybrid_w95)
 
+        # LaTeX vector-drawn underscores on text baselines (0-height draw_line!) -> fall back to Vision;
+        # regular C code with #define / /* comment */ wraps cleanly as ```c (never <h1>define ...</h1>)
+        doc_c = pymupdf.open()
+        pc1 = doc_c.new_page(width=612, height=792)
+        pc1.insert_text((72, 100), "#define NUM THREADS 10", fontsize=9.5, fontname="cour")
+        pc1.draw_line((136, 100), (141, 100), color=(0, 0, 0))
+        pc1.insert_text((72, 118), "pthread t workers[NUM THREADS];", fontsize=9.5, fontname="cour")
+        pc1.draw_line((114, 118), (119, 118), color=(0, 0, 0))
+        pc2 = doc_c.new_page(width=612, height=792)
+        pc2.insert_text((72, 100), "#define NUM_THREADS 10", fontsize=9.5, fontname="helv")
+        pc2.insert_text((72, 115), "/* an array of threads to be joined upon */", fontsize=9.5, fontname="helv")
+        pc2.insert_text((72, 130), "pthread_join", fontsize=9.5, fontname="hebo")
+        pc2.insert_text((135, 130), "(workers[i], NULL);", fontsize=9.5, fontname="cour")
+        pc2.insert_text((72, 160), "In this C example, threads run concurrently across cores.", fontsize=10, fontname="helv")
+        self.assertIsNone(reader_parser._extract_hybrid_markdown(doc_c[0], doc_c[0].get_drawings()))
+        hybrid_c = reader_parser._extract_hybrid_markdown(doc_c[1], doc_c[1].get_drawings())
+        doc_c.close()
+        self.assertIsNotNone(hybrid_c)
+        assert hybrid_c is not None
+        self.assertIn("```c\n#define NUM_THREADS 10", hybrid_c)
+        self.assertIn("pthread_join(workers[i], NULL);\n```", hybrid_c)
+        self.assertNotIn("<h1>define", reader_parser._build_chapter_from_markdown(0, "P", hybrid_c, []).rendered_html)
+
         # Narrow 5-box vertical vector diagram (e.g. OS memory stack ~75x140pt) must be extracted as a vector figure
         doc_vec = pymupdf.open()
         pvec = doc_vec.new_page(width=612, height=792)
@@ -1544,6 +1567,315 @@ class TestCore(unittest.TestCase):
                     self.assertTrue(ch0_vis.is_parsed)
 
                 storage.delete_cached_book(book.book_id)
+
+    def test_incremental_page_delta_cache_and_session_book_registry(self) -> None:
+        from pathlib import Path
+
+        import routes
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            books_dir = Path(tmpdir) / "books"
+            with patch.object(storage, "CACHE_BOOKS_DIR", books_dir):
+                book = Book(
+                    book_id="delta_book_sha256",
+                    title="Huge Textbook",
+                    source_format="pdf",
+                    chapters=[
+                        Chapter(chapter_id=i, title=f"Page {i + 1}", is_parsed=False)
+                        for i in range(50)
+                    ],
+                )
+                storage.save_cached_book(book, target_language="Original")
+
+                # Parse page 12 and save ONLY that page delta (~O(1)) without rewriting original.json
+                mid = f"{book.book_id[:12]}-p13-img0-abcd1234"
+                book.media[mid] = MediaItem(media_id=mid, mime_type="image/png", data=b"\x89PNG\r\n\x1a\n1234")
+                book.chapters[12] = Chapter(
+                    chapter_id=12,
+                    title="Page 13",
+                    sentences=[Sentence(sentence_id=0, text="Hello world.", w0=0, word_count=2)],
+                    is_parsed=True,
+                    rendered_html="<p>Hello world.</p>",
+                )
+                delta_path = storage.save_cached_chapter(book, 12, target_language="Original")
+                self.assertTrue(delta_path.exists())
+                storage.flush_pending_saves()
+
+                loaded = storage.load_cached_book(book.book_id, target_language="Original")
+                self.assertIsNotNone(loaded)
+                assert loaded is not None
+                self.assertTrue(loaded.chapters[12].is_parsed)
+                self.assertFalse(loaded.chapters[0].is_parsed)
+                self.assertEqual(loaded.chapters[12].rendered_html, "<p>Hello world.</p>")
+                self.assertIn(mid, loaded.media)
+                self.assertEqual(loaded.media[mid].data, b"\x89PNG\r\n\x1a\n1234")
+
+                # Full snapshot save prunes superseded delta directory
+                storage.save_cached_book(loaded, target_language="Original")
+                self.assertFalse(storage.book_pages_dir(book.book_id, "Original").exists())
+
+                # Session book registry + chapter HTML helper
+                routes.set_session_book("tab-1", loaded)
+                self.assertIn("Waiting to parse Page 1...", routes.render_chapter_html(loaded.chapters[0]))
+                self.assertEqual(routes.render_chapter_html(loaded.chapters[12]), "<p>Hello world.</p>")
+                routes.clear_session_book("tab-1")
+
+    def test_redos_safety_nested_fences_and_validation_fixes(self) -> None:
+        import time
+
+        import config as reader_config
+        import llm as reader_llm
+        import structured_pages as sp
+
+        # 1. ReDoS immunity on adversarial inputs (must finish in milliseconds)
+        t0 = time.perf_counter()
+        self.assertIsNone(sp._DOT_LEADER_RUN_RE.fullmatch(".  " * 40 + "42"))
+        self.assertIsNone(sp._INDEX_REFS_COMMA_RE.search("foo, " + "i" * 40 + "z"))
+        self.assertIsNone(sp._INDEX_REFS_SPACE_RE.search("foo " + "1" * 40 + "x"))
+        self.assertLess(time.perf_counter() - t0, 0.2)
+
+        # 2. Path safety rejects "." and ".."
+        self.assertFalse(storage.is_safe_book_id("."))
+        self.assertFalse(storage.is_safe_book_id(".."))
+        self.assertTrue(storage.is_safe_book_id("abc123_def"))
+
+        # 3. 4-backtick fences containing triple backticks render cleanly as <pre>
+        nested_md = "````python\ns = '```hello```'\nprint(s)\n````"
+        ch = reader_parser._build_chapter_from_markdown(0, "P1", nested_md, [])
+        self.assertIn("<pre", ch.rendered_html)
+        self.assertIn('data-lang="python"', ch.rendered_html)
+        self.assertIn("```hello```", ch.rendered_html)
+
+        # 4. Leading whitespace before bullet in _strip_span_prefix
+        spans = [("  • ", 10.0, False, False, False, 0.0, 20.0), ("Item text", 10.0, False, False, False, 20.0, 80.0)]
+        stripped = reader_parser._strip_span_prefix(spans, 2)
+        self.assertEqual("".join(s[0] for s in stripped), "Item text")
+
+        # 5. HTTP 200 {"error": ...} raises RuntimeError instead of silently returning ""
+        class _FakeResp:
+            status_code = 200
+            is_success = True
+            is_error = False
+            text = '{"error":{"message":"rate limited"}}'
+
+            def json(self) -> dict:
+                return {"error": {"message": "rate limited"}}
+
+        class _FakeClient:
+            async def post(self, *args, **kwargs):
+                return _FakeResp()
+
+        with patch.object(reader_llm, "_get_http_client", return_value=_FakeClient()):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(reader_llm.post_chat_completion_async("http://localhost:8080", {"messages": []}))
+
+        # 6. Malformed settings.json numeric/null fields don't crash apply_saved_settings
+        st = reader_config.ReaderState()
+        bad_settings = {"font_size": None, "line_height": "bad", "sidebar_width": "x", "font_name": None}
+        with patch.object(reader_config, "load_settings", return_value=bad_settings):
+            reader_config.apply_saved_settings(st)
+        self.assertEqual(st.font_size, reader_config.ReaderState().font_size)
+        self.assertTrue(bool(st.font_name))
+
+    def test_three_tier_figure_extraction_framework(self) -> None:
+        """Verify Tier 1 (caption bands), Tier 2 (slot union), prose-mention guard, and Tier 3 (VLM FIGURE_BOX)."""
+        import pymupdf
+
+        def _draw_three_narrow_stacks(page: pymupdf.Page, y_offset: float = 0.0) -> None:
+            # Mirrors OS Concepts Figure 9.9: 3 separate narrow vertical stacks (42pt, 22pt, 44pt) ~70pt apart
+            for i in range(4):
+                y0 = 110 + y_offset + i * 22
+                page.draw_rect(pymupdf.Rect(130, y0, 172, y0 + 22), fill=(0.86, 0.86, 0.86), color=(0.2, 0.2, 0.2))
+                page.insert_text((135, y0 + 15), f"page {i}", fontsize=7.5, fontname="helv")
+            page.insert_text((132, 212 + y_offset), "logical", fontsize=7.5, fontname="helv")
+            page.insert_text((132, 222 + y_offset), "memory", fontsize=7.5, fontname="helv")
+            for i, val in enumerate(("1", "4", "3", "7")):
+                y0 = 128 + y_offset + i * 16
+                page.draw_rect(pymupdf.Rect(248, y0, 270, y0 + 16), fill=(0.78, 0.90, 0.98), color=(0.2, 0.2, 0.2))
+                page.insert_text((238, y0 + 11), str(i), fontsize=7.5, fontname="helv")
+                page.insert_text((256, y0 + 11), val, fontsize=7.5, fontname="helv")
+            page.insert_text((240, 206 + y_offset), "page table", fontsize=7.5, fontname="helv")
+            page.insert_text((320, 98 + y_offset), "frame number", fontsize=7.5, fontname="helv")
+            for i in range(8):
+                y0 = 104 + y_offset + i * 20
+                page.draw_rect(pymupdf.Rect(342, y0, 386, y0 + 20), fill=(0.82, 0.92, 0.98), color=(0.2, 0.2, 0.2))
+                page.insert_text((332, y0 + 13), str(i), fontsize=7.5, fontname="helv")
+            page.insert_text((344, 278 + y_offset), "physical memory", fontsize=7.5, fontname="helv")
+
+        doc = pymupdf.open()
+
+        # Page 0: Tier 1 — Figure 9.9 exact layout (3 narrow stacks + caption below + prose below)
+        p0 = doc.new_page(width=612, height=792)
+        p0.insert_text((72, 42), "362   Chapter 9   Main Memory", fontsize=8.5, fontname="helv")
+        _draw_three_narrow_stacks(p0, y_offset=0.0)
+        p0.insert_text((170, 304), "Figure 9.9 Paging model of logical and physical memory.", fontsize=9.0, fontname="helv")
+        p0.insert_text((72, 340), "where p is an index into the page table and d is the displacement within the page.", fontsize=10.5, fontname="helv")
+        p0.insert_text((72, 360), "Using a page size of 4 bytes and a physical memory of 32 bytes, we show logical mapping.", fontsize=10.5, fontname="helv")
+
+        # Page 1: Tier 1 — Caption ABOVE figure
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_text((72, 80), "Below we illustrate how logical pages map across non-contiguous physical frames in memory.", fontsize=10.5, fontname="helv")
+        p1.insert_text((170, 120), "Figure 3.2 Memory mapping overview.", fontsize=9.0, fontname="helv")
+        _draw_three_narrow_stacks(p1, y_offset=46.0)
+        p1.insert_text((72, 360), "This mapping avoids external fragmentation while keeping allocation simple and fast.", fontsize=10.5, fontname="helv")
+
+        # Page 2: Tier 2 — Uncaptioned 3 narrow stacks between prose paragraphs (slot union)
+        p2 = doc.new_page(width=612, height=792)
+        p2.insert_text((72, 76), "Every logical address generated by the CPU is divided into a page number and offset.", fontsize=10.5, fontname="helv")
+        _draw_three_narrow_stacks(p2, y_offset=12.0)
+        p2.insert_text((72, 326), "The page number is used as an index into a per-process page table held in main memory.", fontsize=10.5, fontname="helv")
+
+        # Page 3: Prose reference starting with "Figure 9.9 shows..." (must NOT falsely trigger Tier 1 or Vision)
+        p3 = doc.new_page(width=612, height=792)
+        p3.insert_text((72, 100), "Paging allows the physical address space of a process to be completely noncontiguous.", fontsize=10.5, fontname="helv")
+        p3.insert_text((72, 118), "Figure 9.9 shows how logical memory pages map through a page table into physical frames.", fontsize=10.5, fontname="helv")
+        p3.insert_text((72, 136), "Notice that no external fragmentation occurs because any free frame can be allocated.", fontsize=10.5, fontname="helv")
+
+        # Page 4: Tier 3 — Glyph/text-only diagram (0 drawings, 0 rasters) + caption gap -> Vision + VLM FIGURE_BOX crop
+        p4 = doc.new_page(width=612, height=792)
+        p4.insert_text((72, 80), "Consider the following conceptual topology diagram rendered without vector paths.", fontsize=10.5, fontname="helv")
+        p4.insert_text((180, 150), "[CPU] ---> [MMU] ---> [RAM] ---> [PAGE OFFSET]", fontsize=10.0, fontname="cour")
+        p4.insert_text((180, 170), "            |                                 ", fontsize=10.0, fontname="cour")
+        p4.insert_text((180, 190), "       [Page Table]                           ", fontsize=10.0, fontname="cour")
+        p4.insert_text((190, 236), "Figure 4.1 Hardware translation pipeline.", fontsize=9.0, fontname="helv")
+        p4.insert_text((72, 272), "The translation hardware resolves each virtual page number before accessing physical memory.", fontsize=10.5, fontname="helv")
+
+        # Page 5: Tier 2 — Uncaptioned short 2-cell horizontal address diagram (OS Concepts p.467: [ p | d ])
+        p5 = doc.new_page(width=612, height=792)
+        p5.insert_text((72, 100), "Every address generated by the CPU is divided into two parts: a page number (p) and a page offset (d):", fontsize=10.5, fontname="helv")
+        p5.insert_text((235, 146), "page number", fontsize=8.5, fontname="helv")
+        p5.insert_text((340, 146), "page offset", fontsize=8.5, fontname="helv")
+        p5.draw_rect(pymupdf.Rect(210, 152, 310, 168), fill=(0.82, 0.92, 0.98), color=(0.2, 0.2, 0.2))
+        p5.draw_rect(pymupdf.Rect(310, 152, 410, 168), fill=(0.82, 0.92, 0.98), color=(0.2, 0.2, 0.2))
+        p5.draw_line((310, 144), (310, 168), color=(0.2, 0.2, 0.2))
+        p5.insert_text((258, 163), "p", fontsize=8.5, fontname="helv")
+        p5.insert_text((358, 163), "d", fontsize=8.5, fontname="helv")
+
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir) / "books"):
+                book, _ = reader_parser.parse_book_bytes(pdf_bytes, "three_tier_figs.pdf")
+
+                # Page 0: Tier 1 caption-below extracts 1 unified -vec figure spanning all 3 narrow stacks
+                m0, _c0, jpg0, h0, imgs0, _hints0, _r0 = reader_parser._prepare_pdf_page(
+                    book, 0, "Page 1", "", "Original", use_text_layer=True
+                )
+                self.assertIn(m0, ("prose", "prose-callout"))
+                self.assertIsNotNone(jpg0)
+                self.assertIsNone(h0)
+                self.assertEqual(len(imgs0), 1)
+                self.assertIn("-vec", imgs0[0][1])
+                pix0 = pymupdf.Pixmap(book.media[imgs0[0][1]].data)
+                # All 3 stacks span x=130..386 (~256pt -> >530px at 150 DPI)
+                self.assertGreater(pix0.width, 500)
+
+                # Page 1: Tier 1 caption-above extracts 1 unified -vec figure
+                m1, _c1, _jpg1, h1, imgs1, _hints1, _r1 = reader_parser._prepare_pdf_page(
+                    book, 1, "Page 2", "", "Original", use_text_layer=True
+                )
+                self.assertIn(m1, ("prose", "prose-callout"))
+                self.assertIsNone(h1)
+                self.assertEqual(len(imgs1), 1)
+                self.assertIn("-vec", imgs1[0][1])
+
+                # Page 2: Tier 2 uncaptioned 3 narrow stacks merge via slot union into 1 unified -vec figure
+                m2, _c2, _jpg2, h2, imgs2, _hints2, _r2 = reader_parser._prepare_pdf_page(
+                    book, 2, "Page 3", "", "Original", use_text_layer=True
+                )
+                self.assertIn(m2, ("prose", "prose-callout"))
+                self.assertIsNone(h2)
+                self.assertEqual(len(imgs2), 1)
+                self.assertIn("-vec", imgs2[0][1])
+                pix2 = pymupdf.Pixmap(book.media[imgs2[0][1]].data)
+                self.assertGreater(pix2.width, 500)
+
+                # Page 3: Prose mention "Figure 9.9 shows..." stays fast direct-text with 0 images
+                m3, _c3, jpg3, h3, imgs3, _hints3, _r3 = reader_parser._prepare_pdf_page(
+                    book, 3, "Page 4", "", "Original", use_text_layer=True
+                )
+                self.assertEqual(m3, "direct-text")
+                self.assertIsNone(jpg3)
+                self.assertIsNotNone(h3)
+                self.assertEqual(imgs3, [])
+
+                # Page 4: Uncaptured figure caption gap routes to Vision, and Tier 3 crops VLM FIGURE_BOX natively.
+                # Deliberately provide a tight/clipped xmax (600) to verify prose-free horizontal expansion prevents clipping!
+                vlm_md = (
+                    "Consider the following conceptual topology diagram.\n\n"
+                    "[[FIGURE_BOX: 280, 200, 620, 600]]\n\n"
+                    "Figure 4.1 Hardware translation pipeline.\n\n"
+                    "[[FIGURE_BOX: 950, 950, 960, 960]]\n\n"
+                    "The translation hardware resolves each virtual page number."
+                )
+                with patch.object(
+                    reader_parser, "llm_parse_page_async", new_callable=AsyncMock, return_value=vlm_md
+                ) as mock_vlm:
+                    ch4 = asyncio.run(reader_parser.parse_pdf_page_async(book, 4, use_text_layer=True))
+                    mock_vlm.assert_awaited_once()
+                    self.assertIn('<figure class="reader-figure">', ch4.rendered_html)
+                    self.assertIn("-vlm0-", ch4.rendered_html)
+                    self.assertNotIn("FIGURE_BOX", ch4.rendered_html)
+                    vlm_ids = [mid for mid in book.media if "-p5-vlm0-" in mid]
+                    self.assertEqual(len(vlm_ids), 1)
+                    vlm_pix = pymupdf.Pixmap(book.media[vlm_ids[0]].data)
+                    # Full text spans ~275pt (~570px at 150 DPI); expanded crop must capture full unclipped width + white right pad
+                    self.assertGreater(vlm_pix.width, 500)
+                    self.assertEqual(vlm_pix.pixel(vlm_pix.width - 1, vlm_pix.height // 2), (255, 255, 255))
+
+                # Page 5: Uncaptioned short 2-cell horizontal address diagram [ p | d ] extracted cleanly by Tier 2
+                m5, _c5, _jpg5, h5, imgs5, _hints5, _r5 = reader_parser._prepare_pdf_page(
+                    book, 5, "Page 6", "", "Original", use_text_layer=True
+                )
+                self.assertIn(m5, ("prose", "prose-callout"))
+                self.assertIsNone(h5)
+                self.assertEqual(len(imgs5), 1)
+                self.assertIn("-vec", imgs5[0][1])
+                pix5 = pymupdf.Pixmap(book.media[imgs5[0][1]].data)
+                self.assertGreater(pix5.width, 400)
+                self.assertEqual(pix5.pixel(pix5.width - 1, pix5.height // 2), (255, 255, 255))
+
+                storage.delete_cached_book(book.book_id)
+
+    def test_tables_skipped_in_tts_grouped_colspan_and_lettered_subitems(self) -> None:
+        """Tables must be skipped by TTS, merge grouped empty th headers via colspan, and split a./b./c./d. items."""
+        md = (
+            "8.27 Consider the following snapshot of a system:\n\n"
+            "| | *Allocation* | | | | *Max* | | | |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            "| | *A* | *B* | *C* | *D* | *A* | *B* | *C* | *D* |\n"
+            "| $T_0$ | 1 | 2 | 0 | 2 | 4 | 3 | 1 | 6 |\n"
+            "| $T_1$ | 0 | 1 | 1 | 2 | 2 | 4 | 2 | 4 |\n\n"
+            "Using the banker's algorithm, determine whether each state is safe.\n\n"
+            "a. $Available = (2,2,2,3)$\n"
+            "b. $Available = (4,4,1,1)$\n"
+            "c. $Available = (3,0,1,4)$\n"
+            "d. $Available = (1,5,2,2)$\n"
+        )
+        ch = reader_parser._build_chapter_from_markdown(0, "Page 448", md, [])
+
+        # 1. Table cells must NOT produce TTS sentences or clickable .w spans
+        all_spoken = " ".join(s.text for s in ch.sentences)
+        self.assertIn("Consider the following snapshot", all_spoken)
+        self.assertIn("banker's algorithm", all_spoken)
+        self.assertNotIn("Allocation", all_spoken)
+        self.assertNotIn("Max", all_spoken)
+        self.assertNotIn("1 2 0 2", all_spoken)
+
+        # 2. Grouped headers collapse empty trailing th cells into colspan="4" and wrap table in .table-wrap
+        self.assertIn('<div class="table-wrap">', ch.rendered_html)
+        self.assertIn('colspan="4"', ch.rendered_html)
+        self.assertIn('class="table-subheader"', ch.rendered_html)
+
+        # 3. Lettered items a./b./c./d. render as separate paragraphs instead of one collapsed line
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(ch.rendered_html, "html.parser")
+        p_texts = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
+        self.assertTrue(any(t.startswith("a.") and "b." not in t for t in p_texts))
+        self.assertTrue(any(t.startswith("b.") and "c." not in t for t in p_texts))
+        self.assertTrue(any(t.startswith("c.") and "d." not in t for t in p_texts))
+        self.assertTrue(any(t.startswith("d.") for t in p_texts))
 
 
 if __name__ == "__main__":

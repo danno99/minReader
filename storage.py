@@ -10,24 +10,28 @@ import re
 import shutil
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 
 import pymupdf
 
 from config import DEFAULT_LANGUAGE
-from models import CACHE_BOOKS_DIR, Book
+from models import CACHE_BOOKS_DIR, Book, Chapter, atomic_write_bytes, atomic_write_json
 from structured_pages import evict_page_resolver
 
-_page_locks: dict[tuple[str, int], asyncio.Lock] = {}
+_page_locks: weakref.WeakValueDictionary[tuple[str, int], asyncio.Lock] = weakref.WeakValueDictionary()
 cache_write_lock = threading.Lock()
 pdf_doc_lock = threading.Lock()
-_pdf_doc_cache: tuple[str, pymupdf.Document] | None = None
+_pdf_doc_cache: OrderedDict[str, pymupdf.Document] = OrderedDict()
+_PDF_DOC_CACHE_MAX = 4
 _preview_cache_lock = threading.Lock()
 _preview_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
 _PREVIEW_CACHE_MAX = 32
 _pending_saves_lock = threading.Lock()
 _pending_saves: dict[tuple[str, str], tuple[Book, str, threading.Timer]] = {}
+_pending_meta_saves: dict[str, tuple[Book, threading.Timer]] = {}
+_DELTA_COMPACT_THRESHOLD = 48
 
 _LANG_SLUG_RE = re.compile(r"[^a-z0-9]+")
 logger = logging.getLogger(__name__)
@@ -35,7 +39,13 @@ logger = logging.getLogger(__name__)
 
 def is_safe_book_id(book_id: str) -> bool:
     """Return True if book_id is a non-empty single path segment safe to join under CACHE_BOOKS_DIR."""
-    return bool(book_id) and "/" not in book_id and "\\" not in book_id and ".." not in book_id
+    return (
+        bool(book_id)
+        and book_id not in (".", "..")
+        and "/" not in book_id
+        and "\\" not in book_id
+        and ".." not in book_id
+    )
 
 
 def _lang_slug(target_language: str) -> str:
@@ -54,10 +64,11 @@ def get_page_lock(book_id: str, page_idx: int) -> asyncio.Lock:
 
 
 def get_cached_pdf_doc(book_id: str, pdf_bytes: bytes | None = None) -> pymupdf.Document | None:
-    """Return a cached PyMuPDF Document handle (caller must hold pdf_doc_lock)."""
-    global _pdf_doc_cache
-    if _pdf_doc_cache is not None and _pdf_doc_cache[0] == book_id:
-        return _pdf_doc_cache[1]
+    """Return a cached PyMuPDF Document handle from a 4-slot LRU (caller must hold pdf_doc_lock)."""
+    doc = _pdf_doc_cache.get(book_id)
+    if doc is not None:
+        _pdf_doc_cache.move_to_end(book_id)
+        return doc
     src_pdf = book_source_pdf_path(book_id)
     if src_pdf.exists():
         doc = pymupdf.open(str(src_pdf))
@@ -65,25 +76,34 @@ def get_cached_pdf_doc(book_id: str, pdf_bytes: bytes | None = None) -> pymupdf.
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     else:
         return None
-    if _pdf_doc_cache is not None:
+    _pdf_doc_cache[book_id] = doc
+    _pdf_doc_cache.move_to_end(book_id)
+    while len(_pdf_doc_cache) > _PDF_DOC_CACHE_MAX:
+        _old_id, old_doc = _pdf_doc_cache.popitem(last=False)
         try:
-            _pdf_doc_cache[1].close()
+            old_doc.close()
         except Exception:
             pass
-    _pdf_doc_cache = (book_id, doc)
     return doc
 
 
 def close_cached_pdf_doc(book_id: str | None = None) -> None:
-    """Close the cached PyMuPDF handle (optionally only if matching book_id) and evict its resolver."""
-    global _pdf_doc_cache
+    """Close cached PyMuPDF handles (optionally only matching book_id) and evict resolvers."""
     with pdf_doc_lock:
-        if _pdf_doc_cache is not None and (book_id is None or _pdf_doc_cache[0] == book_id):
-            try:
-                _pdf_doc_cache[1].close()
-            except Exception:
-                pass
-            _pdf_doc_cache = None
+        if book_id is None:
+            for doc in _pdf_doc_cache.values():
+                try:
+                    doc.close()
+                except Exception:
+                    pass
+            _pdf_doc_cache.clear()
+        else:
+            doc = _pdf_doc_cache.pop(book_id, None)
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
     evict_page_resolver(book_id)
 
 
@@ -102,6 +122,10 @@ def book_cache_path(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) ->
     return book_cache_dir(sha256_hex) / f"{_lang_slug(target_language)}.json"
 
 
+def book_pages_dir(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Path:
+    return book_cache_dir(sha256_hex) / "pages" / _lang_slug(target_language)
+
+
 def book_source_pdf_path(sha256_hex: str) -> Path:
     return book_cache_dir(sha256_hex) / "source.pdf"
 
@@ -114,18 +138,17 @@ def book_annotations_path(sha256_hex: str) -> Path:
     return book_cache_dir(sha256_hex) / "annotations.json"
 
 
-def atomic_write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    tmp.replace(path)
-
-
-def atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+def save_cover_from_pdf_doc(sha256_hex: str, doc: pymupdf.Document) -> None:
+    """Save a crisp <= 280px wide JPEG thumbnail from page 0 of an already-open PyMuPDF Document."""
+    if not is_safe_book_id(sha256_hex) or len(doc) == 0:
+        return
+    try:
+        page = doc[0]
+        scale = min(1.0, 280.0 / max(1.0, page.rect.width))
+        jpg = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).tobytes("jpeg", jpg_quality=82)
+        atomic_write_bytes(book_cover_path(sha256_hex), jpg)
+    except Exception:
+        pass
 
 
 def save_cover_from_image_bytes(sha256_hex: str, img_bytes: bytes, filetype: str) -> None:
@@ -135,12 +158,7 @@ def save_cover_from_image_bytes(sha256_hex: str, img_bytes: bytes, filetype: str
     try:
         doc = pymupdf.open(stream=img_bytes, filetype=filetype)
         try:
-            if len(doc) == 0:
-                return
-            page = doc[0]
-            scale = min(1.0, 280.0 / max(1.0, page.rect.width))
-            jpg = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).tobytes("jpeg", jpg_quality=82)
-            atomic_write_bytes(book_cover_path(sha256_hex), jpg)
+            save_cover_from_pdf_doc(sha256_hex, doc)
         finally:
             doc.close()
     except Exception:
@@ -153,15 +171,51 @@ def has_pdf_source(book: Book) -> bool:
 
 
 def load_cached_book(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Book | None:
-    """Load a previously parsed Book from ~/.cache/minreader/books/{sha256}/{lang}.json if present."""
-    path = book_cache_path(sha256_hex, target_language=target_language)
-    if not path.exists():
+    """Load a previously parsed Book from ~/.cache/minreader/books/{sha256}/{lang}.json + per-page deltas."""
+    if not is_safe_book_id(sha256_hex):
         return None
+    path = book_cache_path(sha256_hex, target_language=target_language)
+    media_dir = book_media_dir(sha256_hex)
+    pages_dir = book_pages_dir(sha256_hex, target_language=target_language)
+    with cache_write_lock:
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        raw_chapters = data.get("chapters")
+        raw_media = data.get("media")
+        if isinstance(raw_chapters, list) and isinstance(raw_media, dict) and pages_dir.is_dir():
+            for p_file in pages_dir.iterdir():
+                if p_file.suffix != ".json":
+                    continue
+                try:
+                    p_idx = int(p_file.stem)
+                    if not (0 <= p_idx < len(raw_chapters)):
+                        continue
+                    delta = json.loads(p_file.read_text(encoding="utf-8"))
+                    if isinstance(delta.get("chapter"), dict):
+                        raw_chapters[p_idx] = delta["chapter"]
+                    page_prefix = f"{sha256_hex[:12]}-p{p_idx + 1}-"
+                    for old_mid in [k for k in raw_media if k.startswith(page_prefix)]:
+                        raw_media.pop(old_mid, None)
+                    for mid, mv in (delta.get("media") or {}).items():
+                        raw_media[mid] = mv
+                except Exception:
+                    continue
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return Book.from_dict(data, media_dir=book_media_dir(sha256_hex))
+        return Book.from_dict(data, media_dir=media_dir)
     except Exception:
         return None
+
+
+def load_cached_book_or_default(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Book | None:
+    """Load cached book for target_language, falling back to DEFAULT_LANGUAGE only when different."""
+    book = load_cached_book(sha256_hex, target_language)
+    if book is None and _lang_slug(target_language) != _lang_slug(DEFAULT_LANGUAGE):
+        book = load_cached_book(sha256_hex, DEFAULT_LANGUAGE)
+    return book
 
 
 def _write_book_meta(book: Book) -> None:
@@ -188,12 +242,97 @@ def _write_book_meta(book: Book) -> None:
 
 
 def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Path:
-    """Persist a parsed Book to ~/.cache/minreader/books/{sha256}/{lang}.json (thread-safe atomic write)."""
+    """Persist a full Book snapshot to {lang}.json and prune superseded per-page delta files."""
     with cache_write_lock:
         dest = book_cache_path(book.book_id, target_language=target_language)
         atomic_write_json(dest, book.to_dict(media_dir=book_media_dir(book.book_id)))
+        pages_dir = book_pages_dir(book.book_id, target_language=target_language)
+        if pages_dir.is_dir():
+            shutil.rmtree(pages_dir, ignore_errors=True)
         _write_book_meta(book)
         return dest
+
+
+def save_cached_chapter(
+    book: Book,
+    page_idx: int,
+    target_language: str = DEFAULT_LANGUAGE,
+) -> Path:
+    """Persist a single parsed page as a tiny O(1) delta file (~15 KB), auto-compacting periodically."""
+    media_dir = book_media_dir(book.book_id)
+    base_path = book_cache_path(book.book_id, target_language=target_language)
+    pages_dir = book_pages_dir(book.book_id, target_language=target_language)
+    page_prefix = f"{book.book_id[:12]}-p{page_idx + 1}-"
+    ch = book.chapters[page_idx]
+    dest = pages_dir / f"{page_idx}.json"
+    should_compact = False
+
+    with cache_write_lock:
+        if not base_path.exists():
+            skeleton = Book(
+                book_id=book.book_id,
+                title=book.title,
+                source_format=book.source_format,
+                chapters=[
+                    Chapter(
+                        chapter_id=c.chapter_id,
+                        title=c.title,
+                        is_parsed=False,
+                        group_title=c.group_title,
+                    )
+                    for c in book.chapters
+                ],
+                toc=list(book.toc),
+            )
+            atomic_write_json(base_path, skeleton.to_dict(media_dir=media_dir))
+        page_media = {
+            mid: item.to_dict(media_dir=media_dir)
+            for mid, item in book.media.items()
+            if mid.startswith(page_prefix)
+        }
+        atomic_write_json(dest, {"chapter": ch.to_dict(), "media": page_media})
+        try:
+            should_compact = sum(1 for p in pages_dir.iterdir() if p.suffix == ".json") >= _DELTA_COMPACT_THRESHOLD
+        except OSError:
+            should_compact = False
+        if should_compact:
+            atomic_write_json(base_path, book.to_dict(media_dir=media_dir))
+            shutil.rmtree(pages_dir, ignore_errors=True)
+            _write_book_meta(book)
+
+    if not should_compact:
+        schedule_meta_update(book)
+    return dest
+
+
+def schedule_meta_update(book: Book, delay: float = 1.5) -> None:
+    """Debounce tiny meta.json progress updates while pages parse in parallel."""
+    key = book.book_id
+    timer_holder: list[threading.Timer] = []
+
+    def _flush() -> None:
+        with _pending_saves_lock:
+            entry = _pending_meta_saves.get(key)
+            if entry is None or (timer_holder and entry[1] is not timer_holder[0]):
+                return
+            _pending_meta_saves.pop(key, None)
+        b = entry[0]
+        try:
+            with cache_write_lock:
+                if book_cache_dir(b.book_id).is_dir():
+                    _write_book_meta(b)
+        except Exception:
+            pass
+
+    with _pending_saves_lock:
+        old = _pending_meta_saves.get(key)
+        if old is not None:
+            old[1].cancel()
+        timer = threading.Timer(delay, _flush)
+        timer.daemon = True
+        timer_holder.append(timer)
+        _pending_meta_saves[key] = (book, timer)
+        timer.start()
 
 
 def load_reading_position(sha256_hex: str) -> tuple[int, int]:
@@ -322,16 +461,20 @@ def delete_cached_book(sha256_hex: str) -> None:
         for key in [k for k in _pending_saves if k[0] == sha256_hex]:
             _b, _lang, timer = _pending_saves.pop(key)
             timer.cancel()
+        meta_entry = _pending_meta_saves.pop(sha256_hex, None)
+        if meta_entry is not None:
+            meta_entry[1].cancel()
     close_cached_pdf_doc(sha256_hex)
     with _preview_cache_lock:
         for key in [k for k in _preview_cache if k[0] == sha256_hex]:
             _preview_cache.pop(key, None)
     for key in [k for k in _page_locks if k[0] == sha256_hex]:
         _page_locks.pop(key, None)
-    target = book_cache_dir(sha256_hex)
-    if target.exists() and target.is_dir():
-        shutil.rmtree(target, ignore_errors=True)
-        logger.info("Deleted cached book %s", sha256_hex[:12])
+    with cache_write_lock:
+        target = book_cache_dir(sha256_hex)
+        if target.exists() and target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            logger.info("Deleted cached book %s", sha256_hex[:12])
 
 
 def schedule_save_cached_book(
@@ -341,16 +484,19 @@ def schedule_save_cached_book(
 ) -> None:
     """Debounce full-book JSON cache writes so rapid parallel page parses batch into one flush."""
     key = (book.book_id, _lang_slug(target_language))
+    timer_holder: list[threading.Timer] = []
 
     def _flush() -> None:
         with _pending_saves_lock:
-            entry = _pending_saves.pop(key, None)
-        if entry is not None:
-            b, lang, _t = entry
-            try:
-                save_cached_book(b, target_language=lang)
-            except Exception:
-                pass
+            entry = _pending_saves.get(key)
+            if entry is None or (timer_holder and entry[2] is not timer_holder[0]):
+                return
+            _pending_saves.pop(key, None)
+        b, lang, _t = entry
+        try:
+            save_cached_book(b, target_language=lang)
+        except Exception:
+            pass
 
     with _pending_saves_lock:
         old = _pending_saves.get(key)
@@ -358,19 +504,29 @@ def schedule_save_cached_book(
             old[2].cancel()
         timer = threading.Timer(delay, _flush)
         timer.daemon = True
+        timer_holder.append(timer)
         _pending_saves[key] = (book, target_language, timer)
         timer.start()
 
 
 def flush_pending_saves() -> None:
-    """Flush any debounced book cache writes synchronously (called on clean shutdown or export)."""
+    """Flush any debounced book/meta cache writes synchronously (called on clean shutdown or export)."""
     with _pending_saves_lock:
         items = list(_pending_saves.values())
         _pending_saves.clear()
+        meta_items = list(_pending_meta_saves.values())
+        _pending_meta_saves.clear()
     for b, lang, timer in items:
         timer.cancel()
         try:
             save_cached_book(b, target_language=lang)
+        except Exception:
+            pass
+    for b, timer in meta_items:
+        timer.cancel()
+        try:
+            with cache_write_lock:
+                _write_book_meta(b)
         except Exception:
             pass
 
