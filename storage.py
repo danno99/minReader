@@ -31,6 +31,7 @@ _PREVIEW_CACHE_MAX = 32
 _pending_saves_lock = threading.Lock()
 _pending_saves: dict[tuple[str, str], tuple[Book, str, threading.Timer]] = {}
 _pending_meta_saves: dict[str, tuple[Book, threading.Timer]] = {}
+_delta_counts: dict[tuple[str, str], int] = {}
 _DELTA_COMPACT_THRESHOLD = 48
 
 _LANG_SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -165,60 +166,100 @@ def save_cover_from_image_bytes(sha256_hex: str, img_bytes: bytes, filetype: str
         pass
 
 
+def page_media_prefix(book_id: str, page_idx: int) -> str:
+    """Canonical media_id prefix for assets belonging to a specific 0-based PDF page."""
+    return f"{book_id[:12]}-p{page_idx + 1}-"
+
+
 def has_pdf_source(book: Book) -> bool:
     """Return True if a PDF book has raw PDF data on disk or in memory for parsing/preview."""
     return bool(book.pdf_bytes) or (bool(book.book_id) and book_source_pdf_path(book.book_id).exists())
+
+
+def _load_merged_book_dict_unlocked(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> dict | None:
+    """Load {lang}.json and fold in all pending per-page delta files (caller MUST hold cache_write_lock)."""
+    path = book_cache_path(sha256_hex, target_language=target_language)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_chapters = data.get("chapters")
+    raw_media = data.get("media")
+    pages_dir = book_pages_dir(sha256_hex, target_language=target_language)
+    if isinstance(raw_chapters, list) and isinstance(raw_media, dict) and pages_dir.is_dir():
+        for p_file in pages_dir.iterdir():
+            if p_file.suffix != ".json":
+                continue
+            try:
+                p_idx = int(p_file.stem)
+                if not (0 <= p_idx < len(raw_chapters)):
+                    continue
+                delta = json.loads(p_file.read_text(encoding="utf-8"))
+                if isinstance(delta.get("chapter"), dict):
+                    raw_chapters[p_idx] = delta["chapter"]
+                prefix = page_media_prefix(sha256_hex, p_idx)
+                for old_mid in [k for k in raw_media if k.startswith(prefix)]:
+                    raw_media.pop(old_mid, None)
+                for mid, mv in (delta.get("media") or {}).items():
+                    raw_media[mid] = mv
+            except Exception:
+                continue
+    return data
 
 
 def load_cached_book(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Book | None:
     """Load a previously parsed Book from ~/.cache/minreader/books/{sha256}/{lang}.json + per-page deltas."""
     if not is_safe_book_id(sha256_hex):
         return None
-    path = book_cache_path(sha256_hex, target_language=target_language)
     media_dir = book_media_dir(sha256_hex)
-    pages_dir = book_pages_dir(sha256_hex, target_language=target_language)
     with cache_write_lock:
-        if not path.exists():
-            return None
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return None
-        raw_chapters = data.get("chapters")
-        raw_media = data.get("media")
-        if isinstance(raw_chapters, list) and isinstance(raw_media, dict) and pages_dir.is_dir():
-            for p_file in pages_dir.iterdir():
-                if p_file.suffix != ".json":
-                    continue
-                try:
-                    p_idx = int(p_file.stem)
-                    if not (0 <= p_idx < len(raw_chapters)):
-                        continue
-                    delta = json.loads(p_file.read_text(encoding="utf-8"))
-                    if isinstance(delta.get("chapter"), dict):
-                        raw_chapters[p_idx] = delta["chapter"]
-                    page_prefix = f"{sha256_hex[:12]}-p{p_idx + 1}-"
-                    for old_mid in [k for k in raw_media if k.startswith(page_prefix)]:
-                        raw_media.pop(old_mid, None)
-                    for mid, mv in (delta.get("media") or {}).items():
-                        raw_media[mid] = mv
-                except Exception:
-                    continue
+        data = _load_merged_book_dict_unlocked(sha256_hex, target_language=target_language)
+    if data is None:
+        return None
     try:
         return Book.from_dict(data, media_dir=media_dir)
     except Exception:
         return None
 
 
-def load_cached_book_or_default(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Book | None:
-    """Load cached book for target_language, falling back to DEFAULT_LANGUAGE only when different."""
+def load_cached_book_or_default(
+    sha256_hex: str,
+    target_language: str = DEFAULT_LANGUAGE,
+    *,
+    allow_pdf_fallback: bool = False,
+) -> Book | None:
+    """Load cached book for target_language; for uncached PDF languages, return a clean unparsed skeleton."""
     book = load_cached_book(sha256_hex, target_language)
-    if book is None and _lang_slug(target_language) != _lang_slug(DEFAULT_LANGUAGE):
-        book = load_cached_book(sha256_hex, DEFAULT_LANGUAGE)
-    return book
+    if book is not None or _lang_slug(target_language) == _lang_slug(DEFAULT_LANGUAGE):
+        return book
+    default_book = load_cached_book(sha256_hex, DEFAULT_LANGUAGE)
+    if default_book is None:
+        return None
+    if default_book.source_format != "pdf" or allow_pdf_fallback:
+        return default_book
+    # Never mix original-language parsed PDF pages into a different target_language session.
+    return Book(
+        book_id=default_book.book_id,
+        title=default_book.title,
+        source_format=default_book.source_format,
+        chapters=[
+            Chapter(
+                chapter_id=c.chapter_id,
+                title=c.title,
+                is_parsed=False,
+                group_title=c.group_title,
+            )
+            for c in default_book.chapters
+        ],
+        toc=list(default_book.toc),
+    )
 
 
-def _write_book_meta(book: Book) -> None:
+def _write_book_meta(book: Book, *, parsed_chapters: int | None = None) -> None:
     """Write a tiny meta.json sidecar (preserving saved reading position) for instant Library loading."""
     meta_path = book_cache_dir(book.book_id) / "meta.json"
     existing: dict = {}
@@ -227,12 +268,17 @@ def _write_book_meta(book: Book) -> None:
             existing = json.loads(meta_path.read_text(encoding="utf-8"))
         except Exception:
             existing = {}
+    parsed_count = (
+        parsed_chapters
+        if parsed_chapters is not None
+        else sum(1 for c in book.chapters if c.is_parsed)
+    )
     payload = {
         "book_id": book.book_id,
         "title": book.title,
         "source_format": book.source_format,
         "total_chapters": len(book.chapters),
-        "parsed_chapters": sum(1 for c in book.chapters if c.is_parsed),
+        "parsed_chapters": parsed_count,
         "updated_at": time.time(),
     }
     for key in ("last_chapter_idx", "last_sentence_idx"):
@@ -243,12 +289,14 @@ def _write_book_meta(book: Book) -> None:
 
 def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Path:
     """Persist a full Book snapshot to {lang}.json and prune superseded per-page delta files."""
+    lang_key = (book.book_id, _lang_slug(target_language))
     with cache_write_lock:
         dest = book_cache_path(book.book_id, target_language=target_language)
         atomic_write_json(dest, book.to_dict(media_dir=book_media_dir(book.book_id)))
         pages_dir = book_pages_dir(book.book_id, target_language=target_language)
         if pages_dir.is_dir():
             shutil.rmtree(pages_dir, ignore_errors=True)
+        _delta_counts.pop(lang_key, None)
         _write_book_meta(book)
         return dest
 
@@ -258,13 +306,14 @@ def save_cached_chapter(
     page_idx: int,
     target_language: str = DEFAULT_LANGUAGE,
 ) -> Path:
-    """Persist a single parsed page as a tiny O(1) delta file (~15 KB), auto-compacting periodically."""
+    """Persist a single parsed page as a tiny O(1) delta file (~15 KB), safely merging on compaction."""
     media_dir = book_media_dir(book.book_id)
     base_path = book_cache_path(book.book_id, target_language=target_language)
     pages_dir = book_pages_dir(book.book_id, target_language=target_language)
-    page_prefix = f"{book.book_id[:12]}-p{page_idx + 1}-"
+    prefix = page_media_prefix(book.book_id, page_idx)
     ch = book.chapters[page_idx]
     dest = pages_dir / f"{page_idx}.json"
+    lang_key = (book.book_id, _lang_slug(target_language))
     should_compact = False
 
     with cache_write_lock:
@@ -285,20 +334,38 @@ def save_cached_chapter(
                 toc=list(book.toc),
             )
             atomic_write_json(base_path, skeleton.to_dict(media_dir=media_dir))
+            _delta_counts[lang_key] = 0
         page_media = {
             mid: item.to_dict(media_dir=media_dir)
             for mid, item in book.media.items()
-            if mid.startswith(page_prefix)
+            if mid.startswith(prefix)
         }
+        existed = dest.exists()
         atomic_write_json(dest, {"chapter": ch.to_dict(), "media": page_media})
-        try:
-            should_compact = sum(1 for p in pages_dir.iterdir() if p.suffix == ".json") >= _DELTA_COMPACT_THRESHOLD
-        except OSError:
-            should_compact = False
+        if lang_key not in _delta_counts:
+            try:
+                _delta_counts[lang_key] = sum(1 for p in pages_dir.iterdir() if p.suffix == ".json")
+            except OSError:
+                _delta_counts[lang_key] = 1
+        elif not existed:
+            _delta_counts[lang_key] += 1
+        should_compact = _delta_counts[lang_key] >= _DELTA_COMPACT_THRESHOLD
         if should_compact:
-            atomic_write_json(base_path, book.to_dict(media_dir=media_dir))
+            # Merge the on-disk snapshot + ALL pending delta files (including from other tabs/sessions)
+            # so concurrent tabs never discard each other's parsed pages.
+            merged = _load_merged_book_dict_unlocked(book.book_id, target_language=target_language)
+            if merged is None:
+                merged = book.to_dict(media_dir=media_dir)
+            atomic_write_json(base_path, merged)
             shutil.rmtree(pages_dir, ignore_errors=True)
-            _write_book_meta(book)
+            _delta_counts[lang_key] = 0
+            raw_chs = merged.get("chapters") if isinstance(merged, dict) else None
+            merged_parsed = (
+                sum(1 for c in raw_chs if isinstance(c, dict) and c.get("is_parsed", True))
+                if isinstance(raw_chs, list)
+                else None
+            )
+            _write_book_meta(book, parsed_chapters=merged_parsed)
 
     if not should_compact:
         schedule_meta_update(book)
@@ -471,6 +538,8 @@ def delete_cached_book(sha256_hex: str) -> None:
     for key in [k for k in _page_locks if k[0] == sha256_hex]:
         _page_locks.pop(key, None)
     with cache_write_lock:
+        for key in [k for k in _delta_counts if k[0] == sha256_hex]:
+            _delta_counts.pop(key, None)
         target = book_cache_dir(sha256_hex)
         if target.exists() and target.is_dir():
             shutil.rmtree(target, ignore_errors=True)

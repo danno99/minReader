@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import heapq
 import logging
+import time
 
 from nicegui import ui
 
@@ -12,7 +13,7 @@ from config import LLM_PARALLEL
 from models import Book
 from parser import parse_pdf_page_async
 from routes import register_media_items
-from storage import cache_write_lock, has_pdf_source
+from storage import cache_write_lock, has_pdf_source, page_media_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,33 @@ class ParseQueueMixin:
 
     def _queue_priority_key(self, page_idx: int) -> tuple[int, int]:
         return (abs(page_idx - self.state.chapter_idx), 0 if page_idx >= self.state.chapter_idx else 1)
+
+    def _enqueue_page(self, page_idx: int) -> None:
+        if page_idx in self.pending_pages:
+            return
+        self.pending_pages.add(page_idx)
+        heap = getattr(self, "_queue_heap", None)
+        if heap is not None and getattr(self, "_queue_heap_anchor", None) == self.state.chapter_idx:
+            dist, side = self._queue_priority_key(page_idx)
+            heapq.heappush(heap, (dist, side, page_idx))
+
+    def _pop_next_pending(self) -> int | None:
+        """Pop the highest-priority pending page in O(log n) amortized time using a lazy priority heap."""
+        if not self.pending_pages:
+            return None
+        anchor = self.state.chapter_idx
+        heap: list[tuple[int, int, int]] | None = getattr(self, "_queue_heap", None)
+        if heap is None or getattr(self, "_queue_heap_anchor", None) != anchor or not heap:
+            heap = [(*self._queue_priority_key(p), p) for p in self.pending_pages]
+            heapq.heapify(heap)
+            self._queue_heap = heap
+            self._queue_heap_anchor = anchor
+        while heap:
+            _dist, _side, p = heapq.heappop(heap)
+            if p in self.pending_pages:
+                self.pending_pages.discard(p)
+                return p
+        return None
 
     def _set_llm_busy(self, delta: int) -> None:
         self.inflight_llm_count = max(0, self.inflight_llm_count + delta)
@@ -43,6 +71,8 @@ class ParseQueueMixin:
     def _cancel_parse_tasks(self) -> None:
         self.pending_pages.clear()
         self.force_vision_pages.clear()
+        self._queue_heap = []
+        self._queue_heap_anchor = None
         for task in list(self.active_workers.values()):
             if not task.done():
                 task.cancel()
@@ -50,22 +80,29 @@ class ParseQueueMixin:
         for p_idx in list(self.page_waiters.keys()):
             self._resolve_waiters(p_idx, asyncio.CancelledError())
         try:
-            self._update_header_status()
+            self._update_header_status(force=True)
         except Exception:
             pass
 
     async def _preempt_background_pages(self, exclude: int | None = None) -> None:
         """Cancel in-flight speculative pages (no active waiters) and re-queue them so urgent work runs first."""
-        cancelled: list[asyncio.Task] = []
+        cancelled: list[tuple[int, asyncio.Task]] = []
         self._preempting = True
         try:
             for p_idx, task in list(self.active_workers.items()):
-                if p_idx != exclude and p_idx not in self.page_waiters and not task.done():
+                if task.done():
+                    self.active_workers.pop(p_idx, None)
+                    continue
+                if p_idx != exclude and p_idx not in self.page_waiters:
                     task.cancel()
-                    self.pending_pages.add(p_idx)
-                    cancelled.append(task)
+                    self._enqueue_page(p_idx)
+                    cancelled.append((p_idx, task))
             if cancelled:
-                await asyncio.gather(*cancelled, return_exceptions=True)
+                await asyncio.gather(*(t for _, t in cancelled), return_exceptions=True)
+                # Explicitly remove cancelled workers even if cancelled before their coroutine body started.
+                for p_idx, task in cancelled:
+                    if self.active_workers.get(p_idx) is task:
+                        self.active_workers.pop(p_idx, None)
         finally:
             self._preempting = False
 
@@ -77,7 +114,7 @@ class ParseQueueMixin:
             self._enqueue_full_book(self.state.book)
         else:
             self._pump_queue(self.state.book)
-        self._update_header_status()
+        self._update_header_status(force=True)
 
     def _pump_queue(self, book: Book) -> None:
         """Fill free LLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
@@ -85,15 +122,20 @@ class ParseQueueMixin:
             return
         if self.state.book is not book or book.source_format != "pdf" or not has_pdf_source(book):
             return
+        for p_idx, task in list(self.active_workers.items()):
+            if task.done():
+                self.active_workers.pop(p_idx, None)
         while self.lookup_inflight == 0 and len(self.active_workers) < LLM_PARALLEL and self.pending_pages:
             if self.parse_paused:
                 urgent = [p for p in self.pending_pages if p in self.page_waiters]
                 if not urgent:
                     break
                 next_page = min(urgent, key=self._queue_priority_key)
+                self.pending_pages.discard(next_page)
             else:
-                next_page = min(self.pending_pages, key=self._queue_priority_key)
-            self.pending_pages.discard(next_page)
+                next_page = self._pop_next_pending()
+                if next_page is None:
+                    break
             if not (0 <= next_page < len(book.chapters)) or book.chapters[next_page].is_parsed:
                 self._resolve_waiters(next_page)
                 continue
@@ -101,7 +143,7 @@ class ParseQueueMixin:
                 continue
             self.active_workers[next_page] = asyncio.create_task(self._run_page_worker(book, next_page))
         try:
-            self._update_header_status()
+            self._update_header_status(force=not (self.active_workers or self.pending_pages))
         except Exception:
             pass
 
@@ -111,7 +153,7 @@ class ParseQueueMixin:
             return
         for i in range(start_idx, min(len(book.chapters), start_idx + LLM_PARALLEL)):
             if not book.chapters[i].is_parsed and i not in self.active_workers:
-                self.pending_pages.add(i)
+                self._enqueue_page(i)
         self._pump_queue(book)
 
     def _enqueue_full_book(self, book: Book) -> None:
@@ -120,7 +162,7 @@ class ParseQueueMixin:
             return
         for i, ch in enumerate(book.chapters):
             if not ch.is_parsed and i not in self.active_workers:
-                self.pending_pages.add(i)
+                self._enqueue_page(i)
         self._pump_queue(book)
 
     async def _run_page_worker(self, book: Book, page_idx: int) -> None:
@@ -137,9 +179,9 @@ class ParseQueueMixin:
                 llm_api_key=self.state.llm_api_key,
                 use_text_layer=self.state.smart_hybrid and not force_vision,
             )
-            page_prefix = f"{book.book_id[:12]}-p{page_idx + 1}-"
+            prefix = page_media_prefix(book.book_id, page_idx)
             with cache_write_lock:
-                new_media = [(mid, item) for mid, item in book.media.items() if mid.startswith(page_prefix)]
+                new_media = [(mid, item) for mid, item in book.media.items() if mid.startswith(prefix)]
             if new_media:
                 register_media_items(new_media)
             if self.state.book is book:
@@ -217,7 +259,12 @@ class ParseQueueMixin:
         if self.state.book is book and 0 <= idx < len(book.chapters) and book.chapters[idx].is_parsed and book.chapters[idx] is not prev_chapter:
             ui.notify(f"Re-parsed {book.chapters[idx].title} (Vision)", type="positive")
 
-    def _update_header_status(self, suffix: str = "") -> None:
+    def _update_header_status(self, suffix: str = "", *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and not suffix and (self.active_workers or self.pending_pages):
+            if now - getattr(self, "_last_status_update_ts", 0.0) < 0.25:
+                return
+        self._last_status_update_ts = now
         total = len(self.state.book.chapters)
         if not self.state.book.book_id or total == 0:
             self.last_queue_sig = None

@@ -221,6 +221,46 @@ html, body {
   background-color: var(--border-subtle);
 }
 
+.reader-canvas .parse-source-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: none;
+  line-height: 1.25;
+  padding: 2px 7px;
+  border-radius: 999px;
+  vertical-align: middle;
+  user-select: none;
+}
+
+.reader-canvas:not(.is-pdf) h1.reader-chapter-title .parse-source-badge {
+  margin-left: 0.55rem;
+  opacity: 0.72;
+}
+
+.reader-canvas .parse-source-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 0.45rem;
+  opacity: 0.72;
+}
+
+.reader-canvas .parse-source-local {
+  background-color: var(--bg-pill);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.reader-canvas .parse-source-llm {
+  background-color: var(--highlight-bg);
+  border: 1px solid var(--highlight-ring);
+  color: var(--highlight-text);
+}
+
 .reader-canvas.is-pdf .reader-section {
   border-bottom: none;
   padding-bottom: 0.6rem;
@@ -228,6 +268,10 @@ html, body {
 }
 
 .reader-section {
+  padding-top: 4px;
+  margin-top: -4px;
+  padding-inline: 8px;
+  margin-inline: -8px;
   padding-bottom: 1.35rem;
   margin-bottom: 1.35rem;
   border-bottom: 1px solid var(--border-subtle);

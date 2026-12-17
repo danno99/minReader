@@ -74,61 +74,100 @@ async def post_chat_completion_async(
     llm_model: str = DEFAULT_LLM_MODEL,
     llm_api_key: str = DEFAULT_LLM_API_KEY,
     error_prefix: str = "LLM API request failed",
+    *,
+    allow_empty: bool = False,
+    max_retries: int = 2,
 ) -> str:
-    """POST to /chat/completions with thinking disabled, caching fallback if a cloud API rejects extra kwargs."""
+    """POST to /chat/completions with thinking disabled, response validation, and bounded exponential backoff."""
     endpoint = _chat_completions_url(llm_url)
     body = dict(payload)
     if llm_model and llm_model.strip():
         body["model"] = llm_model.strip()
     headers = {"Authorization": f"Bearer {llm_api_key.strip()}"} if llm_api_key and llm_api_key.strip() else {}
     client = _get_http_client()
-    t0 = time.perf_counter()
-    try:
-        if endpoint in _NO_THINKING_KWARGS_ENDPOINTS:
-            resp = await client.post(endpoint, json=body, headers=headers)
-        else:
-            req_payload = {
-                **body,
-                "chat_template_kwargs": {"enable_thinking": False},
-                "thinking_budget_tokens": 0,
-            }
-            resp = await client.post(endpoint, json=req_payload, headers=headers)
-            if resp.status_code in (400, 422):
+    attempts = max(1, int(max_retries) + 1)
+    last_exc: Exception | None = None
+
+    for attempt in range(attempts):
+        t0 = time.perf_counter()
+        retryable = False
+        try:
+            if endpoint in _NO_THINKING_KWARGS_ENDPOINTS:
                 resp = await client.post(endpoint, json=body, headers=headers)
-                if resp.is_success:
-                    _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
-                    logger.info("Endpoint %s rejected thinking kwargs; caching plain request mode", endpoint)
-        if resp.is_error:
-            body_preview = (resp.text or "").strip()[:300]
-            raise RuntimeError(f"HTTP {resp.status_code}" + (f": {body_preview}" if body_preview else ""))
-        data = resp.json()
-        if not isinstance(data, dict):
-            raise RuntimeError(f"Unexpected JSON response type: {type(data).__name__}")
-        if data.get("error"):
-            err_obj = data["error"]
-            err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
-            raise RuntimeError(f"API error: {err_msg}")
-        choices = data.get("choices")
-        if not isinstance(choices, list) or not choices:
-            raise RuntimeError("API returned empty choices list")
-        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
-        if not isinstance(msg, dict):
-            raise RuntimeError("API response missing choices[0].message")
-        content = str(msg.get("content") or "")
-        logger.debug(
-            "POST %s -> %d (%.2fs, model=%s)",
-            endpoint,
-            resp.status_code,
-            time.perf_counter() - t0,
-            body.get("model") or "default",
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        detail = str(exc) or type(exc).__name__
-        logger.warning("%s at %s: %s", error_prefix, endpoint, detail)
-        raise RuntimeError(f"{error_prefix} at {endpoint}: {detail}") from exc
-    return strip_thinking(content)
+            else:
+                req_payload = {
+                    **body,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "thinking_budget_tokens": 0,
+                }
+                resp = await client.post(endpoint, json=req_payload, headers=headers)
+                if resp.status_code in (400, 422):
+                    resp = await client.post(endpoint, json=body, headers=headers)
+                    if resp.is_success:
+                        _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
+                        logger.info("Endpoint %s rejected thinking kwargs; caching plain request mode", endpoint)
+            if resp.is_error:
+                retryable = resp.status_code in (408, 429) or resp.status_code >= 500
+                body_preview = (resp.text or "").strip()[:300]
+                raise RuntimeError(f"HTTP {resp.status_code}" + (f": {body_preview}" if body_preview else ""))
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise RuntimeError(f"Unexpected JSON response type: {type(data).__name__}")
+            if data.get("error"):
+                err_obj = data["error"]
+                err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
+                raise RuntimeError(f"API error: {err_msg}")
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                retryable = True
+                raise RuntimeError("API returned empty choices list")
+            choice0 = choices[0]
+            finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
+            if finish_reason == "length":
+                retryable = True
+                raise RuntimeError("LLM response truncated (finish_reason=length)")
+            msg = choice0.get("message")
+            if not isinstance(msg, dict):
+                raise RuntimeError("API response missing choices[0].message")
+            content = str(msg.get("content") or "")
+            cleaned = strip_thinking(content)
+            if not allow_empty and not cleaned.strip():
+                retryable = True
+                raise RuntimeError("LLM returned empty response")
+            logger.debug(
+                "POST %s -> %d (%.2fs, model=%s)",
+                endpoint,
+                resp.status_code,
+                time.perf_counter() - t0,
+                body.get("model") or "default",
+            )
+            return cleaned
+        except asyncio.CancelledError:
+            raise
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            last_exc = exc
+            retryable = True
+        except Exception as exc:
+            last_exc = exc
+
+        if retryable and attempt + 1 < attempts:
+            delay = min(4.0, 0.5 * (2**attempt))
+            logger.info(
+                "%s at %s (%s); retrying %d/%d in %.1fs",
+                error_prefix,
+                endpoint,
+                str(last_exc) or type(last_exc).__name__,
+                attempt + 1,
+                attempts - 1,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            continue
+        break
+
+    detail = (str(last_exc) if last_exc else "unknown error") or type(last_exc).__name__
+    logger.warning("%s at %s: %s", error_prefix, endpoint, detail)
+    raise RuntimeError(f"{error_prefix} at {endpoint}: {detail}") from last_exc
 
 
 async def post_vision_completion_async(

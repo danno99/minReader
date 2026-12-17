@@ -76,7 +76,25 @@
     }
   }
 
-  function fetchAndHydrate(indices, centerIdx, force) {
+  function findViewportAnchor() {
+    if (!state.sections || !state.sections.length) return null;
+    const sections = state.sections;
+    const n = sections.length;
+    const anchorY = 80;
+    let lo = 0;
+    let hi = n - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sections[mid].getBoundingClientRect().bottom < anchorY) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return sections[lo] || null;
+  }
+
+  function fetchAndHydrate(indices, centerIdx, force, pinnedAnchorIdx) {
     if (!state.sessionId || !indices.length) return Promise.resolve();
     const gen = state.mountGen;
     const toFetch = [];
@@ -108,7 +126,17 @@
         const data = await resp.json();
         if (gen !== state.mountGen) return;
         const keys = Object.keys(data);
-        let scrollDelta = 0;
+        const skipDrift = pinnedAnchorIdx === -1;
+        const anchorEl = skipDrift
+          ? null
+          : (
+            typeof pinnedAnchorIdx === 'number' &&
+            state.sections &&
+            state.sections[pinnedAnchorIdx]
+          )
+            ? state.sections[pinnedAnchorIdx]
+            : (state.mode === 'continuous' ? findViewportAnchor() : null);
+        const anchorTopBefore = anchorEl ? anchorEl.getBoundingClientRect().top : null;
         for (let i = 0; i < keys.length; i++) {
           const idx = parseInt(keys[i], 10);
           // Ignore stale responses if a newer force-refresh for this chapter superseded us.
@@ -116,8 +144,6 @@
           const entry = data[keys[i]];
           const el = document.getElementById('chapter-' + idx);
           if (el && entry && typeof entry.html === 'string') {
-            const beforeRect = el.getBoundingClientRect();
-            const isAboveViewport = beforeRect.bottom < 0;
             if (state.activeWordEl && el.contains(state.activeWordEl)) {
               state.activeWordEl = null;
               state.activeChapterIdx = null;
@@ -129,16 +155,17 @@
             el.style.minHeight = '';
             state.hydratedSet.add(idx);
             enhanceContent(el, idx);
-            if (isAboveViewport) {
-              const afterH = el.getBoundingClientRect().height;
-              scrollDelta += (afterH - beforeRect.height);
-            }
           }
         }
-        if (Math.abs(scrollDelta) > 1 && performance.now() >= state.suppressObserverUntil) {
-          window.scrollBy(0, scrollDelta);
-        }
         if (typeof centerIdx === 'number') evictFarSections(centerIdx);
+        // Compensate ONLY the actual residual drift of the anchored section (never double-scroll with Chromium overflow-anchor).
+        if (anchorEl && anchorEl.isConnected && anchorTopBefore !== null) {
+          const drift = anchorEl.getBoundingClientRect().top - anchorTopBefore;
+          if (Math.abs(drift) > 1) {
+            state.suppressObserverUntil = Math.max(state.suppressObserverUntil, performance.now() + 220);
+            window.scrollBy(0, drift);
+          }
+        }
       } catch (e) {
       } finally {
         if (gen === state.mountGen) {
@@ -157,13 +184,13 @@
     return waitPromises.length === 1 ? fetchPromise : Promise.all(waitPromises);
   }
 
-  function hydrateWindowAround(centerIdx, back, ahead) {
+  function hydrateWindowAround(centerIdx, back, ahead, pinnedAnchorIdx) {
     if (!state.sections || !state.sections.length) return Promise.resolve();
     const lo = Math.max(0, centerIdx - back);
     const hi = Math.min(state.sections.length - 1, centerIdx + ahead);
     const list = [];
     for (let i = lo; i <= hi; i++) list.push(i);
-    return fetchAndHydrate(list, centerIdx, false);
+    return fetchAndHydrate(list, centerIdx, false, pinnedAnchorIdx);
   }
 
   async function ensureChapterReady(chapterIdx, back, ahead) {
@@ -422,7 +449,7 @@
         el.scrollIntoView({ block: 'start', behavior: instant ? 'auto' : 'smooth' });
       }
       // Expand buffer lazily after landing so jump feels instantaneous.
-      hydrateWindowAround(chapterIdx, HYDRATE_BACK, HYDRATE_AHEAD);
+      hydrateWindowAround(chapterIdx, HYDRATE_BACK, HYDRATE_AHEAD, chapterIdx);
     },
 
     mountContinuous(sessionId, totalChapters, targetIdx, parsedBits) {
@@ -458,19 +485,26 @@
       attachContentObservers();
 
       // Phase 1: hydrate only the immediate viewport [targetIdx-1 .. targetIdx+2] for instant paint,
-      // then scroll to targetIdx and lazily fill the surrounding buffer.
-      const p = hydrateWindowAround(targetIdx, 1, 2).then(() => {
+      // then snap to targetIdx and lazily fill the surrounding buffer anchored to targetIdx.
+      const p = hydrateWindowAround(targetIdx, 1, 2, -1).then(() => {
         if (gen !== state.mountGen) return;
-        state.suppressObserverUntil = performance.now() + 500;
-        if (targetIdx > 0) {
-          const sec = document.getElementById('chapter-' + targetIdx);
-          if (sec) sec.scrollIntoView({ block: 'start', behavior: 'auto' });
-        } else {
-          window.scrollTo({ top: 0, behavior: 'auto' });
-        }
-        setTimeout(() => {
-          if (gen === state.mountGen) hydrateWindowAround(targetIdx, HYDRATE_BACK, HYDRATE_AHEAD);
-        }, 60);
+        const snap = () => {
+          if (gen !== state.mountGen) return;
+          state.suppressObserverUntil = performance.now() + 600;
+          if (targetIdx > 0) {
+            const sec = document.getElementById('chapter-' + targetIdx);
+            if (sec) sec.scrollIntoView({ block: 'start', behavior: 'auto' });
+          } else {
+            window.scrollTo({ top: 0, behavior: 'auto' });
+          }
+        };
+        snap();
+        requestAnimationFrame(() => {
+          snap();
+          setTimeout(() => {
+            if (gen === state.mountGen) hydrateWindowAround(targetIdx, HYDRATE_BACK, HYDRATE_AHEAD, targetIdx);
+          }, 80);
+        });
       });
       state.pendingMountPromise = p;
     },

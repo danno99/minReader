@@ -287,7 +287,7 @@ def _probe_margin_offset(doc: pymupdf.Document) -> int | None:
     for p_idx in sample_indices:
         page = doc[p_idx]
         ph = max(1.0, page.rect.height)
-        for blk in page.get_text("dict").get("blocks", ()):
+        for blk in page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES).get("blocks", ()):
             if blk.get("type") != 0:
                 continue
             for ln in blk.get("lines", ()):
@@ -407,7 +407,11 @@ def is_italic_font(font: str, flags: int) -> bool:
 def collect_page_spans(page: pymupdf.Page, *, text_dict: dict | None = None) -> list[PageSpan]:
     """Return raw text spans (x0, y0, x1, y1, text, size, is_bold, is_italic) on `page`."""
     out: list[PageSpan] = []
-    raw_dict = page.get_text("dict") if text_dict is None else text_dict
+    raw_dict = (
+        page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+        if text_dict is None
+        else text_dict
+    )
     for blk in raw_dict.get("blocks", ()):
         if blk.get("type") != 0:
             continue

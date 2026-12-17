@@ -38,6 +38,36 @@ _session_books: OrderedDict[str, Book] = OrderedDict()
 _SESSION_BOOKS_MAX = 32
 
 
+def format_parse_source_badge(parse_source: str) -> str:
+    """Format a compact HTML pill describing which engine/model parsed a page."""
+    raw = (parse_source or "").strip()
+    if not raw:
+        return ""
+    kind, _, model = raw.partition(":")
+    kind_l = kind.lower()
+    model = model.strip()
+    if len(model) > 28:
+        model = model[:27] + "…"
+    is_llm = kind_l.startswith(("vision", "llm"))
+    base_labels = {
+        "text": ("Direct Text", "Parsed directly from PDF text layer (no LLM)"),
+        "toc": ("Direct TOC", "Parsed deterministically from PDF table of contents"),
+        "index": ("Direct Index", "Parsed deterministically from PDF index"),
+        "blank": ("Blank", "Blank PDF page"),
+        "epub": ("EPUB", "Native EPUB HTML"),
+        "vision": ("Vision", "Parsed by Vision LLM"),
+        "llm-text": ("LLM Text", "Formatted/translated by Text LLM"),
+        "vision-toc": ("Vision TOC", "Parsed by Vision LLM (TOC)"),
+        "vision-index": ("Vision Index", "Parsed by Vision LLM (Index)"),
+    }
+    label, tip = base_labels.get(kind_l, (kind.upper(), f"Parsed by {raw}"))
+    if model:
+        label = f"{label} · {model}"
+        tip = f"{tip} ({model})"
+    cls = "parse-source-badge parse-source-llm" if is_llm else "parse-source-badge parse-source-local"
+    return f'<span class="{cls}" title="{html.escape(tip)}">{html.escape(label)}</span>'
+
+
 def render_chapter_html(chapter: Chapter) -> str:
     """Render a chapter's pre-built HTML (or waiting placeholder for unparsed PDF pages)."""
     label = chapter_divider_label(chapter)
@@ -48,7 +78,17 @@ def render_chapter_html(chapter: Chapter) -> str:
             f"<span>Waiting to parse {html.escape(chapter.title)}...</span>"
             f"</p>"
         )
-    return chapter.rendered_html or f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>'
+    rendered = chapter.rendered_html or f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>'
+    badge = format_parse_source_badge(chapter.parse_source)
+    if badge:
+        marker = '<h1 class="reader-chapter-title">'
+        start = rendered.find(marker)
+        if start != -1:
+            end = rendered.find("</h1>", start + len(marker))
+            if end != -1:
+                return f"{rendered[:end]} {badge}{rendered[end:]}"
+        return f'<div class="parse-source-row">{badge}</div>\n{rendered}'
+    return rendered
 
 
 def register_media_items(items: dict[str, MediaItem] | list[tuple[str, MediaItem]]) -> None:
@@ -232,7 +272,7 @@ def register_routes() -> None:
         if fmt_clean not in ("md", "epub"):
             raise HTTPException(status_code=400, detail="Unsupported export format")
         await asyncio.to_thread(flush_pending_saves)
-        book = await asyncio.to_thread(load_cached_book_or_default, book_id, lang)
+        book = await asyncio.to_thread(load_cached_book_or_default, book_id, lang, allow_pdf_fallback=True)
         if book is None or not book.chapters:
             raise HTTPException(status_code=404, detail="Cached book not found")
         ascii_slug = safe_filename_slug(book.title, ascii_only=True)

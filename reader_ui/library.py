@@ -318,6 +318,7 @@ class LibraryMixin:
         set_session_book(self.client.id, book)
         self.state.book = book
         self.state.hardcover_book = load_hardcover_link(book.book_id)
+        resume_sent = 0
         if (
             self.state.hardcover_token.strip()
             and self.state.hardcover_auto_sync
@@ -330,7 +331,7 @@ class LibraryMixin:
                 len(book.chapters),
             )
         else:
-            resume_ch, _resume_sent = load_reading_position(book.book_id)
+            resume_ch, resume_sent = load_reading_position(book.book_id)
         resume_ch = min(resume_ch, max(0, len(book.chapters) - 1))
         self.state.chapter_idx = resume_ch
         self.opened_chapter_idx = resume_ch
@@ -362,6 +363,13 @@ class LibraryMixin:
         await self.render_book_view(resume_ch)
         if expected_gen != self.book_generation:
             return
+        if resume_sent > 0 and 0 <= resume_ch < len(book.chapters):
+            resumed_ch = book.chapters[resume_ch]
+            if resumed_ch.is_parsed and resumed_ch.sentences:
+                clamped_sent = min(resume_sent, len(resumed_ch.sentences) - 1)
+                self.state.sentence_idx = clamped_sent
+                self.state.word_id = resumed_ch.sentences[clamped_sent].w0
+                self.js(f"window.minReader.jumpToWord({resume_ch}, {self.state.word_id});")
         self._push_highlights_to_client()
         self._update_header_status("cached" if from_cache else "")
 

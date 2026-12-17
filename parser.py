@@ -38,6 +38,7 @@ from storage import (
     get_cached_pdf_doc,
     get_page_lock,
     load_cached_book,
+    page_media_prefix,
     pdf_doc_lock,
     save_cached_book,
     save_cached_chapter,
@@ -709,9 +710,9 @@ def open_pdf_lazy(
 def _purge_page_media(book: Book, page_idx: int, keep_ids: set[str] | None = None) -> None:
     """Remove stale in-memory media entries for a given PDF page (preserves shared disk PNGs for other languages)."""
     kept = keep_ids or set()
-    page_prefix = f"{book.book_id[:12]}-p{page_idx + 1}-"
+    prefix = page_media_prefix(book.book_id, page_idx)
     with cache_write_lock:
-        for old_id in [k for k in book.media if k.startswith(page_prefix) and k not in kept]:
+        for old_id in [k for k in book.media if k.startswith(prefix) and k not in kept]:
             book.media.pop(old_id, None)
 
 
@@ -798,9 +799,95 @@ def _strip_span_prefix(
     return out
 
 
+_TEXT_ONLY_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+
+
+def _strip_invisible_spans(page: pymupdf.Page, text_dict: dict) -> dict:
+    """Remove invisible/hidden PDF spans (render_mode=3/opacity=0, tiny <2.2pt anchors, white-on-white text)."""
+    blocks = text_dict.get("blocks")
+    if not blocks:
+        return text_dict
+
+    has_visible = False
+    has_near_white = False
+    for blk in blocks:
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines") or ():
+            for sp in ln.get("spans") or ():
+                if not str(sp.get("text") or "").strip():
+                    continue
+                alpha = int(sp.get("alpha", 255))
+                sz = float(sp.get("size") or 10.0)
+                if alpha > 8 and sz >= 2.2:
+                    has_visible = True
+                    c = int(sp.get("color", 0))
+                    if ((c >> 16) & 255) >= 245 and ((c >> 8) & 255) >= 245 and (c & 255) >= 245:
+                        has_near_white = True
+
+    dark_bg_rects: list[pymupdf.Rect] | None = None
+    if has_near_white:
+        dark_bg_rects = []
+        try:
+            for d in page.get_drawings():
+                fill = d.get("fill")
+                r = d.get("rect")
+                if r is not None and fill is not None and any(float(ch) < 0.92 for ch in fill):
+                    dark_bg_rects.append(r)
+        except Exception:
+            pass
+        try:
+            for img in page.get_images(full=True):
+                for r in page.get_image_rects(img[0]):
+                    dark_bg_rects.append(r)
+        except Exception:
+            pass
+
+    for blk in blocks:
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines") or ():
+            spans = ln.get("spans")
+            if not spans:
+                continue
+            kept: list[dict] = []
+            for sp in spans:
+                txt = str(sp.get("text") or "")
+                if not txt:
+                    continue
+                if txt.strip():
+                    alpha = int(sp.get("alpha", 255))
+                    if has_visible and alpha <= 8:
+                        continue
+                    sz = float(sp.get("size") or 10.0)
+                    if sz < 2.2:
+                        continue
+                    sb = sp.get("bbox")
+                    if sb and ((float(sb[2]) - float(sb[0])) < 0.5 or (float(sb[3]) - float(sb[1])) < 0.5):
+                        continue
+                    if dark_bg_rects is not None:
+                        c = int(sp.get("color", 0))
+                        if ((c >> 16) & 255) >= 245 and ((c >> 8) & 255) >= 245 and (c & 255) >= 245:
+                            if sb:
+                                cx = (float(sb[0]) + float(sb[2])) * 0.5
+                                cy = (float(sb[1]) + float(sb[3])) * 0.5
+                                on_dark_bg = any(
+                                    r.x0 - 2.0 <= cx <= r.x1 + 2.0 and r.y0 - 2.0 <= cy <= r.y1 + 2.0
+                                    for r in dark_bg_rects
+                                )
+                                if not on_dark_bg:
+                                    continue
+                kept.append(sp)
+            ln["spans"] = kept
+    return text_dict
+
+
 def _get_clean_text_dict(page: pymupdf.Page) -> dict:
-    """Prefer TEXT_INHIBIT_SPACES when the PDF has real spaces, avoiding fake kerning/tracking splits."""
-    inhibit = page.get_text("dict", sort=True, flags=pymupdf.TEXTFLAGS_DICT | pymupdf.TEXT_INHIBIT_SPACES)
+    """Prefer TEXT_INHIBIT_SPACES when the PDF has real spaces, avoiding fake kerning splits & image decoding."""
+    inhibit = _strip_invisible_spans(
+        page,
+        page.get_text("dict", sort=True, flags=_TEXT_ONLY_DICT_FLAGS | pymupdf.TEXT_INHIBIT_SPACES),
+    )
     texts: list[str] = []
     for blk in inhibit.get("blocks") or ():
         if blk.get("type") != 0:
@@ -814,7 +901,7 @@ def _get_clean_text_dict(page: pymupdf.Page) -> dict:
     spaces = joined.count(" ")
     if non_ws >= 40 and (spaces / max(1, non_ws)) >= 0.08 and not _GLUED_ALPHA_WORD_RE.search(joined):
         return inhibit
-    return page.get_text("dict", sort=True)
+    return _strip_invisible_spans(page, page.get_text("dict", sort=True, flags=_TEXT_ONLY_DICT_FLAGS))
 
 
 def _inspect_prose_page_pixels(
@@ -958,6 +1045,8 @@ def _extract_hybrid_markdown(
             for sp in ln.get("spans") or ():
                 txt = str(sp.get("text") or "")
                 if not txt:
+                    continue
+                if txt.strip() and int(sp.get("alpha", 255)) <= 8:
                     continue
                 font = str(sp.get("font") or "")
                 fl = font.lower()
@@ -1288,7 +1377,33 @@ def _extract_hybrid_markdown(
                 if prev_cy1 is not None and (cy0 - prev_cy1) > max(6.0, code_sz * 0.9):
                     code_lines.append("")
                 indent_spaces = max(0, min(32, round((cx0 - base_x) / char_w)))
-                raw_code_ln = "".join(s[0] for s in c_spans).rstrip()
+                code_parts: list[str] = []
+                prev_sx1: float | None = None
+                prev_mono = False
+                for txt, sz, is_mono, _ib, _ii, sx0, sx1 in c_spans:
+                    if not txt:
+                        continue
+                    if prev_sx1 is not None:
+                        gap = sx0 - prev_sx1
+                        min_gap = max(1.8, char_w * 0.40) if (prev_mono and is_mono) else max(3.5, char_w * 0.70)
+                        is_mixed_call_paren = (
+                            not (prev_mono and is_mono)
+                            and code_parts
+                            and (code_parts[-1][-1:].isalnum() or code_parts[-1][-1:] == "_")
+                            and txt[:1] == "("
+                        )
+                        if (
+                            gap >= min_gap
+                            and not is_mixed_call_paren
+                            and code_parts
+                            and not code_parts[-1][-1:].isspace()
+                            and not txt[:1].isspace()
+                        ):
+                            code_parts.append(" " * max(1, min(16, round(gap / char_w))))
+                    code_parts.append(txt)
+                    prev_sx1 = max(prev_sx1, sx1) if prev_sx1 is not None else sx1
+                    prev_mono = is_mono
+                raw_code_ln = "".join(code_parts).rstrip()
                 code_lines.append((" " * indent_spaces) + raw_code_ln.lstrip() if indent_spaces else raw_code_ln)
                 prev_cy1 = cy1
             lang = _detect_code_language(code_lines)
@@ -1610,6 +1725,7 @@ def _extract_page_images(
     page_text_len: int | None = None,
     raw_images: list | None = None,
     drawings: list[dict] | None = None,
+    raw_dict: dict | None = None,
     out_uncaptured_fig_gap: list[bool] | None = None,
 ) -> tuple[
     list[tuple[str, str]],
@@ -1908,8 +2024,47 @@ def _extract_page_images(
             next_t2.append(cur)
         merged_t2 = next_t2
 
+    # Pre-collect span font-mono stats once (from raw_dict if provided) so Tier 2 rejects styled code/terminal boxes.
+    span_mono_boxes: list[tuple[float, float, float, float, int, bool]] | None = None
+
+    def _rect_is_monospace_box(r: pymupdf.Rect) -> bool:
+        nonlocal span_mono_boxes
+        if span_mono_boxes is None:
+            td = raw_dict if raw_dict is not None else page.get_text("dict")
+            span_mono_boxes = []
+            for blk in td.get("blocks", ()):
+                if blk.get("type") != 0:
+                    continue
+                for ln in blk.get("lines", ()):
+                    for sp in ln.get("spans", ()):
+                        txt = (sp.get("text") or "").strip()
+                        if not txt:
+                            continue
+                        sb = sp.get("bbox")
+                        if not sb:
+                            continue
+                        span_mono_boxes.append((
+                            float(sb[0]),
+                            float(sb[1]),
+                            float(sb[2]),
+                            float(sb[3]),
+                            len(txt),
+                            _is_mono_font(str(sp.get("font") or ""), int(sp.get("flags") or 0)),
+                        ))
+        total_c = 0
+        mono_c = 0
+        for sx0, sy0, sx1, sy1, nch, is_m in span_mono_boxes:
+            cx, cy = (sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5
+            if r.x0 - 2.0 <= cx <= r.x1 + 2.0 and r.y0 - 2.0 <= cy <= r.y1 + 2.0:
+                total_c += nch
+                if is_m:
+                    mono_c += nch
+        return total_c >= 8 and (mono_c / total_c) >= 0.65
+
     for rect in merged_t2:
-        is_short_strip_diagram = rect.width >= 80 and 13 <= rect.height < 20 and (rect.width * rect.height) >= 1800
+        is_short_strip_diagram = (
+            80 <= rect.width <= pw * 0.65 and 13 <= rect.height < 20 and (rect.width * rect.height) >= 1800
+        )
         if not is_short_strip_diagram and (rect.width < 36 or rect.height < 20 or (rect.width * rect.height) < 2500):
             continue
         overlapping_rasters = [
@@ -1927,14 +2082,25 @@ def _extract_page_images(
         has_fig_caption_below = any((rect.y1 - 2.0) <= cy <= (rect.y1 + 48.0) for cy in fig_caption_ys)
         x0, y0, x1, y1 = rect.x0 - 1, rect.y0 - 1, rect.x1 + 1, rect.y1 + 1
         min_paths = 2 if has_fig_caption_below else 3
-        path_count = 0
+        inner_rects: list[pymupdf.Rect] = []
         for dr in drawing_rects:
             if dr.x1 >= x0 and dr.x0 <= x1 and dr.y1 >= y0 and dr.y0 <= y1:
-                path_count += 1
-                if path_count >= min_paths:
-                    break
-        if path_count < min_paths:
+                inner_rects.append(dr)
+        if len(inner_rects) < min_paths:
             continue
+        # Reject uncaptioned styled code/terminal boxes and single-container callout cards (e.g. shaded box + left bar).
+        if not has_fig_caption_below:
+            if _rect_is_monospace_box(rect):
+                continue
+            has_internal_structure = any(
+                not (dr.width >= rect.width * 0.85 and dr.height >= rect.height * 0.70)
+                and not (dr.width <= 10.0 and (dr.x0 <= rect.x0 + 10.0 or dr.x1 >= rect.x1 - 10.0))
+                and not (dr.height <= 6.0 and (dr.y0 <= rect.y0 + 6.0 or dr.y1 >= rect.y1 - 6.0))
+                and (dr.width >= 2.0 or dr.height >= 2.0)
+                for dr in inner_rects
+            )
+            if not has_internal_structure and not overlapping_rasters:
+                continue
         clip_len = len(page.get_text("text", clip=rect).strip())
         rect_area = rect.get_area()
         area_ratio = rect_area / page_area
@@ -2051,7 +2217,7 @@ def _prepare_pdf_page(
         page_kind = classify_pdf_page(page, group_title, spans=spans)
         if page_kind in ("toc", "index"):
             _purge_page_media(book, page_idx)
-            if use_original and spans:
+            if use_text_layer and use_original and spans:
                 if page_kind == "toc":
                     heading, items = extract_toc_from_pdf_page(doc, page, book.book_id, outline_toc=book.toc, spans=spans)
                     if items:
@@ -2080,6 +2246,7 @@ def _prepare_pdf_page(
                 page_text_len=page_text_len,
                 raw_images=raw_images,
                 drawings=pre_drawings,
+                raw_dict=clean_text_dict,
                 out_uncaptured_fig_gap=uncaptured_fig_probe,
             )
             if not has_content:
@@ -2107,8 +2274,8 @@ def _prepare_pdf_page(
     if render_toc_data is not None:
         kind, heading, items_or_entries = render_toc_data
         if kind == "toc":
-            return "direct", render_toc_chapter(page_idx, title, group_title, heading, items_or_entries), None, None, [], [], None
-        return "direct", render_index_chapter(page_idx, title, group_title, heading, items_or_entries), None, None, [], [], None
+            return "direct-toc", render_toc_chapter(page_idx, title, group_title, heading, items_or_entries), None, None, [], [], None
+        return "direct-index", render_index_chapter(page_idx, title, group_title, heading, items_or_entries), None, None, [], [], None
     if toc_pix is not None:
         page_jpg = toc_pix.tobytes("jpeg", jpg_quality=85)
         return toc_kind, None, page_jpg, None, [], [], toc_resolver
@@ -2309,7 +2476,11 @@ async def parse_pdf_page_async(
             out_clip_rect=clip_rect_holder,
         )
         parse_kind = mode
-        chapter: Chapter | None = direct_chapter if mode == "direct" else None
+        parse_source = ""
+        model_tag = llm_model.strip().rsplit("/", 1)[-1] if llm_model and llm_model.strip() else ""
+        chapter: Chapter | None = direct_chapter if mode in ("direct", "direct-toc", "direct-index") else None
+        if chapter is not None:
+            parse_source = "toc" if mode == "direct-toc" else ("index" if mode == "direct-index" else "text")
         if chapter is None and mode in ("toc", "index") and page_jpg is not None:
             parse_kind = f"llm-{mode}"
             raw_structured = await llm_parse_structured_page_async(
@@ -2324,17 +2495,21 @@ async def parse_pdf_page_async(
                 heading, items = parse_toc_llm_output(raw_structured, resolver)
                 if items:
                     chapter = render_toc_chapter(page_idx, existing.title, existing.group_title, heading, items)
+                    parse_source = f"vision-toc:{model_tag}" if model_tag else "vision-toc"
             else:
                 heading, entries = parse_index_llm_output(raw_structured, resolver)
                 if entries:
                     chapter = render_index_chapter(page_idx, existing.title, existing.group_title, heading, entries)
+                    parse_source = f"vision-index:{model_tag}" if model_tag else "vision-index"
 
         if chapter is None:
             if mode == "direct-text" and hybrid_text is not None:
                 parse_kind = "direct-text"
+                parse_source = "text"
                 md_text = hybrid_text
             elif mode == "translate-text" and hybrid_text is not None:
                 parse_kind = "llm-text"
+                parse_source = f"llm-text:{model_tag}" if model_tag else "llm-text"
                 md_text = await llm_parse_text_page_async(
                     hybrid_text,
                     llm_url=llm_url,
@@ -2344,6 +2519,7 @@ async def parse_pdf_page_async(
                 )
             elif page_jpg is not None:
                 parse_kind = "llm-prose"
+                parse_source = f"vision:{model_tag}" if model_tag else "vision"
                 md_text = await llm_parse_page_async(
                     page_jpg,
                     llm_url=llm_url,
@@ -2366,6 +2542,7 @@ async def parse_pdf_page_async(
                     md_text = _ANY_FIGURE_BOX_RE.sub("", md_text)
             else:
                 parse_kind = "blank"
+                parse_source = "blank"
                 md_text = ""
             header_title = chapter_divider_label(existing)
             chapter = await asyncio.to_thread(
@@ -2377,6 +2554,7 @@ async def parse_pdf_page_async(
             )
             chapter.title = existing.title
             chapter.group_title = existing.group_title
+        chapter.parse_source = parse_source
 
         book.chapters[page_idx] = chapter
         await asyncio.to_thread(save_cached_chapter, book, page_idx, target_language)
@@ -2556,6 +2734,7 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
             and _normalize_whitespace(first_h.get_text(" ", strip=True)).lower() == chap_title.lower()
         )
         chapter = _wrap_soup_to_chapter(chapter_id, chap_title, soup, include_header=include_header, root=body)
+        chapter.parse_source = "epub"
         if chapter.sentences or chapter.rendered_html.strip():
             chapters.append(chapter)
             chapter_id += 1
@@ -2577,6 +2756,11 @@ def parse_book_bytes(
     cache_lang = target_language if suffix == ".pdf" else "Original"
     cached = load_cached_book(sha256_hex, target_language=cache_lang)
     if cached is not None:
+        if suffix == ".pdf":
+            src_path = book_source_pdf_path(sha256_hex)
+            if not src_path.exists():
+                atomic_write_bytes(src_path, data)
+                logger.info("Restored missing source PDF for cached book %r", cached.title)
         logger.info("Loaded %r (%s, %d sections) from cache", cached.title, cached.source_format, len(cached.chapters))
         return cached, True
 

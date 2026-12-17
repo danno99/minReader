@@ -1751,6 +1751,32 @@ class TestCore(unittest.TestCase):
         p5.insert_text((258, 163), "p", fontsize=8.5, fontname="helv")
         p5.insert_text((358, 163), "d", fontsize=8.5, fontname="helv")
 
+        # Page 6: Styled Python code card (grey fill + left accent bar + border) and dark terminal command banner
+        # must NEVER be extracted as vector pictures (regression for p.44 duplicate code screenshots at bottom).
+        p6 = doc.new_page(width=612, height=792)
+        p6.insert_text((72, 80), "The core idea looks like this:", fontsize=10.5, fontname="helv")
+        p6.draw_rect(pymupdf.Rect(72, 92, 540, 290), fill=(0.95, 0.95, 0.96))
+        p6.draw_rect(pymupdf.Rect(72, 92, 76, 290), fill=(0.55, 0.45, 0.78))
+        p6.draw_rect(pymupdf.Rect(72, 92, 540, 290), color=(0.85, 0.85, 0.88))
+        code_lines_p6 = (
+            "import requests",
+            'prompt = "Generate a BGP configuration"',
+            'response = requests.post("http://localhost:11434/api/generate", json={',
+            '    "model": "llama3.2:3b",',
+            '    "stream": False,',
+            '    "options": {"temperature": 1.5}',
+            "})",
+            'print(response["response"])',
+        )
+        for ci, cln in enumerate(code_lines_p6):
+            p6.insert_text((86, 110 + ci * 20), cln, fontsize=8.5, fontname="cour")
+        p6.insert_text((72, 315), "Run the example from the root of the repository:", fontsize=10.5, fontname="helv")
+        p6.draw_rect(pymupdf.Rect(72, 326, 540, 344), fill=(0.18, 0.19, 0.24))
+        p6.draw_rect(pymupdf.Rect(72, 326, 540, 344), color=(0.12, 0.13, 0.18))
+        p6.draw_line((72, 344), (540, 344), color=(0.10, 0.11, 0.15))
+        p6.insert_text((82, 338), "python3 examples/temperature.py", fontsize=8.5, fontname="cour", color=(0.95, 0.95, 0.95))
+        p6.insert_text((72, 375), "Your output will not match another reader's output exactly, especially with a higher temperature.", fontsize=10.5, fontname="helv")
+
         pdf_bytes = doc.tobytes()
         doc.close()
 
@@ -1836,6 +1862,50 @@ class TestCore(unittest.TestCase):
                 self.assertGreater(pix5.width, 400)
                 self.assertEqual(pix5.pixel(pix5.width - 1, pix5.height // 2), (255, 255, 255))
 
+                # Page 6: Styled Python code card + dark terminal command banner must produce 0 extracted pictures
+                _m6, _c6, _jpg6, _h6, imgs6, _hints6, _r6 = reader_parser._prepare_pdf_page(
+                    book, 6, "Page 7", "", "Original", use_text_layer=True
+                )
+                self.assertEqual(imgs6, [])
+
+                # Separate syntax-colored code spans with horizontal gaps (no literal space char) must preserve spaces
+                doc_gap = pymupdf.open()
+                pgap = doc_gap.new_page(width=612, height=792)
+                pgap.insert_text((72, 90), "The helper function parses tool calls cleanly before dispatch.", fontsize=10.5, fontname="helv")
+                pgap.insert_text((80, 120), "if", fontsize=9.0, fontname="cour", color=(0.5, 0.1, 0.6))
+                pgap.insert_text((96, 120), "tool_name", fontsize=9.0, fontname="cour", color=(0.1, 0.1, 0.1))
+                pgap.insert_text((150, 120), "in", fontsize=9.0, fontname="cour", color=(0.5, 0.1, 0.6))
+                pgap.insert_text((166, 120), "self.tools_map:", fontsize=9.0, fontname="cour", color=(0.7, 0.4, 0.1))
+                pgap.insert_text((80, 136), "return", fontsize=9.0, fontname="cour", color=(0.5, 0.1, 0.6))
+                pgap.insert_text((118, 136), "None", fontsize=9.0, fontname="cour", color=(0.1, 0.5, 0.7))
+                hybrid_gap = reader_parser._extract_hybrid_markdown(pgap, [])
+                doc_gap.close()
+                self.assertIsNotNone(hybrid_gap)
+                self.assertIn("if tool_name in self.tools_map:", hybrid_gap)
+                self.assertIn("return None", hybrid_gap)
+                self.assertNotIn("inself", hybrid_gap)
+                self.assertNotIn("returnNone", hybrid_gap)
+
+                # Hidden PDF index anchors (tiny size, invisible render_mode=3, or white-on-white) must be stripped
+                # while visible white text on a dark terminal banner is preserved.
+                doc_hid = pymupdf.open()
+                phid = doc_hid.new_page(width=612, height=792)
+                phid.insert_text((72, 90), "A tool result ", fontsize=10.5, fontname="helv")
+                phid.insert_text((135, 90), "idx_8b961f99", fontsize=1.0, fontname="helv", color=(1, 1, 1))
+                phid.insert_text((136, 90), "idx_invis123", fontsize=10.0, fontname="helv", render_mode=3)
+                phid.insert_text((136, 90), "idx_white999", fontsize=10.0, fontname="helv", color=(1, 1, 1))
+                phid.insert_text((136, 90), "is only useful if the model can inspect it cleanly.", fontsize=10.5, fontname="helv")
+                phid.draw_rect(pymupdf.Rect(72, 120, 480, 140), fill=(0.15, 0.16, 0.22))
+                phid.insert_text((82, 134), "python3 examples/tool_loop.py", fontsize=9.0, fontname="cour", color=(1, 1, 1))
+                hybrid_hid = reader_parser._extract_hybrid_markdown(phid, phid.get_drawings())
+                doc_hid.close()
+                self.assertIsNotNone(hybrid_hid)
+                self.assertIn("A tool result is only useful", hybrid_hid)
+                self.assertNotIn("idx_8b961f99", hybrid_hid)
+                self.assertNotIn("idx_invis123", hybrid_hid)
+                self.assertNotIn("idx_white999", hybrid_hid)
+                self.assertIn("python3 examples/tool_loop.py", hybrid_hid)
+
                 storage.delete_cached_book(book.book_id)
 
     def test_tables_skipped_in_tts_grouped_colspan_and_lettered_subitems(self) -> None:
@@ -1876,6 +1946,199 @@ class TestCore(unittest.TestCase):
         self.assertTrue(any(t.startswith("b.") and "c." not in t for t in p_texts))
         self.assertTrue(any(t.startswith("c.") and "d." not in t for t in p_texts))
         self.assertTrue(any(t.startswith("d.") for t in p_texts))
+
+    def test_parse_source_tracking_and_badge_rendering(self) -> None:
+        """Verify Chapter.parse_source round-trips, records parser/model, and renders cleanly without polluting rendered_html."""
+        import routes
+
+        # Legacy cache dict without parse_source loads cleanly
+        legacy = Chapter.from_dict({"chapter_id": 0, "title": "Page 1", "rendered_html": '<h1 class="reader-chapter-title">Page 1</h1><p>Hi</p>'})
+        self.assertEqual(legacy.parse_source, "")
+        self.assertNotIn("parse-source-badge", routes.render_chapter_html(legacy))
+
+        # Direct text + Vision model badges render inside h1.reader-chapter-title without mutating chapter.rendered_html
+        ch_text = Chapter(chapter_id=0, title="Page 1", rendered_html='<h1 class="reader-chapter-title">Page 1</h1><p>Hello</p>', parse_source="text")
+        roundtrip_text = Chapter.from_dict(ch_text.to_dict())
+        self.assertEqual(roundtrip_text.parse_source, "text")
+        html_text = routes.render_chapter_html(roundtrip_text)
+        self.assertIn("parse-source-local", html_text)
+        self.assertIn("Direct Text", html_text)
+        self.assertNotIn("parse-source-badge", roundtrip_text.rendered_html)
+
+        ch_vlm = Chapter(chapter_id=1, title="Page 2", rendered_html='<h1 class="reader-chapter-title">Page 2</h1><p>Fig</p>', parse_source="vision:qwen4-35b")
+        html_vlm = routes.render_chapter_html(ch_vlm)
+        self.assertIn("parse-source-llm", html_vlm)
+        self.assertIn("Vision · qwen4-35b", html_vlm)
+        self.assertNotIn("parse-source-badge", ch_vlm.rendered_html)
+
+    def test_cache_compaction_llm_validation_queue_tts_and_reparse(self) -> None:
+        """Regression suite covering cache compaction, language isolation, LLM validation, queue cancellation, TTS keys, and re-parse."""
+        import pymupdf
+        import llm as reader_llm
+        import tts as reader_tts
+        from reader_ui.parse_queue import ParseQueueMixin
+
+        # 1. Concurrent-tab compaction must merge ALL 48 pages instead of dropping half
+        bid = "c" * 64
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir) / "books"):
+                def _make_blank_book() -> Book:
+                    return Book(
+                        book_id=bid,
+                        title="Concurrent Book",
+                        source_format="pdf",
+                        chapters=[Chapter(chapter_id=i, title=f"Page {i + 1}", is_parsed=False) for i in range(50)],
+                    )
+
+                tab_a = _make_blank_book()
+                tab_b = _make_blank_book()
+                storage.save_cached_book(tab_a, target_language="Original")
+                for i in range(48):
+                    target = tab_a if i % 2 == 0 else tab_b
+                    target.chapters[i] = Chapter(
+                        chapter_id=i,
+                        title=f"Page {i + 1}",
+                        sentences=[Sentence(sentence_id=0, text=f"Text on page {i + 1}.", w0=0, word_count=4)],
+                        is_parsed=True,
+                        rendered_html=f"<p>Text on page {i + 1}.</p>",
+                    )
+                    storage.save_cached_chapter(target, i, target_language="Original")
+
+                reloaded = storage.load_cached_book(bid, target_language="Original")
+                self.assertIsNotNone(reloaded)
+                assert reloaded is not None
+                self.assertEqual(sum(1 for c in reloaded.chapters if c.is_parsed), 48)
+
+                # 2. Language isolation: opening cached Original PDF in Spanish must NOT leak Original pages
+                es_book = storage.load_cached_book_or_default(bid, target_language="Spanish")
+                self.assertIsNotNone(es_book)
+                assert es_book is not None
+                self.assertEqual(len(es_book.chapters), 50)
+                self.assertEqual(sum(1 for c in es_book.chapters if c.is_parsed), 0)
+                storage.delete_cached_book(bid)
+
+        # 3. LLM response validation: reject finish_reason="length" & empty content, retry transient 503
+        class _Resp:
+            def __init__(self, status: int, data: dict):
+                self.status_code = status
+                self.is_error = status >= 400
+                self.is_success = status < 400
+                self.text = str(data)
+                self._data = data
+
+            def json(self) -> dict:
+                return self._data
+
+        class _SeqClient:
+            def __init__(self, responses):
+                self._resps = list(responses)
+                self.calls = 0
+
+            async def post(self, *args, **kwargs):
+                self.calls += 1
+                return self._resps.pop(0)
+
+        with patch.object(reader_llm.asyncio, "sleep", new_callable=AsyncMock):
+            # Truncated (finish_reason=length) rejected
+            trunc_client = _SeqClient([
+                _Resp(200, {"choices": [{"finish_reason": "length", "message": {"content": "Partial..."}}]})
+                for _ in range(3)
+            ])
+            with patch.object(reader_llm, "_get_http_client", return_value=trunc_client):
+                with self.assertRaises(RuntimeError) as ctx:
+                    asyncio.run(reader_llm.post_chat_completion_async("http://localhost:8080", {"messages": []}, max_retries=1))
+                self.assertIn("truncated", str(ctx.exception).lower())
+
+            # Empty response rejected
+            empty_client = _SeqClient([
+                _Resp(200, {"choices": [{"finish_reason": "stop", "message": {"content": "   "}}]})
+                for _ in range(3)
+            ])
+            with patch.object(reader_llm, "_get_http_client", return_value=empty_client):
+                with self.assertRaises(RuntimeError) as ctx2:
+                    asyncio.run(reader_llm.post_chat_completion_async("http://localhost:8080", {"messages": []}, max_retries=1))
+                self.assertIn("empty", str(ctx2.exception).lower())
+
+            # Transient 503 retries and succeeds
+            retry_client = _SeqClient([
+                _Resp(503, {"error": "overloaded"}),
+                _Resp(200, {"choices": [{"finish_reason": "stop", "message": {"content": "Recovered OK"}}]}),
+            ])
+            with patch.object(reader_llm, "_get_http_client", return_value=retry_client):
+                out = asyncio.run(reader_llm.post_chat_completion_async("http://localhost:8080", {"messages": []}, max_retries=2))
+                self.assertEqual(out, "Recovered OK")
+                self.assertEqual(retry_client.calls, 2)
+
+        # 4. Background queue rapid pause/resume must clear workers cancelled before coroutine start
+        class _DummyQueue(ParseQueueMixin):
+            def __init__(self):
+                self.state = type("S", (), {"chapter_idx": 0})()
+                self.pending_pages: set[int] = set()
+                self.active_workers: dict[int, asyncio.Task] = {}
+                self.page_waiters: dict[int, list] = {}
+                self.force_vision_pages: set[int] = set()
+
+        async def _test_preempt_race() -> None:
+            q = _DummyQueue()
+
+            async def _never_started():
+                await asyncio.sleep(10)
+
+            # Create tasks and immediately preempt BEFORE event loop steps them
+            q.active_workers[0] = asyncio.create_task(_never_started())
+            q.active_workers[1] = asyncio.create_task(_never_started())
+            await q._preempt_background_pages()
+            self.assertEqual(q.active_workers, {})
+            self.assertEqual(q.pending_pages, {0, 1})
+
+        asyncio.run(_test_preempt_race())
+
+        # 5. TTS make_cache_key must include w0 so re-parsed shifted word offsets never collide
+        k1 = reader_tts.make_cache_key("book1", 0, 2, "alba", "Hello world.", w0=10)
+        k2 = reader_tts.make_cache_key("book1", 0, 2, "alba", "Hello world.", w0=18)
+        self.assertNotEqual(k1, k2)
+
+        # 6 & 7. Re-parse Force Vision on TOC page & restoring missing source.pdf on re-upload
+        doc = pymupdf.open()
+        p_toc = doc.new_page(width=612, height=792)
+        p_toc.insert_text((72, 80), "Table of Contents", fontsize=16, fontname="hebo")
+        for idx_row in range(1, 8):
+            p_toc.insert_text((72, 110 + idx_row * 22), f"Chapter {idx_row} Overview .............................. {idx_row * 10}", fontsize=10, fontname="helv")
+        for _ in range(3):
+            pb = doc.new_page(width=612, height=792)
+            pb.insert_text((72, 100), "Body page prose content for testing PDF source restoration.", fontsize=10.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmpdir2:
+            with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir2) / "books"):
+                book, from_cache = reader_parser.parse_book_bytes(pdf_bytes, "toc_restore.pdf")
+                self.assertFalse(from_cache)
+                # Direct TOC when use_text_layer=True
+                mode_direct, ch_direct, jpg_direct, *_ = reader_parser._prepare_pdf_page(
+                    book, 0, "Page 1", "Contents", "Original", use_text_layer=True
+                )
+                self.assertEqual(mode_direct, "direct-toc")
+                self.assertIsNotNone(ch_direct)
+                self.assertIsNone(jpg_direct)
+                # Forced Vision when use_text_layer=False must route TOC to Vision ("toc" + page_jpg)
+                mode_vis, ch_vis, jpg_vis, *_ = reader_parser._prepare_pdf_page(
+                    book, 0, "Page 1", "Contents", "Original", use_text_layer=False
+                )
+                self.assertEqual(mode_vis, "toc")
+                self.assertIsNone(ch_vis)
+                self.assertIsNotNone(jpg_vis)
+
+                # Delete source.pdf, then re-upload same PDF -> must restore source.pdf on disk
+                src_pdf = storage.book_source_pdf_path(book.book_id)
+                self.assertTrue(src_pdf.exists())
+                src_pdf.unlink()
+                self.assertFalse(src_pdf.exists())
+                book2, from_cache2 = reader_parser.parse_book_bytes(pdf_bytes, "toc_restore.pdf")
+                self.assertTrue(from_cache2)
+                self.assertEqual(book2.book_id, book.book_id)
+                self.assertTrue(src_pdf.exists())
+                storage.delete_cached_book(book.book_id)
 
 
 if __name__ == "__main__":

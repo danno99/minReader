@@ -88,9 +88,11 @@ def make_cache_key(
     sentence_id: int,
     voice: str,
     text: str = "",
+    w0: int = 0,
 ) -> str:
     # Speed is applied natively via browser audio.playbackRate (0ms, no re-synthesis needed).
-    raw = f"{book_id}:{chapter_id}:{sentence_id}:{voice}:{text}"
+    # Include w0 so re-parsing a page with shifted word offsets never reuses misaligned WordTimings.
+    raw = f"{book_id}:{chapter_id}:{sentence_id}:{w0}:{voice}:{text}"
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
@@ -275,7 +277,9 @@ class TTSEngine:
     ) -> SynthesizedSentence:
         """Synthesize a single sentence at 1.0x (speed is applied via browser playbackRate)."""
         spoken_text = _spoken_text if _spoken_text is not None else _prepare_spoken_text(sentence.text)
-        key = _cache_key or make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text)
+        key = _cache_key or make_cache_key(
+            book_id, chapter_id, sentence.sentence_id, voice, spoken_text, w0=sentence.w0
+        )
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -325,7 +329,7 @@ class TTSEngine:
     ) -> SynthesizedSentence:
         """Async wrapper around synthesize_sentence."""
         spoken_text = _prepare_spoken_text(sentence.text)
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text, w0=sentence.w0)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -352,7 +356,7 @@ class TTSEngine:
     ) -> None:
         """Schedule background synthesis for the next sentence if not already cached."""
         spoken_text = _prepare_spoken_text(sentence.text)
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text, w0=sentence.w0)
         if self.get_cached(key) is not None:
             return
         with self._cache_lock:

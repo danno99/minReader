@@ -137,6 +137,7 @@ class Chapter:
     is_parsed: bool = True
     group_title: str = ""
     rendered_html: str = ""
+    parse_source: str = ""
 
     @property
     def word_count(self) -> int:
@@ -168,6 +169,8 @@ class Chapter:
             d["group_title"] = self.group_title
         if self.rendered_html:
             d["rendered_html"] = self.rendered_html
+        if self.parse_source:
+            d["parse_source"] = self.parse_source
         return d
 
     @classmethod
@@ -187,6 +190,7 @@ class Chapter:
             is_parsed=bool(d.get("is_parsed", True)),
             group_title=str(d.get("group_title", "")),
             rendered_html=str(d.get("rendered_html", "")),
+            parse_source=str(d.get("parse_source", "")),
         )
 
 

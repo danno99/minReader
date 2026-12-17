@@ -304,6 +304,8 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
     async def toggle_play(self) -> None:
         if self.state.is_playing:
             self.state.is_playing = False
+            # Invalidate any in-flight synthesis so it cannot restart playback after Pause.
+            self.state.synth_generation += 1
             self.update_play_button()
             self.js("window.minReader.pause();")
             self._maybe_schedule_hc_sync()
@@ -312,6 +314,14 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         ch = self.state.current_chapter
         if not ch:
             return
+        if not ch.is_parsed and self.state.book.source_format == "pdf":
+            target_idx = self.state.chapter_idx
+            await self.render_chapter(target_idx, preserve_scroll_dom=True, record_history=False)
+            if self.state.chapter_idx != target_idx:
+                return
+            ch = self.state.current_chapter
+            if not ch or not ch.is_parsed:
+                return
         if not ch.sentences:
             await self._advance_to_next_spoken_chapter()
             return
