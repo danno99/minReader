@@ -1974,6 +1974,7 @@ class TestCore(unittest.TestCase):
     def test_cache_compaction_llm_validation_queue_tts_and_reparse(self) -> None:
         """Regression suite covering cache compaction, language isolation, LLM validation, queue cancellation, TTS keys, and re-parse."""
         import pymupdf
+
         import llm as reader_llm
         import tts as reader_tts
         from reader_ui.parse_queue import ParseQueueMixin
