@@ -23,7 +23,6 @@ from pocket_tts import TTSModel
 from models import CACHE_ROOT, Sentence, WordTiming
 
 logger = logging.getLogger(__name__)
-logging.getLogger("pocket_tts").setLevel(logging.WARNING)
 
 CUSTOM_VOICES_DIR = Path(
     os.environ.get("MINREADER_VOICES_DIR", str(CACHE_ROOT / "voices"))
@@ -265,6 +264,12 @@ class TTSEngine:
 
         return timings
 
+    @staticmethod
+    def _spoken_and_key(book_id: str, chapter_id: int, sentence: Sentence, voice: str) -> tuple[str, str]:
+        spoken = _prepare_spoken_text(sentence.text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken, w0=sentence.w0)
+        return spoken, key
+
     def synthesize_sentence(
         self,
         book_id: str,
@@ -276,10 +281,10 @@ class TTSEngine:
         _cache_key: str | None = None,
     ) -> SynthesizedSentence:
         """Synthesize a single sentence at 1.0x (speed is applied via browser playbackRate)."""
-        spoken_text = _spoken_text if _spoken_text is not None else _prepare_spoken_text(sentence.text)
-        key = _cache_key or make_cache_key(
-            book_id, chapter_id, sentence.sentence_id, voice, spoken_text, w0=sentence.w0
-        )
+        if _spoken_text is not None and _cache_key is not None:
+            spoken_text, key = _spoken_text, _cache_key
+        else:
+            spoken_text, key = self._spoken_and_key(book_id, chapter_id, sentence, voice)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -328,8 +333,7 @@ class TTSEngine:
         voice: str = DEFAULT_VOICE,
     ) -> SynthesizedSentence:
         """Async wrapper around synthesize_sentence."""
-        spoken_text = _prepare_spoken_text(sentence.text)
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text, w0=sentence.w0)
+        spoken_text, key = self._spoken_and_key(book_id, chapter_id, sentence, voice)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -355,12 +359,9 @@ class TTSEngine:
         voice: str = DEFAULT_VOICE,
     ) -> None:
         """Schedule background synthesis for the next sentence if not already cached."""
-        spoken_text = _prepare_spoken_text(sentence.text)
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text, w0=sentence.w0)
-        if self.get_cached(key) is not None:
-            return
+        spoken_text, key = self._spoken_and_key(book_id, chapter_id, sentence, voice)
         with self._cache_lock:
-            if key in self._in_flight:
+            if key in self._cache or key in self._in_flight:
                 return
             self._in_flight.add(key)
 

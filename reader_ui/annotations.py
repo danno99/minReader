@@ -103,6 +103,8 @@ class AnnotationsMixin:
         pos = bisect.bisect_right(self.toc_entry_pages, idx) - 1
         chosen = self.toc_entries[max(0, pos)]
         _page, new_el, new_exp = chosen
+        if new_el is self.active_toc_el and new_exp is self.active_toc_exp:
+            return
         if self.active_toc_el is not None and self.active_toc_el is not new_el:
             try:
                 self.active_toc_el.classes(remove="active-chapter")
@@ -116,7 +118,7 @@ class AnnotationsMixin:
         except Exception:
             pass
         opened_new_group = new_exp is not None and new_exp is not prev_exp
-        if new_exp is not None:
+        if opened_new_group:
             try:
                 new_exp.open()
             except Exception:
@@ -248,7 +250,6 @@ class AnnotationsMixin:
 
         self.state.sentence_idx = target_sent
         self.state.word_id = target_wid
-        self._sync_page_jump()
         self.js(f"window.minReader.jumpToWord({ch_idx}, {target_wid});")
 
     def on_search_change(self, e) -> None:
@@ -268,7 +269,7 @@ class AnnotationsMixin:
 
         q_lower = query.lower()
         hits: list[tuple[int, int, str, str]] = []
-        total_hits = 0
+        has_more = False
         max_shown = 50
         for ch_idx, ch in enumerate(self.state.book.chapters):
             if not ch.is_parsed or not ch.sentences:
@@ -276,16 +277,19 @@ class AnnotationsMixin:
             label: str | None = None
             for sent in ch.sentences:
                 if q_lower in sent.text.lower():
-                    total_hits += 1
-                    if len(hits) < max_shown:
-                        if label is None:
-                            label = chapter_divider_label(ch)
-                        first_wid = sent.w0
-                        for i, tok in enumerate(sent.text.split()):
-                            if q_lower in tok.lower():
-                                first_wid = sent.w0 + i
-                                break
-                        hits.append((ch_idx, first_wid, label, sent.text))
+                    if len(hits) >= max_shown:
+                        has_more = True
+                        break
+                    if label is None:
+                        label = chapter_divider_label(ch)
+                    first_wid = sent.w0
+                    for i, tok in enumerate(sent.text.split()):
+                        if q_lower in tok.lower():
+                            first_wid = sent.w0 + i
+                            break
+                    hits.append((ch_idx, first_wid, label, sent.text))
+            if has_more:
+                break
 
         self.chapter_list_container.set_visibility(False)
         self.search_results_container.set_visibility(True)
@@ -294,9 +298,7 @@ class AnnotationsMixin:
             if not hits:
                 ui.label("No matches in parsed pages.").classes("subtle-meta px-2 py-2")
                 return
-            summary = f"{total_hits} match{'es' if total_hits != 1 else ''}"
-            if total_hits > max_shown:
-                summary += f" (showing first {max_shown})"
+            summary = f"{max_shown}+ matches (showing first {max_shown})" if has_more else f"{len(hits)} match{'es' if len(hits) != 1 else ''}"
             ui.label(summary).classes("subtle-meta px-2 pb-1")
             for ch_idx, wid, label, sent_text in hits:
                 snippet = highlight_snippet(sent_text, query)
@@ -318,13 +320,22 @@ class AnnotationsMixin:
             return chapter_divider_label(self.state.book.chapters[ch_idx])
         return f"Page {ch_idx + 1}"
 
+    def _rebuild_bookmark_index(self) -> None:
+        self._bookmarked_chapters = {int(b.get("chapter_idx", -1)) for b in self.book_annotations["bookmarks"]}
+
     def _is_bookmarked(self, ch_idx: int) -> bool:
+        bms_set = getattr(self, "_bookmarked_chapters", None)
+        if bms_set is not None:
+            return ch_idx in bms_set
         return any(int(b.get("chapter_idx", -1)) == ch_idx for b in self.book_annotations["bookmarks"])
 
     def _update_bookmark_btn(self) -> None:
         if self.in_library or not self.state.book.book_id:
             return
         active = self._is_bookmarked(self.state.chapter_idx)
+        if active == getattr(self, "_last_bookmark_active", None):
+            return
+        self._last_bookmark_active = active
         try:
             self.bookmark_btn.props(f'icon={"bookmark" if active else "bookmark_add"}')
             self._set_toggle_cls(self.bookmark_btn, active, "is-active-toggle")
@@ -348,8 +359,11 @@ class AnnotationsMixin:
         else:
             self.search_results_container.set_visibility(False)
             self.chapter_list_container.set_visibility(False)
+            if getattr(self, "_notes_panel_dirty", False):
+                self._refresh_notes_panel(force=True)
 
     def _save_and_refresh_notes(self, *, highlights_changed: bool = True) -> None:
+        self._rebuild_bookmark_index()
         if self.state.book.book_id:
             snap = {
                 "bookmarks": list(self.book_annotations["bookmarks"]),
@@ -373,7 +387,7 @@ class AnnotationsMixin:
             return
         idx = self.state.chapter_idx
         bms = self.book_annotations["bookmarks"]
-        if any(int(b.get("chapter_idx", -1)) == idx for b in bms):
+        if self._is_bookmarked(idx):
             self._remove_bookmark(idx)
             ui.notify("Bookmark removed", type="info", timeout=1400)
         else:
@@ -468,14 +482,18 @@ class AnnotationsMixin:
         else:
             ui.notify(f"Exporting book as .{fmt}", type="positive", timeout=1800)
 
-    def _refresh_notes_panel(self) -> None:
+    def _refresh_notes_panel(self, *, force: bool = False) -> None:
+        total_notes = len(self.book_annotations["bookmarks"]) + len(self.book_annotations["highlights"])
+        self.notes_tab_btn.set_text(f"Notes ({total_notes})" if total_notes else "Notes")
+        if not force and getattr(self, "sidebar_tab", "contents") != "notes":
+            self._notes_panel_dirty = True
+            return
+        self._notes_panel_dirty = False
         bms = sorted(self.book_annotations["bookmarks"], key=lambda b: int(b.get("chapter_idx", 0)))
         hls = sorted(
             self.book_annotations["highlights"],
             key=lambda h: (int(h.get("chapter_idx", 0)), int(h.get("start_wid") or 0)),
         )
-        total_notes = len(bms) + len(hls)
-        self.notes_tab_btn.set_text(f"Notes ({total_notes})" if total_notes else "Notes")
         self.notes_list_container.clear()
         with self.notes_list_container:
             if not bms and not hls:

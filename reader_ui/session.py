@@ -68,7 +68,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.lookup_inflight = 0
         self.parse_paused = False
         self._preempting = False
-        self.last_queue_sig: tuple[str, str, bool] | None = None
+        self.last_queue_sig: tuple | None = None
         self._last_page_jump_sig: tuple[int, int] | None = None
 
         # TOC, navigation history & progress state
@@ -114,6 +114,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
     async def _load_voices_async(self) -> None:
         did_set_busy = not tts_engine.is_loaded
         if did_set_busy:
+            self.last_queue_sig = None
             self.header_status_label.set_text("Loading TTS model...")
             self.header_status_label.set_visibility(True)
             self._set_llm_busy(1)
@@ -129,11 +130,12 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         finally:
             if did_set_busy:
                 self._set_llm_busy(-1)
+            self.last_queue_sig = None
             if self.in_library:
                 self.header_status_label.set_text("")
                 self.header_status_label.set_visibility(False)
             else:
-                self._update_header_status()
+                self._update_header_status(force=True)
 
     def update_play_button(self) -> None:
         self.play_btn.props(f'icon={"pause" if self.state.is_playing else "play_arrow"}')
@@ -201,7 +203,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.state.word_id = target_word_id if target_word_id is not None else sent.w0
         self.state.synth_generation += 1
         gen = self.state.synth_generation
-        self._sync_page_jump()
 
         self.js(f"window.minReader.highlightOnly({self.state.chapter_idx}, {self.state.word_id}, {gen});")
 
@@ -266,7 +267,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             self.state.sentence_idx = sent_id
             self.state.is_playing = should_play
             self.update_play_button()
-            self._sync_page_jump()
             self.js(
                 f"window.minReader.seekWithinCurrent("
                 f"{start_sec:.4f}, {self.state.chapter_idx}, {word_id}, {'true' if should_play else 'false'});"
@@ -381,23 +381,20 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.nav_forward.clear()
         self._update_nav_history_btns()
 
-    async def nav_go_back(self) -> None:
-        if self.in_library or not self.nav_back:
+    async def _nav_step(self, src: list[int], dst: list[int]) -> None:
+        if self.in_library or not src:
             return
-        target = self.nav_back.pop()
+        target = src.pop()
         if 0 <= self.state.chapter_idx < len(self.state.book.chapters) and self.state.chapter_idx != target:
-            self.nav_forward.append(self.state.chapter_idx)
+            dst.append(self.state.chapter_idx)
         self._update_nav_history_btns()
         await self.render_chapter(target, record_history=False)
 
+    async def nav_go_back(self) -> None:
+        await self._nav_step(self.nav_back, self.nav_forward)
+
     async def nav_go_forward(self) -> None:
-        if self.in_library or not self.nav_forward:
-            return
-        target = self.nav_forward.pop()
-        if 0 <= self.state.chapter_idx < len(self.state.book.chapters) and self.state.chapter_idx != target:
-            self.nav_back.append(self.state.chapter_idx)
-        self._update_nav_history_btns()
-        await self.render_chapter(target, record_history=False)
+        await self._nav_step(self.nav_forward, self.nav_back)
 
     def _sync_page_jump(self, idx: int | None = None) -> None:
         total_ch = len(self.state.book.chapters)
@@ -426,11 +423,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.js("const el = document.querySelector('.page-jump-input input'); if (el) el.blur();")
         await self.render_chapter(target - 1)
 
-    def on_open_page_jump(self, _e=None) -> None:
-        if self.in_library or len(self.state.book.chapters) <= 1:
-            return
-        self.js("window.minReader.focusPageJumpInput();")
-
     def _update_reading_progress(self, idx: int) -> None:
         total = len(self.state.book.chapters)
         pct = ((idx + 1) / total * 100.0) if (not self.in_library and total > 0) else 0.0
@@ -451,7 +443,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         """Mount continuous-scroll shells via JS (fetching visible window over HTTP) or render single Page mode."""
         set_session_book(self.client.id, self.state.book)
         if not self.state.continuous_scroll:
-            self.js("window.minReader.clearScrollObserver();")
             await self.render_chapter(target_idx, record_history=False)
             if self.state.book.source_format == "pdf" and self.state.background_parse:
                 self._enqueue_full_book(self.state.book)
@@ -467,7 +458,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.book_title_label.set_text(self.state.book.title)
         self._sync_canvas_format()
         parsed_bits = "".join("1" if ch.is_parsed else "0" for ch in self.state.book.chapters)
-        self._sync_page_jump()
         self.update_page_nav()
         self._set_active_chapter_button(target_idx)
         self.js(
@@ -513,7 +503,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
 
         if self.state.continuous_scroll:
             if not preserve_scroll_dom:
-                self.js(f"window.minReader.scrollToChapter({chapter_idx}, true);")
+                self.js(f"window.minReader.scrollToChapter({chapter_idx});")
         elif not ch.is_parsed and self.state.book.source_format == "pdf":
             self.js(f"window.minReader.setCanvasHtml({json.dumps(render_chapter_html(ch))});")
 
@@ -526,7 +516,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
                     )
                     self.js(f"window.minReader.setCanvasHtml({json.dumps(missing_html)});")
                 ui.notify("Drop the original PDF to parse remaining pages.", type="info")
-                self._sync_page_jump()
                 return
             try:
                 await self._preempt_background_pages(exclude=chapter_idx)
@@ -560,8 +549,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
                 and not self.state.book.chapters[chapter_idx + 1].is_parsed
             ):
                 self._schedule_batch(self.state.book, chapter_idx + 1)
-
-        self._sync_page_jump()
 
     def update_page_nav(self) -> None:
         if self.state.continuous_scroll:
@@ -609,18 +596,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
                 register_media_items(cached.media)
                 self.state.book = cached
             else:
-                cur = self.state.book
-                self.state.book = Book(
-                    book_id=cur.book_id,
-                    title=cur.title,
-                    source_format=cur.source_format,
-                    chapters=[
-                        Chapter(chapter_id=c.chapter_id, title=c.title, is_parsed=False, group_title=c.group_title)
-                        for c in cur.chapters
-                    ],
-                    toc=list(cur.toc),
-                    pdf_bytes=cur.pdf_bytes,
-                )
+                self.state.book = self.state.book.unparsed_skeleton(pdf_bytes=self.state.book.pdf_bytes)
             set_session_book(self.client.id, self.state.book)
             self.refresh_chapter_list()
             await self.render_book_view(self.state.chapter_idx)
@@ -720,7 +696,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             self.state.chapter_idx = ch_idx
             self.state.sentence_idx = 0
             self.state.word_id = 0
-            self._sync_page_jump()
             self._set_active_chapter_button(ch_idx)
             if self.pending_pages:
                 self._update_header_status()
@@ -751,16 +726,10 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
 
         if action in ("next-word", "prev-word"):
             base_wid = self.state.word_id
-            try:
-                pos = await self.client.run_javascript("window.minReader.getActivePosition();")
-                if (
-                    isinstance(pos, dict)
-                    and pos.get("chapter_idx") == self.state.chapter_idx
-                    and isinstance(pos.get("word_id"), int)
-                ):
-                    base_wid = pos["word_id"]
-            except Exception:
-                pass
+            ev_ch = e.args.get("chapter_idx")
+            ev_wid = e.args.get("word_id")
+            if ev_ch == self.state.chapter_idx and isinstance(ev_wid, int):
+                base_wid = ev_wid
             delta = 1 if action == "next-word" else -1
             target_wid = max(0, min(ch.word_count - 1, base_wid + delta))
             await self.seek_to_word(target_wid, auto_play=self.state.is_playing)
@@ -805,10 +774,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         if isinstance(ch_idx, int) and 0 <= ch_idx < len(self.state.book.chapters):
             await self.render_chapter(ch_idx)
 
-    def _on_client_disconnect(self) -> None:
-        self._maybe_schedule_hc_sync()
-        self._cancel_parse_tasks()
-        clear_session_book(self.client.id)
+    def _persist_reading_pos_bg(self) -> None:
         book_id = self.state.book.book_id
         ch_idx = self.state.chapter_idx
         sent_idx = self.state.sentence_idx
@@ -822,6 +788,12 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             asyncio.get_running_loop().create_task(asyncio.to_thread(_persist))
         except RuntimeError:
             _persist()
+
+    def _on_client_disconnect(self) -> None:
+        self._maybe_schedule_hc_sync()
+        self._cancel_parse_tasks()
+        clear_session_book(self.client.id)
+        self._persist_reading_pos_bg()
 
     # --- Layout Builders ---
     def _build_header(self) -> None:
@@ -999,7 +971,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             ("chapter-visible", self.on_chapter_visible),
             ("chapter-active", self.on_chapter_active),
             ("open-search", self.on_open_search),
-            ("open-page-jump", self.on_open_page_jump),
             ("lookup-request", self.on_lookup_request),
             ("close-lookup", self.on_escape_key),
             ("toggle-pdf-preview", self.toggle_pdf_preview),

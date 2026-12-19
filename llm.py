@@ -11,7 +11,7 @@ import time
 import httpx
 import markdown2
 
-from config import DEFAULT_LANGUAGE, DEFAULT_LLM_API_KEY, DEFAULT_LLM_MODEL, DEFAULT_LLM_URL
+from config import DEFAULT_LANGUAGE, DEFAULT_LLM_API_KEY, DEFAULT_LLM_MODEL, DEFAULT_LLM_URL, is_original_language
 from structured_pages import INDEX_LLM_SYSTEM_PROMPT, TOC_LLM_SYSTEM_PROMPT
 
 _http_client: httpx.AsyncClient | None = None
@@ -215,9 +215,9 @@ async def llm_parse_page_async(
 ) -> str:
     """Send a rendered PDF page image to an OpenAI-compatible multimodal LLM and return Markdown."""
     translate_clause = (
-        f"Translate prose naturally into {target_language} (keep code blocks verbatim)."
-        if target_language and target_language.lower() != "original"
-        else "Keep the text in its original language."
+        "Keep the text in its original language."
+        if is_original_language(target_language)
+        else f"Translate prose naturally into {target_language} (keep code blocks verbatim)."
     )
     # Keep instructions in a static system message so llama-server reuses the KV prompt cache across pages.
     system_prompt = (
@@ -277,9 +277,9 @@ async def llm_parse_text_page_async(
 ) -> str:
     """Translate or polish pre-extracted digital PDF Markdown via a fast text-only LLM call."""
     translate_clause = (
-        f"Translate all prose and headings naturally into {target_language} while keeping fenced code blocks and inline code verbatim."
-        if target_language and target_language.lower() != "original"
-        else "Keep the text in its original language and fix any broken spacing or formatting."
+        "Keep the text in its original language and fix any broken spacing or formatting."
+        if is_original_language(target_language)
+        else f"Translate all prose and headings naturally into {target_language} while keeping fenced code blocks and inline code verbatim."
     )
     system_prompt = (
         "You receive Markdown extracted from a digital book page.\n"
@@ -315,7 +315,7 @@ async def llm_parse_structured_page_async(
 ) -> str:
     """Extract a scanned or translated TOC/Index page using dedicated strict pipe-delimited prompts."""
     base_prompt = TOC_LLM_SYSTEM_PROMPT if page_kind == "toc" else INDEX_LLM_SYSTEM_PROMPT
-    if target_language and target_language.lower() != "original":
+    if not is_original_language(target_language):
         system_prompt = (
             f"{base_prompt}\n"
             f"- Translate titles/terms naturally into {target_language} while preserving page numbers verbatim."
@@ -347,7 +347,6 @@ async def _complete_markdown_chat(
     temperature: float,
     max_tokens: int,
     error_prefix: str,
-    empty_html: str,
 ) -> tuple[str, str, list[dict[str, str]]]:
     """Run a chat completion and return (rendered_html, raw_markdown, updated_history)."""
     raw_md = await post_chat_completion_async(
@@ -357,8 +356,6 @@ async def _complete_markdown_chat(
         llm_api_key=llm_api_key,
         error_prefix=error_prefix,
     )
-    if not raw_md:
-        return empty_html, "", messages
     history = [*messages, {"role": "assistant", "content": raw_md}]
     rendered = markdown2.markdown(
         raw_md,
@@ -368,9 +365,7 @@ async def _complete_markdown_chat(
 
 
 def _lang_clause(target_language: str) -> str:
-    if target_language and target_language.lower() != "original":
-        return f" Respond in {target_language}."
-    return ""
+    return "" if is_original_language(target_language) else f" Respond in {target_language}."
 
 
 async def explain_selection_async(
@@ -408,7 +403,6 @@ async def explain_selection_async(
         temperature=0.2,
         max_tokens=2048,
         error_prefix="Lookup failed",
-        empty_html="<p>No response returned.</p>",
     )
 
 
@@ -438,7 +432,6 @@ async def ask_lookup_followup_async(
         temperature=0.25,
         max_tokens=2048,
         error_prefix="Follow-up failed",
-        empty_html="<p>No response returned.</p>",
     )
 
 
@@ -478,5 +471,4 @@ async def summarize_chapter_async(
         temperature=0.2,
         max_tokens=1536,
         error_prefix="Chapter recap failed",
-        empty_html="<p>No recap returned.</p>",
     )

@@ -13,6 +13,8 @@ from models import Book, Chapter
 from storage import book_cover_path, is_safe_book_id
 
 _WS_RE = re.compile(r"\s+")
+_WORD_SPAN_RE = re.compile(r'<span class="w" id="w\d+-\d+">([^<]*)</span>')
+_LI_BLOCK_TAGS = frozenset({"ul", "ol", "p", "pre", "blockquote"})
 
 _EXPORT_EPUB_CSS = (
     "body{font-family:Georgia,serif;line-height:1.65;margin:1.2em;}"
@@ -86,7 +88,9 @@ def _iter_export_sections(book: Book) -> list[tuple[str, list[Chapter]]]:
 
 def _clean_export_soup(raw_html: str) -> BeautifulSoup:
     """Strip minReader TTS word spans, page dividers, and interactive JS attributes for clean export."""
-    soup = BeautifulSoup(raw_html, "html.parser")
+    # Pre-strip word spans via regex before BS4 parsing (avoids instantiating thousands of <span> Tag nodes).
+    stripped = _WORD_SPAN_RE.sub(r"\1", raw_html)
+    soup = BeautifulSoup(stripped, "html.parser")
     for h in soup.find_all("h1", class_="reader-chapter-title"):
         h.decompose()
     for w in soup.find_all("span", class_="w"):
@@ -202,14 +206,13 @@ def _block_nodes_to_md(nodes, list_depth: int = 0) -> list[str]:
             for idx_i, li in enumerate(node.find_all("li", recursive=False), start=1):
                 prefix = f"{idx_i}. " if name == "ol" else "- "
                 indent = "  " * list_depth
-                inline_parts = [
-                    _inline_node_to_md(c)
-                    for c in li.children
-                    if getattr(c, "name", None) not in ("ul", "ol", "p", "pre", "blockquote")
-                ]
-                nested_blocks = [
-                    c for c in li.children if getattr(c, "name", None) in ("ul", "ol", "p", "pre", "blockquote")
-                ]
+                inline_parts: list[str] = []
+                nested_blocks: list = []
+                for c in li.children:
+                    if getattr(c, "name", None) in _LI_BLOCK_TAGS:
+                        nested_blocks.append(c)
+                    else:
+                        inline_parts.append(_inline_node_to_md(c))
                 lead = _collapse_ws("".join(inline_parts))
                 if not lead and nested_blocks and getattr(nested_blocks[0], "name", None) == "p":
                     lead = _collapse_ws("".join(_inline_node_to_md(c) for c in nested_blocks[0].children))
@@ -302,20 +305,24 @@ def export_book_epub(book: Book) -> bytes:
                 if src.startswith("/api/media/"):
                     mid = src[len("/api/media/") :]
                     media_item = book.media.get(mid)
-                    img_bytes = media_item.data if media_item is not None else b""
+                    if media_item is None:
+                        img.decompose()
+                        continue
+                    rel_name = f"images/{mid}.{media_item.extension}"
+                    if mid in added_media:
+                        img["src"] = rel_name
+                        continue
+                    img_bytes = media_item.data
                     if img_bytes:
-                        ext = media_item._extension()
-                        rel_name = f"images/{mid}.{ext}"
-                        if mid not in added_media:
-                            added_media.add(mid)
-                            eb.add_item(
-                                epub.EpubItem(
-                                    uid=f"img_{len(added_media)}",
-                                    file_name=rel_name,
-                                    media_type=media_item.mime_type,
-                                    content=img_bytes,
-                                )
+                        added_media.add(mid)
+                        eb.add_item(
+                            epub.EpubItem(
+                                uid=f"img_{len(added_media)}",
+                                file_name=rel_name,
+                                media_type=media_item.mime_type,
+                                content=img_bytes,
                             )
+                        )
                         img["src"] = rel_name
                     else:
                         img.decompose()

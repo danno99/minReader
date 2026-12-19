@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import io
 import logging
 import mimetypes
 import os
 import posixpath
 import re
-import tempfile
 import time
 from pathlib import Path
 
@@ -28,6 +28,7 @@ from config import (
     DEFAULT_LLM_URL,
     PDF_RENDER_DPI,
     chapter_divider_label,
+    is_original_language,
 )
 from llm import llm_parse_page_async, llm_parse_structured_page_async, llm_parse_text_page_async
 from models import Book, Chapter, MediaItem, Sentence
@@ -99,6 +100,12 @@ _FIG_PROSE_REF_RE = re.compile(
 )
 _CALLOUT_PREFIX_RE = re.compile(
     r"^(note|tip|hint|warning|caution|important|try it yourself|exercises?|practice|\d+-\d+\.?)\b",
+    re.IGNORECASE,
+)
+_CALLOUT_BOX_TITLE_RE = re.compile(
+    r"^(?:note|tip|pro\s+tip|hint|warning|caution|important|info|danger|attention|remember|"
+    r"summary|key\s+takeaways?|takeaways?|best\s+practices?|pitfall|watch\s+out|sidebar|aside|"
+    r"try\s+it(?:\s+yourself)?|exercises?|examples?|definition|remark|question)\b",
     re.IGNORECASE,
 )
 _EXERCISE_HEADING_RE = re.compile(r"^(?:try it yourself|practice\s+exercises?|exercises?)\s*:?$", re.IGNORECASE)
@@ -233,15 +240,6 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
         else:
             a.unwrap()
 
-    for pre in soup.find_all("pre"):
-        code = pre.find("code")
-        if code:
-            for cls in code.get("class") or []:
-                lang = cls[9:] if cls.startswith("language-") else cls
-                if lang and lang not in ("codehilite", "highlight") and lang.replace("-", "").replace("+", "").isalnum():
-                    pre["data-lang"] = lang.lower()
-                    break
-
     for fig in list(soup.find_all("figure")):
         if fig.find("figcaption"):
             continue
@@ -271,6 +269,13 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
             p.name = "h4"
 
     for pre in list(soup.find_all("pre")):
+        code = pre.find("code")
+        if code:
+            for cls in code.get("class") or []:
+                lang = cls[9:] if cls.startswith("language-") else cls
+                if lang and lang not in ("codehilite", "highlight") and lang.replace("-", "").replace("+", "").isalnum():
+                    pre["data-lang"] = lang.lower()
+                    break
         parent = pre.parent
         code_box = (
             parent
@@ -450,18 +455,18 @@ def _wrap_soup_to_chapter(
 
         block_word_start = word_id
         for s_text in sent_texts:
-            tokens = s_text.split()
-            if not tokens:
+            wc = len(s_text.split())
+            if not wc:
                 continue
             sentences.append(
                 Sentence(
                     sentence_id=sentence_id,
-                    text=" ".join(tokens),
+                    text=s_text,
                     w0=word_id,
-                    word_count=len(tokens),
+                    word_count=wc,
                 )
             )
-            word_id += len(tokens)
+            word_id += wc
             sentence_id += 1
 
         wid_cursor = block_word_start
@@ -898,8 +903,10 @@ def _get_clean_text_dict(page: pymupdf.Page) -> dict:
                 texts.append(ln_txt)
     joined = "\n".join(texts)
     non_ws = sum(1 for ch in joined if not ch.isspace())
+    if non_ws == 0:
+        return inhibit
     spaces = joined.count(" ")
-    if non_ws >= 40 and (spaces / max(1, non_ws)) >= 0.08 and not _GLUED_ALPHA_WORD_RE.search(joined):
+    if non_ws >= 40 and (spaces / non_ws) >= 0.08 and not _GLUED_ALPHA_WORD_RE.search(joined):
         return inhibit
     return _strip_invisible_spans(page, page.get_text("dict", sort=True, flags=_TEXT_ONLY_DICT_FLAGS))
 
@@ -1078,6 +1085,7 @@ def _extract_hybrid_markdown(
 
     # 1. Table grids, shaded/bordered callouts, left accent-bar callouts, and LaTeX vector underscores -> Vision
     body_h_rules = 0
+    body_drawings_count = 0
     callout_rects: list[pymupdf.Rect] = []
     left_bar_rects: list[pymupdf.Rect] = []
     tiny_inline_rules: list[pymupdf.Rect] = []
@@ -1090,6 +1098,8 @@ def _extract_hybrid_markdown(
             continue
         if cr.width > pw * 0.90 and cr.height > ph * 0.85:
             continue
+        if cr.y1 >= 0.09 * ph and cr.y0 <= 0.91 * ph:
+            body_drawings_count += 1
         fill = d.get("fill")
         has_shaded_fill = fill is not None and not all(float(c) >= 0.985 for c in fill)
         stroke = d.get("color")
@@ -1146,7 +1156,8 @@ def _extract_hybrid_markdown(
     if table_rects is not None:
         if table_rects:
             return None
-    elif drawings:
+    elif drawings and (body_h_rules >= 2 or body_drawings_count >= 2):
+        # Gate expensive find_tables (~90ms) so clean prose pages with only running header/footer rules skip it.
         try:
             tables = page.find_tables(paths=drawings)
             if tables and tables.tables:
@@ -1200,24 +1211,23 @@ def _extract_hybrid_markdown(
             body_size = sz_val
             break
 
-    non_empty = [ln for ln in raw_lines if "".join(s[0] for s in ln[4]).strip()]
-    if not non_empty:
-        return None
-
     # Group fragments sharing a visual baseline first, then sort left-to-right within each baseline
     # (prevents 0.2pt ascender differences between bold/regular/italic spans from reversing word order).
-    non_empty.sort(key=lambda ln: ((ln[1] + ln[3]) * 0.5, ln[0]))
+    raw_lines.sort(key=lambda ln: ((ln[1] + ln[3]) * 0.5, ln[0]))
     row_groups: list[list[tuple[float, float, float, float, list[tuple[str, float, bool, bool, bool, float, float]]]]] = []
-    for ln in non_empty:
+    row_ysums: list[float] = []
+    for ln in raw_lines:
         cy = (ln[1] + ln[3]) * 0.5
         if row_groups:
             prev_row = row_groups[-1]
-            row_cy = sum((r[1] + r[3]) * 0.5 for r in prev_row) / len(prev_row)
+            row_cy = row_ysums[-1] / len(prev_row)
             min_sz = min(prev_row[-1][4][-1][1], ln[4][0][1])
             if abs(cy - row_cy) <= max(2.5, min_sz * 0.42):
                 prev_row.append(ln)
+                row_ysums[-1] += cy
                 continue
         row_groups.append([ln])
+        row_ysums.append(cy)
 
     merged_all: list[tuple[float, float, float, float, list[tuple[str, float, bool, bool, bool, float, float]]]] = []
     for grp in row_groups:
@@ -1626,41 +1636,78 @@ def _compute_content_clip_rect(
     return box
 
 
-def _trim_pixmap_margins(pix: pymupdf.Pixmap, pad: int = 12) -> bytes:
-    """Trim uniform outer background margins from a rendered figure pixmap down to exact ink bounds + padding."""
+def _trim_pixmap_margins(
+    pix: pymupdf.Pixmap,
+    pad: int = 12,
+    *,
+    min_ink_pixels: int = 0,
+    diff_thresh: int = 10,
+    ensure_white_quiet_zone: bool = False,
+) -> bytes | None:
+    """Trim uniform near-white outer margins from a rendered figure pixmap down to exact ink bounds + padding.
+
+    When min_ink_pixels > 0, returns None if the pixmap lacks enough non-white ink (rejects blank/occluded crops).
+    When ensure_white_quiet_zone is True and the graphic has a light/white background with dark pixels near the
+    outer border (e.g. tightly cropped QR codes or line art), pads a pure-white quiet zone for dark-mode clarity.
+    """
     w, h, n = pix.width, pix.height, pix.n
+    if min_ink_pixels > 0 and (w < 16 or h < 16 or n < 3):
+        return None
     if w < 8 or h < 8 or n < 3:
         return pix.tobytes("png")
     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(h, w, n)
-    rgb = arr[:, :, :3].astype(np.int16)
-    # Use the median of the 4 outer corners as the background color
-    corners = np.stack([rgb[0, 0], rgb[0, w - 1], rgb[h - 1, 0], rgb[h - 1, w - 1]], axis=0)
+    rgb = arr[:, :, :3]
+    if min_ink_pixels > 0:
+        non_white = np.any(rgb < (255 - diff_thresh), axis=2)
+        if int(np.count_nonzero(non_white)) < min_ink_pixels:
+            return None
+    corners = np.stack([rgb[0, 0], rgb[0, w - 1], rgb[h - 1, 0], rgb[h - 1, w - 1]], axis=0).astype(np.int16)
     bg = np.median(corners, axis=0)
-    mask = np.any(np.abs(rgb - bg) > 10, axis=2)
-    ys, xs = np.where(mask)
-    if ys.size == 0 or xs.size == 0:
+    # Only trim margins when outer corners are near-white paper (never treat black QR finder squares as margin!).
+    if np.all(bg >= 230):
+        mask = np.any(np.abs(rgb.astype(np.int16) - bg) > diff_thresh, axis=2)
+        row_has = np.flatnonzero(mask.any(axis=1))
+        col_has = np.flatnonzero(mask.any(axis=0))
+        if row_has.size == 0 or col_has.size == 0:
+            return None if min_ink_pixels > 0 else pix.tobytes("png")
+        x0 = max(0, int(col_has[0]) - pad)
+        y0 = max(0, int(row_has[0]) - pad)
+        x1 = min(w, int(col_has[-1]) + pad + 1)
+        y1 = min(h, int(row_has[-1]) + pad + 1)
+        sub = arr[y0:y1, x0:x1, :] if ((x1 - x0) >= 8 and (y1 - y0) >= 8) else arr
+    else:
+        sub = arr
+
+    if ensure_white_quiet_zone and pad > 0:
+        sub_rgb = sub[:, :, :3]
+        sh, sw = sub_rgb.shape[0], sub_rgb.shape[1]
+        white_ratio = float(np.count_nonzero(np.all(sub_rgb >= 235, axis=2))) / max(1, sh * sw)
+        band = min(pad, 6, sh, sw)
+        edge_has_dark = bool(
+            np.any(sub_rgb[:band, :, :] < 220)
+            or np.any(sub_rgb[-band:, :, :] < 220)
+            or np.any(sub_rgb[:, :band, :] < 220)
+            or np.any(sub_rgb[:, -band:, :] < 220)
+        )
+        if white_ratio >= 0.25 and edge_has_dark:
+            sub = np.pad(sub, ((pad, pad), (pad, pad), (0, 0)), mode="constant", constant_values=255)
+
+    if sub is arr:
         return pix.tobytes("png")
-    x0 = max(0, int(xs.min()) - pad)
-    y0 = max(0, int(ys.min()) - pad)
-    x1 = min(w, int(xs.max()) + pad + 1)
-    y1 = min(h, int(ys.max()) + pad + 1)
-    if (x1 - x0) >= 8 and (y1 - y0) >= 8:
-        sub = np.ascontiguousarray(arr[y0:y1, x0:x1, :])
-        cropped = pymupdf.Pixmap(pix.colorspace, x1 - x0, y1 - y0, sub.tobytes(), pix.alpha)
-        return cropped.tobytes("png")
-    return pix.tobytes("png")
+    sub_c = np.ascontiguousarray(sub)
+    cropped = pymupdf.Pixmap(pix.colorspace, sub_c.shape[1], sub_c.shape[0], sub_c.tobytes(), pix.alpha)
+    return cropped.tobytes("png")
 
 
-def _pixmap_has_ink(pix: pymupdf.Pixmap) -> bool:
-    """Return True if a rendered pixmap contains non-background visual ink (rejects blank VLM crops)."""
-    w, h, n = pix.width, pix.height, pix.n
-    if w < 16 or h < 16 or n < 3:
-        return False
-    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(h, w, n)
-    rgb = arr[:, :, :3].astype(np.int16)
-    corners = np.stack([rgb[0, 0], rgb[0, w - 1], rgb[h - 1, 0], rgb[h - 1, w - 1]], axis=0)
-    bg = np.median(corners, axis=0)
-    return int(np.count_nonzero(np.any(np.abs(rgb - bg) > 12, axis=2))) >= 24
+def _clip_text_len(spans: list[PageSpan] | None, rect: pymupdf.Rect, page: pymupdf.Page) -> int:
+    """Count trimmed characters inside rect using in-memory spans when available (avoids MuPDF re-extraction)."""
+    if spans is not None:
+        return sum(
+            len(s[4].strip())
+            for s in spans
+            if s[2] >= rect.x0 and s[0] <= rect.x1 and s[3] >= rect.y0 and s[1] <= rect.y1
+        )
+    return len(page.get_text("text", clip=rect).strip())
 
 
 def _group_spans_into_rows(
@@ -1673,17 +1720,17 @@ def _group_spans_into_rows(
     if not spans:
         return rows
     buckets: list[list[PageSpan]] = []
-    bucket_cys: list[float] = []
+    bucket_ysums: list[float] = []
     for sp in sorted(spans, key=lambda s: ((s[1] + s[3]) * 0.5, s[0])):
         if not sp[4].strip():
             continue
         cy = (sp[1] + sp[3]) * 0.5
-        if buckets and abs(cy - bucket_cys[-1]) <= 3.5:
+        if buckets and abs(cy - (bucket_ysums[-1] / len(buckets[-1]))) <= 3.5:
             buckets[-1].append(sp)
-            bucket_cys[-1] = sum((p[1] + p[3]) * 0.5 for p in buckets[-1]) / len(buckets[-1])
+            bucket_ysums[-1] += cy
         else:
             buckets.append([sp])
-            bucket_cys.append(cy)
+            bucket_ysums.append(cy)
 
     for grp in buckets:
         grp.sort(key=lambda s: s[0])
@@ -1713,6 +1760,78 @@ def _group_spans_into_rows(
         if out_seg_lens is not None:
             out_seg_lens.append(max_seg)
     return rows
+
+
+def _classify_page_rows(
+    spans: list[PageSpan] | None,
+    pw: float,
+    ph: float,
+    diagram_box_rects: list[pymupdf.Rect] = (),  # type: ignore[assignment]
+) -> tuple[
+    list[tuple[float, float, float, float, str, float, bool]],
+    list[tuple[float, float]],
+    list[tuple[float, float, float, float]],
+    list[tuple[int, float, float, float, float]],
+    list[float],
+    list[bool],
+]:
+    """Classify page text rows into prose, figure captions, and prose-free band boundaries."""
+    row_seg_lens: list[int] = []
+    page_rows = _group_spans_into_rows(spans, out_seg_lens=row_seg_lens)
+    row_sizes = sorted(r[5] for r in page_rows) if page_rows else [10.0]
+    med_row_sz = row_sizes[len(row_sizes) // 2]
+
+    boundary_ys: list[tuple[float, float]] = []
+    fig_captions: list[tuple[int, float, float, float, float]] = []
+    fig_caption_ys: list[float] = []
+    prose_rows: list[tuple[float, float, float, float]] = []
+    row_is_prose: list[bool] = []
+    row_is_caption_line: list[bool] = []
+    for r_idx, (rx0, ry0, rx1, ry1, rtxt, rsz, rbold) in enumerate(page_rows):
+        in_margin = ry1 < ph * 0.09 or ry0 > ph * 0.91
+        max_seg = row_seg_lens[r_idx] if r_idx < len(row_seg_lens) else len(rtxt)
+        rcx, rcy = (rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5
+        in_diagram_box = bool(diagram_box_rects) and (rx1 - rx0) < pw * 0.60 and any(
+            dr.x0 - 2.0 <= rcx <= dr.x1 + 2.0 and dr.y0 - 2.0 <= rcy <= dr.y1 + 2.0 for dr in diagram_box_rects
+        )
+        is_caption = bool(_CAPTION_PREFIX_RE.match(rtxt)) and not bool(_FIG_PROSE_REF_RE.match(rtxt))
+        is_caption_cont = (
+            not is_caption
+            and not in_diagram_box
+            and r_idx > 0
+            and row_is_caption_line[r_idx - 1]
+            and (ry0 - page_rows[r_idx - 1][3]) <= 10.0
+            and rsz <= page_rows[r_idx - 1][5] * 1.05
+            and len(rtxt) >= 3
+        )
+        is_prose = (max_seg >= 38) and not is_caption and not is_caption_cont and not in_diagram_box
+        is_para_tail = (
+            not is_caption
+            and not is_caption_cont
+            and not in_diagram_box
+            and r_idx > 0
+            and row_is_prose[r_idx - 1]
+            and (ry0 - page_rows[r_idx - 1][3]) <= 16.0
+            and rtxt.endswith((".", "?", "!", ":", "”", '"'))
+        )
+        near_drawing = bool(diagram_box_rects) and any(
+            dr.y1 >= ry0 - 6.0 and dr.y0 <= ry1 + 6.0 for dr in diagram_box_rects
+        )
+        is_heading = (
+            not in_diagram_box
+            and len(rtxt) >= 4
+            and (rsz >= med_row_sz * 1.12 or (rbold and bool(diagram_box_rects) and not near_drawing))
+        )
+        row_is_prose.append(is_prose)
+        row_is_caption_line.append(is_caption or is_caption_cont)
+        if is_prose or is_para_tail:
+            prose_rows.append((rx0, ry0, rx1, ry1))
+        if is_caption and _FIG_CAPTION_RE.match(rtxt):
+            fig_captions.append((r_idx, rx0, ry0, rx1, ry1))
+            fig_caption_ys.append(ry0)
+        if in_margin or is_prose or is_para_tail or is_caption or is_caption_cont or is_heading:
+            boundary_ys.append((ry0, ry1))
+    return page_rows, boundary_ys, prose_rows, fig_captions, fig_caption_ys, row_is_caption_line
 
 
 def _extract_page_images(
@@ -1758,48 +1877,98 @@ def _extract_page_images(
         positioned.append((rect.y0, rect.x0, rect.y1, media_id))
         return media_id
 
-    for img_info in (page.get_images(full=True) if raw_images is None else raw_images):
-        xref = img_info[0]
-        smask = img_info[1] if len(img_info) > 1 else 0
-        if xref in seen_xrefs:
-            continue
-        seen_xrefs.add(xref)
-        if len(img_info) > 3 and (img_info[2] < 32 or img_info[3] < 32):
-            continue
-        rects = [
-            r
-            for r in page.get_image_rects(xref)
-            if not (r & page.rect).is_empty and r.width >= 16 and r.height >= 16
-        ]
-        if not rects:
-            continue
-        img_rect = rects[0]
-        if (img_rect.get_area() / page_area) > 0.72:
-            if spans is not None:
-                clip_len = sum(
-                    len(s[4].strip())
-                    for s in spans
-                    if s[2] >= img_rect.x0 and s[0] <= img_rect.x1 and s[3] >= img_rect.y0 and s[1] <= img_rect.y1
-                )
-            else:
-                clip_len = len(page.get_text("text", clip=img_rect).strip())
-            if clip_len >= 120 or (page_text_len >= 80 and clip_len >= page_text_len * 0.55):
-                continue
+    raw_imgs = page.get_images(full=True) if raw_images is None else raw_images
+    if raw_imgs:
+        smask_xrefs = {int(info[1]) for info in raw_imgs if len(info) > 1 and int(info[1] or 0) > 0}
         try:
-            pix = pymupdf.Pixmap(doc, xref)
-            if smask > 0:
-                mask_pix = pymupdf.Pixmap(doc, smask)
-                pix = pymupdf.Pixmap(pix, mask_pix)
-            if pix.width < 32 or pix.height < 32:
-                continue
-            if pix.n - pix.alpha >= 4:
-                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-            png_bytes = pix.tobytes("png")
+            painted_infos = page.get_image_info(xrefs=True)
         except Exception:
-            continue
-        raster_rects.extend(rects)
-        mid = _store_image("img", png_bytes, img_rect)
-        raster_entries.append((img_rect, mid))
+            painted_infos = []
+
+        # Fallback if get_image_info fails or returns nothing despite raw_imgs.
+        if not painted_infos:
+            for info in raw_imgs:
+                xr = int(info[0])
+                if xr in smask_xrefs:
+                    continue
+                if len(info) > 3 and (info[2] < 32 or info[3] < 32):
+                    continue
+                for r in page.get_image_rects(xr):
+                    painted_infos.append({
+                        "xref": xr,
+                        "bbox": (r.x0, r.y0, r.x1, r.y1),
+                        "width": int(info[2]) if len(info) > 2 else 0,
+                        "height": int(info[3]) if len(info) > 3 else 0,
+                    })
+
+        # Deduplicate stacked/layered XObjects sharing the same bbox into one composite cluster,
+        # while tracking all painted rects per xref (e.g. repeated gradient strips in composite vector diagrams).
+        raster_clusters: list[dict] = []
+        for info in painted_infos:
+            xref = int(info.get("xref") or 0)
+            if xref and xref in smask_xrefs:
+                continue
+            iw = int(info.get("width") or 0)
+            ih = int(info.get("height") or 0)
+            if iw < 32 or ih < 32:
+                continue
+            vis_rect = pymupdf.Rect(info["bbox"]) & page.rect
+            if vis_rect.is_empty or vis_rect.width < 16 or vis_rect.height < 16:
+                continue
+            if (vis_rect.get_area() / page_area) > 0.72:
+                clip_len = _clip_text_len(spans, vis_rect, page)
+                if clip_len >= 120 or (page_text_len >= 80 and clip_len >= page_text_len * 0.55):
+                    continue
+            raster_rects.append(vis_rect)
+            # Merge overlapping/stacked raster layers (e.g. duplicate QR/print-plate/mask XObjects at the same bbox).
+            merged_cluster = None
+            vis_area = max(1.0, vis_rect.get_area())
+            for cl in raster_clusters:
+                inter = vis_rect & cl["rect"]
+                if not inter.is_empty and inter.get_area() / min(vis_area, max(1.0, cl["rect"].get_area())) >= 0.45:
+                    merged_cluster = cl
+                    break
+            if merged_cluster is not None:
+                merged_cluster["rect"] = (merged_cluster["rect"] | vis_rect) & page.rect
+                merged_cluster["max_w"] = max(merged_cluster["max_w"], iw)
+                merged_cluster["max_h"] = max(merged_cluster["max_h"], ih)
+                continue
+            if xref and xref in seen_xrefs:
+                continue
+            if xref:
+                seen_xrefs.add(xref)
+            raster_clusters.append({"rect": vis_rect, "max_w": iw, "max_h": ih})
+
+        # Always composite raster figures via page.get_pixmap(..., alpha=False) so every PDF feature
+        # (Separation/Black, ImageMask, ExtGState SMask, blend modes, clip paths, rotation, overlaid labels)
+        # matches the rendered PDF page verbatim and never inverts white-on-black or turns invisible in dark mode.
+        seen_raster_hashes: set[str] = set()
+        for cl in raster_clusters:
+            img_rect = cl["rect"]
+            try:
+                nat_dpi = max(
+                    cl["max_w"] / max(1.0, img_rect.width),
+                    cl["max_h"] / max(1.0, img_rect.height),
+                ) * 72.0
+                target_dpi = min(240, max(150, round(nat_dpi)))
+                rpix = page.get_pixmap(dpi=target_dpi, clip=img_rect, alpha=False)
+                allow_quiet_pad = (img_rect.get_area() / page_area) <= 0.65
+                png_bytes = _trim_pixmap_margins(
+                    rpix,
+                    pad=(12 if allow_quiet_pad else 0),
+                    min_ink_pixels=12,
+                    ensure_white_quiet_zone=allow_quiet_pad,
+                )
+            except Exception:
+                png_bytes = None
+            if not png_bytes:
+                continue
+            r_hash = hashlib.sha1(png_bytes).hexdigest()[:8]
+            if r_hash in seen_raster_hashes:
+                continue
+            seen_raster_hashes.add(r_hash)
+            mid = _store_image("img", png_bytes, img_rect)
+            raster_entries.append((img_rect, mid))
 
     try:
         if drawings is None:
@@ -1838,59 +2007,9 @@ def _extract_page_images(
 
     # Build coarse visual text rows + prose/heading/caption boundary rows so standalone vector figures
     # capture their entire horizontal band (all floating labels, axes, arrows) and pixel-trim cleanly.
-    row_seg_lens: list[int] = []
-    page_rows = _group_spans_into_rows(spans, out_seg_lens=row_seg_lens)
-    row_sizes = sorted(r[5] for r in page_rows) if page_rows else [10.0]
-    med_row_sz = row_sizes[len(row_sizes) // 2]
-
-    boundary_ys: list[tuple[float, float]] = []
-    fig_captions: list[tuple[int, float, float, float, float]] = []
-    fig_caption_ys: list[float] = []
-    prose_rows: list[tuple[float, float, float, float]] = []
-    row_is_prose: list[bool] = []
-    row_is_caption_line: list[bool] = []
-    for r_idx, (rx0, ry0, rx1, ry1, rtxt, rsz, rbold) in enumerate(page_rows):
-        in_margin = ry1 < ph * 0.09 or ry0 > ph * 0.91
-        max_seg = row_seg_lens[r_idx] if r_idx < len(row_seg_lens) else len(rtxt)
-        rcx, rcy = (rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5
-        in_diagram_box = (rx1 - rx0) < pw * 0.60 and any(
-            dr.x0 - 2.0 <= rcx <= dr.x1 + 2.0 and dr.y0 - 2.0 <= rcy <= dr.y1 + 2.0 for dr in diagram_box_rects
-        )
-        is_caption = bool(_CAPTION_PREFIX_RE.match(rtxt)) and not bool(_FIG_PROSE_REF_RE.match(rtxt))
-        is_caption_cont = (
-            not is_caption
-            and not in_diagram_box
-            and r_idx > 0
-            and row_is_caption_line[r_idx - 1]
-            and (ry0 - page_rows[r_idx - 1][3]) <= 10.0
-            and rsz <= page_rows[r_idx - 1][5] * 1.05
-            and len(rtxt) >= 3
-        )
-        is_prose = (max_seg >= 38) and not is_caption and not is_caption_cont and not in_diagram_box
-        is_para_tail = (
-            not is_caption
-            and not is_caption_cont
-            and not in_diagram_box
-            and r_idx > 0
-            and row_is_prose[r_idx - 1]
-            and (ry0 - page_rows[r_idx - 1][3]) <= 16.0
-            and rtxt.endswith((".", "?", "!", ":", "”", '"'))
-        )
-        near_drawing = any(dr.y1 >= ry0 - 6.0 and dr.y0 <= ry1 + 6.0 for dr in diagram_box_rects)
-        is_heading = (
-            not in_diagram_box
-            and len(rtxt) >= 4
-            and (rsz >= med_row_sz * 1.12 or (rbold and not near_drawing))
-        )
-        row_is_prose.append(is_prose)
-        row_is_caption_line.append(is_caption or is_caption_cont)
-        if is_prose or is_para_tail:
-            prose_rows.append((rx0, ry0, rx1, ry1))
-        if is_caption and _FIG_CAPTION_RE.match(rtxt):
-            fig_captions.append((r_idx, rx0, ry0, rx1, ry1))
-            fig_caption_ys.append(ry0)
-        if in_margin or is_prose or is_para_tail or is_caption or is_caption_cont or is_heading:
-            boundary_ys.append((ry0, ry1))
+    page_rows, boundary_ys, prose_rows, fig_captions, fig_caption_ys, row_is_caption_line = _classify_page_rows(
+        spans, pw, ph, diagram_box_rects
+    )
 
     # Collect qualifying vector/composite diagram candidates + their prose-bounded crop bands.
     vec_candidates: list[tuple[pymupdf.Rect, list[str]]] = []
@@ -2024,10 +2143,10 @@ def _extract_page_images(
             next_t2.append(cur)
         merged_t2 = next_t2
 
-    # Pre-collect span font-mono stats once (from raw_dict if provided) so Tier 2 rejects styled code/terminal boxes.
+    # Pre-collect span font-mono stats once (from raw_dict if provided) so Tier 2 rejects styled code/callout boxes.
     span_mono_boxes: list[tuple[float, float, float, float, int, bool]] | None = None
 
-    def _rect_is_monospace_box(r: pymupdf.Rect) -> bool:
+    def _ensure_span_mono_boxes() -> list[tuple[float, float, float, float, int, bool]]:
         nonlocal span_mono_boxes
         if span_mono_boxes is None:
             td = raw_dict if raw_dict is not None else page.get_text("dict")
@@ -2051,15 +2170,71 @@ def _extract_page_images(
                             len(txt),
                             _is_mono_font(str(sp.get("font") or ""), int(sp.get("flags") or 0)),
                         ))
+        return span_mono_boxes
+
+    def _rect_is_monospace_box(r: pymupdf.Rect) -> bool:
         total_c = 0
         mono_c = 0
-        for sx0, sy0, sx1, sy1, nch, is_m in span_mono_boxes:
+        for sx0, sy0, sx1, sy1, nch, is_m in _ensure_span_mono_boxes():
             cx, cy = (sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5
             if r.x0 - 2.0 <= cx <= r.x1 + 2.0 and r.y0 - 2.0 <= cy <= r.y1 + 2.0:
                 total_c += nch
                 if is_m:
                     mono_c += nch
         return total_c >= 8 and (mono_c / total_c) >= 0.65
+
+    def _is_callout_card_rect(r: pymupdf.Rect, rects: list[pymupdf.Rect]) -> bool:
+        """Detect styled prose callout/admonition cards (outer box/bar + header badge or left icon + prose)."""
+        has_container = any(
+            (dr.width >= r.width * 0.78 and dr.height >= r.height * 0.55)
+            or (dr.width <= 14.0 and dr.height >= r.height * 0.55 and dr.x0 <= r.x0 + 14.0)
+            for dr in rects
+        )
+        if not has_container:
+            return False
+        inner_rows = [
+            row
+            for row in page_rows
+            if r.x0 - 2.0 <= (row[0] + row[2]) * 0.5 <= r.x1 + 2.0
+            and r.y0 - 2.0 <= (row[1] + row[3]) * 0.5 <= r.y1 + 2.0
+        ]
+        if not inner_rows:
+            return False
+        total_text_len = sum(len(row[4]) for row in inner_rows)
+        total_words = sum(len(row[4].split()) for row in inner_rows)
+        has_callout_title = (
+            bool(_CALLOUT_BOX_TITLE_RE.match(inner_rows[0][4].strip()))
+            and total_text_len >= 24
+            and total_words >= 4
+        )
+        has_prose_line = total_text_len >= 45 and any(
+            len(row[4]) >= 36 and len(row[4].split()) >= 6 for row in inner_rows
+        )
+        if not (has_callout_title or has_prose_line):
+            return False
+        mono_spans = _ensure_span_mono_boxes()
+        for dr in rects:
+            if dr.width < 2.0 and dr.height < 2.0:
+                continue
+            if dr.width >= r.width * 0.78 and dr.height >= r.height * 0.55:
+                continue
+            if dr.width <= 14.0 and (dr.x0 <= r.x0 + 14.0 or dr.x1 >= r.x1 - 14.0):
+                continue
+            if dr.height <= 6.0 and (dr.y0 <= r.y0 + 6.0 or dr.y1 >= r.y1 - 6.0 or dr.width >= r.width * 0.50):
+                continue
+            if dr.y0 <= r.y0 + 18.0 and dr.y1 <= r.y0 + 36.0 and dr.height <= 30.0:
+                continue
+            if dr.x1 <= r.x0 + 54.0 and dr.width <= 44.0 and dr.height <= 44.0:
+                continue
+            if dr.height <= 20.0 and dr.width <= r.width * 0.65 and any(
+                is_m
+                and dr.x0 - 2.0 <= (sx0 + sx1) * 0.5 <= dr.x1 + 2.0
+                and dr.y0 - 2.0 <= (sy0 + sy1) * 0.5 <= dr.y1 + 2.0
+                for sx0, sy0, sx1, sy1, _nch, is_m in mono_spans
+            ):
+                continue
+            return False
+        return True
 
     for rect in merged_t2:
         is_short_strip_diagram = (
@@ -2088,9 +2263,11 @@ def _extract_page_images(
                 inner_rects.append(dr)
         if len(inner_rects) < min_paths:
             continue
-        # Reject uncaptioned styled code/terminal boxes and single-container callout cards (e.g. shaded box + left bar).
+        # Reject uncaptioned styled code/terminal boxes and callout cards (e.g. shaded box + left bar + header badge).
         if not has_fig_caption_below:
             if _rect_is_monospace_box(rect):
+                continue
+            if not overlapping_rasters and _is_callout_card_rect(rect, inner_rects):
                 continue
             has_internal_structure = any(
                 not (dr.width >= rect.width * 0.85 and dr.height >= rect.height * 0.70)
@@ -2101,7 +2278,7 @@ def _extract_page_images(
             )
             if not has_internal_structure and not overlapping_rasters:
                 continue
-        clip_len = len(page.get_text("text", clip=rect).strip())
+        clip_len = _clip_text_len(spans, rect, page)
         rect_area = rect.get_area()
         area_ratio = rect_area / page_area
         if not has_fig_caption_below:
@@ -2147,6 +2324,8 @@ def _extract_page_images(
         try:
             raw_pix = page.get_pixmap(dpi=150, clip=band_rect, alpha=False)
             png_bytes = _trim_pixmap_margins(raw_pix, pad=12)
+            if not png_bytes:
+                continue
         except Exception:
             continue
         superseded_ids.update(sub_mids)
@@ -2184,7 +2363,7 @@ def _prepare_pdf_page(
     out_clip_rect: list[pymupdf.Rect] | None = None,
 ) -> tuple[str, Chapter | None, bytes | None, str | None, list[tuple[str, str]], list[str], PageResolver | None]:
     """Classify a PDF page, run deterministic TOC/Index extraction, or prepare hybrid text / Vision payload."""
-    use_original = not target_language or target_language.lower() == "original"
+    use_original = is_original_language(target_language)
     render_toc_data: tuple[str, str | None, list] | None = None
     toc_pix: pymupdf.Pixmap | None = None
     toc_kind: str = ""
@@ -2329,31 +2508,9 @@ def _crop_vlm_figure_boxes(
         # Build prose & boundary rows so tight/slightly-off VLM boxes expand safely into prose-free margins
         # (prevents clipping diagram edges/labels like "page offse[t]") and then pixel-trim cleanly.
         spans = collect_page_spans(page)
-        seg_lens: list[int] = []
-        rows = _group_spans_into_rows(spans, out_seg_lens=seg_lens)
-        row_sizes = sorted(r[5] for r in rows) if rows else [10.0]
-        med_sz = row_sizes[len(row_sizes) // 2]
-        prose_rows: list[tuple[float, float, float, float]] = []
-        boundary_ys: list[tuple[float, float]] = []
-        row_is_prose: list[bool] = []
-        for r_idx, (rx0, ry0, rx1, ry1, rtxt, rsz, _rbold) in enumerate(rows):
-            in_margin = ry1 < ph * 0.09 or ry0 > ph * 0.91
-            is_cap = bool(_CAPTION_PREFIX_RE.match(rtxt)) and not bool(_FIG_PROSE_REF_RE.match(rtxt))
-            max_seg = seg_lens[r_idx] if r_idx < len(seg_lens) else len(rtxt)
-            is_prose = (max_seg >= 38) and not is_cap
-            is_para_tail = (
-                not is_cap
-                and r_idx > 0
-                and row_is_prose[r_idx - 1]
-                and (ry0 - rows[r_idx - 1][3]) <= 16.0
-                and rtxt.endswith((".", "?", "!", ":", "”", '"'))
-            )
-            is_large_heading = (rsz >= med_sz * 1.12) and len(rtxt) >= 4
-            row_is_prose.append(is_prose)
-            if is_prose or is_para_tail:
-                prose_rows.append((rx0, ry0, rx1, ry1))
-            if in_margin or is_prose or is_para_tail or is_cap or is_large_heading:
-                boundary_ys.append((ry0, ry1))
+        page_rows, boundary_ys, prose_rows, _fc, _fc_ys, row_is_caption_line = _classify_page_rows(spans, pr.width, ph)
+        md_tokens = re.findall(r"[a-z0-9]+", _ANY_FIGURE_BOX_RE.sub(" ", md_text).lower())
+        md_4grams = {tuple(md_tokens[k : k + 4]) for k in range(max(0, len(md_tokens) - 3))}
 
         # Parse all valid boxes upfront so side-by-side multi-figure grids don't expand into sibling boxes.
         parsed_boxes: list[tuple[int, re.Match, pymupdf.Rect | None]] = []
@@ -2375,10 +2532,36 @@ def _crop_vlm_figure_boxes(
             ry1 = clip_rect.y0 + (ymax / 1000.0) * clip_rect.height
             parsed_boxes.append((idx, m, pymupdf.Rect(rx0, ry0, rx1, ry1) & pr))
 
+        accepted_vlm_rects: list[pymupdf.Rect] = []
+        seen_vlm_hashes: set[str] = set()
         for idx, m, base_rect in parsed_boxes:
             if base_rect is None or base_rect.is_empty or base_rect.width < 24.0 or base_rect.height < 16.0:
                 replacements.append((m.start(), m.end(), ""))
                 continue
+            # Drop repeated overlapping FIGURE_BOX emissions (e.g. VLM repetition loops on a QR code or diagram).
+            base_area = max(1.0, base_rect.get_area())
+            if any(
+                not (base_rect & ar).is_empty
+                and (base_rect & ar).get_area() / min(base_area, max(1.0, ar.get_area())) >= 0.45
+                for ar in accepted_vlm_rects
+            ):
+                replacements.append((m.start(), m.end(), ""))
+                continue
+            # Drop duplicate FIGURE_BOX crops over callout/code/table blocks already transcribed verbatim in md_text.
+            if md_4grams:
+                box_tokens: list[str] = []
+                for r_i, row in enumerate(page_rows):
+                    if row_is_caption_line[r_i]:
+                        continue
+                    rcx, rcy = (row[0] + row[2]) * 0.5, (row[1] + row[3]) * 0.5
+                    if base_rect.x0 - 2.0 <= rcx <= base_rect.x1 + 2.0 and base_rect.y0 - 2.0 <= rcy <= base_rect.y1 + 2.0:
+                        box_tokens.extend(re.findall(r"[a-z0-9]+", row[4].lower()))
+                if len(box_tokens) >= 12:
+                    box_4grams = [tuple(box_tokens[k : k + 4]) for k in range(len(box_tokens) - 3)]
+                    hits = sum(1 for ng in box_4grams if ng in md_4grams)
+                    if hits >= 3 and (hits / len(box_4grams)) >= 0.50:
+                        replacements.append((m.start(), m.end(), ""))
+                        continue
             # Vertically expand gently into prose-free whitespace (clamped by nearby prose/caption/margin rows).
             above_y1 = max((by1 for _by0, by1 in boundary_ys if by1 <= base_rect.y0 + 6.0), default=pr.y0 + 4.0)
             below_y0 = min((by0 for by0, _by1 in boundary_ys if by0 >= base_rect.y1 - 6.0), default=pr.y1 - 4.0)
@@ -2413,14 +2596,19 @@ def _crop_vlm_figure_boxes(
                 continue
             try:
                 raw_pix = page.get_pixmap(dpi=150, clip=crop_rect, alpha=False)
-                if not _pixmap_has_ink(raw_pix):
+                png_bytes = _trim_pixmap_margins(raw_pix, pad=12, min_ink_pixels=24, diff_thresh=12)
+                if png_bytes is None:
                     replacements.append((m.start(), m.end(), ""))
                     continue
-                png_bytes = _trim_pixmap_margins(raw_pix, pad=12)
             except Exception:
                 replacements.append((m.start(), m.end(), ""))
                 continue
             img_hash = hashlib.sha1(png_bytes).hexdigest()[:8]
+            if img_hash in seen_vlm_hashes:
+                replacements.append((m.start(), m.end(), ""))
+                continue
+            seen_vlm_hashes.add(img_hash)
+            accepted_vlm_rects.append(base_rect)
             media_id = f"{book.book_id[:12]}-p{page_idx + 1}-vlm{idx}-{img_hash}"
             with cache_write_lock:
                 book.media[media_id] = MediaItem(media_id=media_id, mime_type="image/png", data=png_bytes)
@@ -2478,9 +2666,9 @@ async def parse_pdf_page_async(
         parse_kind = mode
         parse_source = ""
         model_tag = llm_model.strip().rsplit("/", 1)[-1] if llm_model and llm_model.strip() else ""
-        chapter: Chapter | None = direct_chapter if mode in ("direct", "direct-toc", "direct-index") else None
+        chapter: Chapter | None = direct_chapter if mode in ("direct-toc", "direct-index") else None
         if chapter is not None:
-            parse_source = "toc" if mode == "direct-toc" else ("index" if mode == "direct-index" else "text")
+            parse_source = "toc" if mode == "direct-toc" else "index"
         if chapter is None and mode in ("toc", "index") and page_jpg is not None:
             parse_kind = f"llm-{mode}"
             raw_structured = await llm_parse_structured_page_async(
@@ -2538,8 +2726,6 @@ async def parse_pdf_page_async(
                         md_text,
                         clip_rect_holder[0],
                     )
-                elif _ANY_FIGURE_BOX_RE.search(md_text):
-                    md_text = _ANY_FIGURE_BOX_RE.sub("", md_text)
             else:
                 parse_kind = "blank"
                 parse_source = "blank"
@@ -2648,16 +2834,10 @@ def _prepare_epub_soup(
     return heading_title, soup, body, has_content
 
 
-def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
-    """Parse an EPUB file into a normalized Book, preserving inline images."""
-    path = Path(path)
-    eb = epub.read_epub(str(path), options={"ignore_ncx": True})
-
+def _parse_epub_object(eb: epub.EpubBook, *, book_id: str, fallback_title: str) -> Book:
+    """Normalize an already-opened ebooklib.EpubBook into a minReader Book."""
     dc_title = eb.get_metadata("DC", "title")
-    title = dc_title[0][0].strip() if dc_title and dc_title[0] else path.stem
-
-    if not book_id:
-        book_id = hashlib.sha256(path.read_bytes()).hexdigest()
+    title = dc_title[0][0].strip() if dc_title and dc_title[0] else fallback_title
 
     media: dict[str, MediaItem] = {}
     href_to_media_id: dict[str, str] = {}
@@ -2742,6 +2922,14 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
     return Book(book_id=book_id, title=title, source_format="epub", chapters=chapters, media=media)
 
 
+def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
+    """Parse an EPUB file into a normalized Book, preserving inline images."""
+    path = Path(path)
+    eb = epub.read_epub(str(path), options={"ignore_ncx": True})
+    resolved_id = book_id or hashlib.sha256(path.read_bytes()).hexdigest()
+    return _parse_epub_object(eb, book_id=resolved_id, fallback_title=path.stem)
+
+
 def parse_book_bytes(
     data: bytes,
     filename: str,
@@ -2773,16 +2961,8 @@ def parse_book_bytes(
         logger.info("Indexed PDF %r (%d pages, %d TOC items)", book.title, len(book.chapters), len(book.toc))
         return book, False
 
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(data)
-        tmp_path = Path(tmp.name)
-
-    try:
-        book = parse_epub(tmp_path, book_id=sha256_hex)
-        if book.title == tmp_path.stem:
-            book.title = Path(filename).stem
-        save_cached_book(book)
-        logger.info("Parsed EPUB %r (%d chapters, %d images)", book.title, len(book.chapters), len(book.media))
-        return book, False
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    eb = epub.read_epub(io.BytesIO(data), options={"ignore_ncx": True})
+    book = _parse_epub_object(eb, book_id=sha256_hex, fallback_title=Path(filename).stem)
+    save_cached_book(book)
+    logger.info("Parsed EPUB %r (%d chapters, %d images)", book.title, len(book.chapters), len(book.media))
+    return book, False

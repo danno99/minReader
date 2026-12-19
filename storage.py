@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import json
 import logging
 import re
 import shutil
@@ -17,7 +16,14 @@ from pathlib import Path
 import pymupdf
 
 from config import DEFAULT_LANGUAGE
-from models import CACHE_BOOKS_DIR, Book, Chapter, atomic_write_bytes, atomic_write_json
+from models import (
+    CACHE_BOOKS_DIR,
+    Book,
+    atomic_write_bytes,
+    atomic_write_json,
+    is_safe_book_id,
+    read_json_dict,
+)
 from structured_pages import evict_page_resolver
 
 _page_locks: weakref.WeakValueDictionary[tuple[str, int], asyncio.Lock] = weakref.WeakValueDictionary()
@@ -28,25 +34,14 @@ _PDF_DOC_CACHE_MAX = 4
 _preview_cache_lock = threading.Lock()
 _preview_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
 _PREVIEW_CACHE_MAX = 32
-_pending_saves_lock = threading.Lock()
-_pending_saves: dict[tuple[str, str], tuple[Book, str, threading.Timer]] = {}
-_pending_meta_saves: dict[str, tuple[Book, threading.Timer]] = {}
+_meta_debouncer_cond = threading.Condition()
+_pending_meta_saves: dict[str, tuple[Book, float]] = {}  # book_id -> (book, monotonic deadline)
+_meta_debouncer_thread: threading.Thread | None = None
 _delta_counts: dict[tuple[str, str], int] = {}
 _DELTA_COMPACT_THRESHOLD = 48
 
 _LANG_SLUG_RE = re.compile(r"[^a-z0-9]+")
 logger = logging.getLogger(__name__)
-
-
-def is_safe_book_id(book_id: str) -> bool:
-    """Return True if book_id is a non-empty single path segment safe to join under CACHE_BOOKS_DIR."""
-    return (
-        bool(book_id)
-        and book_id not in (".", "..")
-        and "/" not in book_id
-        and "\\" not in book_id
-        and ".." not in book_id
-    )
 
 
 def _lang_slug(target_language: str) -> str:
@@ -177,37 +172,39 @@ def has_pdf_source(book: Book) -> bool:
 
 
 def _load_merged_book_dict_unlocked(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> dict | None:
-    """Load {lang}.json and fold in all pending per-page delta files (caller MUST hold cache_write_lock)."""
-    path = book_cache_path(sha256_hex, target_language=target_language)
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
+    """Load {lang}.json and fold in all pending per-page delta files in one pass (caller holds cache_write_lock)."""
+    data = read_json_dict(book_cache_path(sha256_hex, target_language=target_language))
+    if data is None:
         return None
     raw_chapters = data.get("chapters")
     raw_media = data.get("media")
     pages_dir = book_pages_dir(sha256_hex, target_language=target_language)
     if isinstance(raw_chapters, list) and isinstance(raw_media, dict) and pages_dir.is_dir():
+        stale_prefixes: list[str] = []
+        added_media: dict[str, dict] = {}
         for p_file in pages_dir.iterdir():
             if p_file.suffix != ".json":
                 continue
             try:
                 p_idx = int(p_file.stem)
-                if not (0 <= p_idx < len(raw_chapters)):
-                    continue
-                delta = json.loads(p_file.read_text(encoding="utf-8"))
-                if isinstance(delta.get("chapter"), dict):
-                    raw_chapters[p_idx] = delta["chapter"]
-                prefix = page_media_prefix(sha256_hex, p_idx)
-                for old_mid in [k for k in raw_media if k.startswith(prefix)]:
-                    raw_media.pop(old_mid, None)
-                for mid, mv in (delta.get("media") or {}).items():
-                    raw_media[mid] = mv
-            except Exception:
+            except ValueError:
                 continue
+            if not (0 <= p_idx < len(raw_chapters)):
+                continue
+            delta = read_json_dict(p_file)
+            if delta is None:
+                continue
+            if isinstance(delta.get("chapter"), dict):
+                raw_chapters[p_idx] = delta["chapter"]
+            stale_prefixes.append(page_media_prefix(sha256_hex, p_idx))
+            for mid, mv in (delta.get("media") or {}).items():
+                added_media[mid] = mv
+        if stale_prefixes:
+            prefix_tuple = tuple(stale_prefixes)
+            for old_mid in [k for k in raw_media if k.startswith(prefix_tuple)]:
+                raw_media.pop(old_mid, None)
+        if added_media:
+            raw_media.update(added_media)
     return data
 
 
@@ -242,32 +239,13 @@ def load_cached_book_or_default(
     if default_book.source_format != "pdf" or allow_pdf_fallback:
         return default_book
     # Never mix original-language parsed PDF pages into a different target_language session.
-    return Book(
-        book_id=default_book.book_id,
-        title=default_book.title,
-        source_format=default_book.source_format,
-        chapters=[
-            Chapter(
-                chapter_id=c.chapter_id,
-                title=c.title,
-                is_parsed=False,
-                group_title=c.group_title,
-            )
-            for c in default_book.chapters
-        ],
-        toc=list(default_book.toc),
-    )
+    return default_book.unparsed_skeleton()
 
 
 def _write_book_meta(book: Book, *, parsed_chapters: int | None = None) -> None:
     """Write a tiny meta.json sidecar (preserving saved reading position) for instant Library loading."""
     meta_path = book_cache_dir(book.book_id) / "meta.json"
-    existing: dict = {}
-    if meta_path.exists():
-        try:
-            existing = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            existing = {}
+    existing = read_json_dict(meta_path) or {}
     parsed_count = (
         parsed_chapters
         if parsed_chapters is not None
@@ -318,22 +296,7 @@ def save_cached_chapter(
 
     with cache_write_lock:
         if not base_path.exists():
-            skeleton = Book(
-                book_id=book.book_id,
-                title=book.title,
-                source_format=book.source_format,
-                chapters=[
-                    Chapter(
-                        chapter_id=c.chapter_id,
-                        title=c.title,
-                        is_parsed=False,
-                        group_title=c.group_title,
-                    )
-                    for c in book.chapters
-                ],
-                toc=list(book.toc),
-            )
-            atomic_write_json(base_path, skeleton.to_dict(media_dir=media_dir))
+            atomic_write_json(base_path, book.unparsed_skeleton().to_dict(media_dir=media_dir))
             _delta_counts[lang_key] = 0
         page_media = {
             mid: item.to_dict(media_dir=media_dir)
@@ -372,45 +335,52 @@ def save_cached_chapter(
     return dest
 
 
+def _meta_debouncer_loop() -> None:
+    """Single shared daemon thread flushing debounced meta.json progress updates (zero per-page threads)."""
+    while True:
+        due: list[Book] = []
+        with _meta_debouncer_cond:
+            while not _pending_meta_saves:
+                _meta_debouncer_cond.wait()
+            now = time.monotonic()
+            next_deadline = min(dl for _b, dl in _pending_meta_saves.values())
+            wait_sec = next_deadline - now
+            if wait_sec > 0.0:
+                _meta_debouncer_cond.wait(timeout=wait_sec)
+                continue
+            for key in [k for k, (_b, dl) in _pending_meta_saves.items() if dl <= now]:
+                due.append(_pending_meta_saves.pop(key)[0])
+        for b in due:
+            try:
+                with cache_write_lock:
+                    if book_cache_dir(b.book_id).is_dir():
+                        _write_book_meta(b)
+            except Exception:
+                pass
+
+
 def schedule_meta_update(book: Book, delay: float = 1.5) -> None:
-    """Debounce tiny meta.json progress updates while pages parse in parallel."""
-    key = book.book_id
-    timer_holder: list[threading.Timer] = []
-
-    def _flush() -> None:
-        with _pending_saves_lock:
-            entry = _pending_meta_saves.get(key)
-            if entry is None or (timer_holder and entry[1] is not timer_holder[0]):
-                return
-            _pending_meta_saves.pop(key, None)
-        b = entry[0]
-        try:
-            with cache_write_lock:
-                if book_cache_dir(b.book_id).is_dir():
-                    _write_book_meta(b)
-        except Exception:
-            pass
-
-    with _pending_saves_lock:
-        old = _pending_meta_saves.get(key)
-        if old is not None:
-            old[1].cancel()
-        timer = threading.Timer(delay, _flush)
-        timer.daemon = True
-        timer_holder.append(timer)
-        _pending_meta_saves[key] = (book, timer)
-        timer.start()
+    """Debounce tiny meta.json progress updates via one shared background writer thread."""
+    global _meta_debouncer_thread
+    deadline = time.monotonic() + max(0.0, float(delay))
+    with _meta_debouncer_cond:
+        _pending_meta_saves[book.book_id] = (book, deadline)
+        if _meta_debouncer_thread is None or not _meta_debouncer_thread.is_alive():
+            _meta_debouncer_thread = threading.Thread(
+                target=_meta_debouncer_loop, name="minreader-meta-writer", daemon=True
+            )
+            _meta_debouncer_thread.start()
+        _meta_debouncer_cond.notify()
 
 
 def load_reading_position(sha256_hex: str) -> tuple[int, int]:
     """Return saved (chapter_idx, sentence_idx) for a cached book, or (0, 0) if unset."""
     if not is_safe_book_id(sha256_hex):
         return 0, 0
-    meta_path = book_cache_dir(sha256_hex) / "meta.json"
-    if not meta_path.exists():
+    meta = read_json_dict(book_cache_dir(sha256_hex) / "meta.json")
+    if meta is None:
         return 0, 0
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
         return max(0, int(meta.get("last_chapter_idx") or 0)), max(0, int(meta.get("last_sentence_idx") or 0))
     except Exception:
         return 0, 0
@@ -422,10 +392,10 @@ def save_reading_position(sha256_hex: str, chapter_idx: int, sentence_idx: int =
         return
     meta_path = book_cache_dir(sha256_hex) / "meta.json"
     with cache_write_lock:
-        if not meta_path.exists():
+        meta = read_json_dict(meta_path)
+        if meta is None:
             return
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
             meta["last_chapter_idx"] = max(0, int(chapter_idx))
             meta["last_sentence_idx"] = max(0, int(sentence_idx))
             meta["updated_at"] = time.time()
@@ -439,17 +409,13 @@ def load_annotations(sha256_hex: str) -> dict:
     empty = {"bookmarks": [], "highlights": []}
     if not is_safe_book_id(sha256_hex):
         return empty
-    path = book_annotations_path(sha256_hex)
-    if not path.exists():
+    data = read_json_dict(book_annotations_path(sha256_hex))
+    if data is None:
         return empty
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return {
-            "bookmarks": list(data.get("bookmarks") or []),
-            "highlights": list(data.get("highlights") or []),
-        }
-    except Exception:
-        return empty
+    return {
+        "bookmarks": list(data.get("bookmarks") or []),
+        "highlights": list(data.get("highlights") or []),
+    }
 
 
 def save_annotations(sha256_hex: str, data: dict) -> None:
@@ -495,24 +461,18 @@ def list_cached_books() -> list[dict]:
         return []
     entries: list[dict] = []
     for folder in CACHE_BOOKS_DIR.iterdir():
-        meta_path = folder / "meta.json"
-        if not folder.is_dir() or not meta_path.exists():
+        if not folder.is_dir():
             continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
+        meta = read_json_dict(folder / "meta.json")
+        if meta is None:
             continue
-        hc_path = folder / "hardcover.json"
-        if hc_path.exists():
-            try:
-                hc = json.loads(hc_path.read_text(encoding="utf-8"))
-                meta["authors"] = str(hc.get("authors") or "")
-                meta["hc_pages"] = hc.get("pages")
-                meta["hc_progress_pages"] = hc.get("progress_pages")
-                meta["hc_status_id"] = hc.get("status_id")
-                meta["cover_url"] = str(hc.get("cover_url") or "")
-            except Exception:
-                pass
+        hc = read_json_dict(folder / "hardcover.json")
+        if hc is not None:
+            meta["authors"] = str(hc.get("authors") or "")
+            meta["hc_pages"] = hc.get("pages")
+            meta["hc_progress_pages"] = hc.get("progress_pages")
+            meta["hc_status_id"] = hc.get("status_id")
+            meta["cover_url"] = str(hc.get("cover_url") or "")
         if (folder / "cover.jpg").exists():
             meta["local_cover"] = True
         entries.append(meta)
@@ -524,13 +484,8 @@ def delete_cached_book(sha256_hex: str) -> None:
     """Cancel any pending debounced saves and remove a cached book directory completely."""
     if not is_safe_book_id(sha256_hex):
         return
-    with _pending_saves_lock:
-        for key in [k for k in _pending_saves if k[0] == sha256_hex]:
-            _b, _lang, timer = _pending_saves.pop(key)
-            timer.cancel()
-        meta_entry = _pending_meta_saves.pop(sha256_hex, None)
-        if meta_entry is not None:
-            meta_entry[1].cancel()
+    with _meta_debouncer_cond:
+        _pending_meta_saves.pop(sha256_hex, None)
     close_cached_pdf_doc(sha256_hex)
     with _preview_cache_lock:
         for key in [k for k in _preview_cache if k[0] == sha256_hex]:
@@ -546,56 +501,16 @@ def delete_cached_book(sha256_hex: str) -> None:
             logger.info("Deleted cached book %s", sha256_hex[:12])
 
 
-def schedule_save_cached_book(
-    book: Book,
-    target_language: str = DEFAULT_LANGUAGE,
-    delay: float = 2.5,
-) -> None:
-    """Debounce full-book JSON cache writes so rapid parallel page parses batch into one flush."""
-    key = (book.book_id, _lang_slug(target_language))
-    timer_holder: list[threading.Timer] = []
-
-    def _flush() -> None:
-        with _pending_saves_lock:
-            entry = _pending_saves.get(key)
-            if entry is None or (timer_holder and entry[2] is not timer_holder[0]):
-                return
-            _pending_saves.pop(key, None)
-        b, lang, _t = entry
-        try:
-            save_cached_book(b, target_language=lang)
-        except Exception:
-            pass
-
-    with _pending_saves_lock:
-        old = _pending_saves.get(key)
-        if old is not None:
-            old[2].cancel()
-        timer = threading.Timer(delay, _flush)
-        timer.daemon = True
-        timer_holder.append(timer)
-        _pending_saves[key] = (book, target_language, timer)
-        timer.start()
-
-
 def flush_pending_saves() -> None:
-    """Flush any debounced book/meta cache writes synchronously (called on clean shutdown or export)."""
-    with _pending_saves_lock:
-        items = list(_pending_saves.values())
-        _pending_saves.clear()
-        meta_items = list(_pending_meta_saves.values())
+    """Flush any debounced meta.json writes synchronously (called on clean shutdown or export)."""
+    with _meta_debouncer_cond:
+        books = [b for b, _dl in _pending_meta_saves.values()]
         _pending_meta_saves.clear()
-    for b, lang, timer in items:
-        timer.cancel()
-        try:
-            save_cached_book(b, target_language=lang)
-        except Exception:
-            pass
-    for b, timer in meta_items:
-        timer.cancel()
+    for b in books:
         try:
             with cache_write_lock:
-                _write_book_meta(b)
+                if book_cache_dir(b.book_id).is_dir():
+                    _write_book_meta(b)
         except Exception:
             pass
 

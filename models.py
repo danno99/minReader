@@ -18,6 +18,17 @@ CACHE_BOOKS_DIR = Path(
 )
 
 
+def is_safe_book_id(book_id: str) -> bool:
+    """Return True if book_id is a non-empty single path segment safe to join under CACHE_BOOKS_DIR."""
+    return (
+        bool(book_id)
+        and book_id not in (".", "..")
+        and "/" not in book_id
+        and "\\" not in book_id
+        and ".." not in book_id
+    )
+
+
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     """Atomically write bytes to path via a unique temporary sibling file."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -32,19 +43,23 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 
 def atomic_write_json(path: Path, data: dict[str, Any], *, indent: int | None = None) -> None:
     """Atomically write a JSON object to path via a unique temporary sibling file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     text = (
         json.dumps(data, ensure_ascii=False, indent=indent)
         if indent is not None
         else json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     )
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def read_json_dict(path: Path) -> dict[str, Any] | None:
+    """Read and parse a JSON object file, returning None if missing, invalid, or non-dict."""
+    if not path.exists():
+        return None
     try:
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
     except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+        return None
 
 
 @dataclass(slots=True)
@@ -88,13 +103,14 @@ class MediaItem:
             return self.disk_path.read_bytes()
         return self._data
 
-    def _extension(self) -> str:
+    @property
+    def extension(self) -> str:
         sub = self.mime_type.split("/")[-1].lower()
         return {"jpeg": "jpg", "svg+xml": "svg"}.get(sub, sub or "png")
 
     def to_dict(self, media_dir: Path | None = None) -> dict[str, Any]:
         if media_dir is not None:
-            file_name = f"{self.media_id}.{self._extension()}"
+            file_name = f"{self.media_id}.{self.extension}"
             dest = media_dir / file_name
             if self.disk_path != dest:
                 if not dest.exists():
@@ -205,6 +221,25 @@ class Book:
     media: dict[str, MediaItem] = field(default_factory=dict)
     toc: list[tuple[int, str, int]] = field(default_factory=list)  # (level 1..2, title, 0-based page_idx)
     pdf_bytes: bytes | None = None  # In-memory only; never written to cache
+
+    def unparsed_skeleton(self, *, pdf_bytes: bytes | None = None) -> Book:
+        """Return a fresh Book copy with identical metadata/TOC and all chapters reset to unparsed."""
+        return Book(
+            book_id=self.book_id,
+            title=self.title,
+            source_format=self.source_format,
+            chapters=[
+                Chapter(
+                    chapter_id=c.chapter_id,
+                    title=c.title,
+                    is_parsed=False,
+                    group_title=c.group_title,
+                )
+                for c in self.chapters
+            ],
+            toc=list(self.toc),
+            pdf_bytes=pdf_bytes,
+        )
 
     def to_dict(self, media_dir: Path | None = None) -> dict[str, Any]:
         d: dict[str, Any] = {

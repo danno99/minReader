@@ -67,10 +67,20 @@ class PanelsMixin:
         self.pdf_preview_body.set_content(
             f'<img src="{src}" alt="Original PDF page {idx + 1}" class="pdf-preview-img" />'
         )
+        # Debounce speculative next-page 150-DPI pre-render so rapid scrolling doesn't spawn an unbounded render storm.
+        prev_task = getattr(self, "_pdf_preview_prefetch_task", None)
+        if prev_task is not None and not prev_task.done():
+            prev_task.cancel()
         if idx + 1 < len(self.state.book.chapters):
-            asyncio.create_task(
-                asyncio.to_thread(render_pdf_page_image, self.state.book.book_id, idx + 1, PDF_PREVIEW_DPI)
-            )
+            book_id = self.state.book.book_id
+            next_idx = idx + 1
+
+            async def _prefetch_preview() -> None:
+                await asyncio.sleep(0.25)
+                if self.pdf_preview_open and self.state.book.book_id == book_id:
+                    await asyncio.to_thread(render_pdf_page_image, book_id, next_idx, PDF_PREVIEW_DPI)
+
+            self._pdf_preview_prefetch_task = asyncio.create_task(_prefetch_preview())
 
     def _set_pdf_preview_open(self, open_state: bool) -> None:
         if open_state and not self._has_source_pdf():
@@ -128,6 +138,14 @@ class PanelsMixin:
         self.lookup_card.set_visibility(True)
         return self.lookup_generation
 
+    def _set_lookup_html(self, html_chunk: str, *, append: bool) -> None:
+        if append:
+            self.lookup_html_parts.append(html_chunk)
+            self.lookup_body_html.set_content("".join(self.lookup_html_parts))
+        else:
+            self.lookup_html_parts = [html_chunk]
+            self.lookup_body_html.set_content(html_chunk)
+
     async def _run_lookup_call(self, my_gen: int, coro, *, append: bool) -> None:
         self.lookup_loading_row.set_visibility(True)
         self.lookup_inflight += 1
@@ -137,12 +155,7 @@ class PanelsMixin:
         except Exception as exc:
             if my_gen != self.lookup_generation:
                 return
-            err_html = f"<p><em>{html.escape(str(exc))}</em></p>"
-            if append:
-                self.lookup_html_parts.append(err_html)
-                self.lookup_body_html.set_content("".join(self.lookup_html_parts))
-            else:
-                self.lookup_body_html.set_content(err_html)
+            self._set_lookup_html(f"<p><em>{html.escape(str(exc))}</em></p>", append=append)
             self.lookup_loading_row.set_visibility(False)
             return
         finally:
@@ -152,12 +165,7 @@ class PanelsMixin:
         if my_gen != self.lookup_generation:
             return
         self.lookup_history = history
-        if append:
-            self.lookup_html_parts.append(answer_html)
-            self.lookup_body_html.set_content("".join(self.lookup_html_parts))
-        else:
-            self.lookup_html_parts = [answer_html]
-            self.lookup_body_html.set_content(answer_html)
+        self._set_lookup_html(answer_html, append=append)
         self.lookup_loading_row.set_visibility(False)
 
     async def on_lookup_request(self, e) -> None:
@@ -732,13 +740,13 @@ class PanelsMixin:
                         label="Base URL",
                         value=self.state.llm_url,
                         on_change=_bind_setting("llm_url", lambda v: _strip(v) or DEFAULT_LLM_URL),
-                    ).props("dense outlined").classes("w-full text-xs")
+                    ).props("dense outlined debounce=300").classes("w-full text-xs")
 
                     ui.input(
                         label="Model (optional)",
                         value=self.state.llm_model,
                         on_change=_bind_setting("llm_model", _strip),
-                    ).props("dense outlined").classes("w-full text-xs")
+                    ).props("dense outlined debounce=300").classes("w-full text-xs")
 
                     ui.input(
                         label="API Key (optional)",
@@ -746,7 +754,7 @@ class PanelsMixin:
                         password=True,
                         password_toggle_button=True,
                         on_change=_bind_setting("llm_api_key", _strip),
-                    ).props("dense outlined").classes("w-full text-xs")
+                    ).props("dense outlined debounce=300").classes("w-full text-xs")
 
                     ui.select(
                         label="PDF Translation",
@@ -779,7 +787,7 @@ class PanelsMixin:
                             password=True,
                             password_toggle_button=True,
                             on_change=_bind_setting("hardcover_token", _strip, self._update_hc_visibility),
-                        ).props("dense outlined").classes("flex-1 text-xs")
+                        ).props("dense outlined debounce=300").classes("flex-1 text-xs")
                         ui.button("Test", on_click=_test_hc_token).props(
                             "flat dense no-caps size=sm"
                         ).classes("control-pill px-2 text-xs")
@@ -800,7 +808,7 @@ class PanelsMixin:
                             password=True,
                             password_toggle_button=True,
                             on_change=_bind_setting("hf_token", _strip, _after_hf_token),
-                        ).props("dense outlined").classes("flex-1 text-xs").tooltip("Only needed for voice cloning")
+                        ).props("dense outlined debounce=300").classes("flex-1 text-xs").tooltip("Only needed for voice cloning")
                         ui.button("Test", on_click=_test_hf_token).props(
                             "flat dense no-caps size=sm"
                         ).classes("control-pill px-2 text-xs")

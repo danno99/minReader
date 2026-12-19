@@ -127,7 +127,8 @@ class ParseQueueMixin:
                 self.active_workers.pop(p_idx, None)
         while self.lookup_inflight == 0 and len(self.active_workers) < LLM_PARALLEL and self.pending_pages:
             if self.parse_paused:
-                urgent = [p for p in self.pending_pages if p in self.page_waiters]
+                # Iterate the tiny page_waiters dict (0–1 entries) instead of scanning all pending_pages.
+                urgent = [p for p in self.page_waiters if p in self.pending_pages]
                 if not urgent:
                     break
                 next_page = min(urgent, key=self._queue_priority_key)
@@ -267,13 +268,14 @@ class ParseQueueMixin:
         self._last_status_update_ts = now
         total = len(self.state.book.chapters)
         if not self.state.book.book_id or total == 0:
-            self.last_queue_sig = None
-            self.header_queue_html.set_content("")
-            self.header_queue_bar.set_visibility(False)
-            self.header_status_label.set_text("")
-            self.header_status_label.set_visibility(False)
-            self.header_queue_tooltip.set_text("")
-            self.header_queue_tooltip.set_visibility(False)
+            if self.last_queue_sig != ("empty",):
+                self.last_queue_sig = ("empty",)
+                self.header_queue_html.set_content("")
+                self.header_queue_bar.set_visibility(False)
+                self.header_status_label.set_text("")
+                self.header_status_label.set_visibility(False)
+                self.header_queue_tooltip.set_text("")
+                self.header_queue_tooltip.set_visibility(False)
             return
 
         if self.state.book.source_format == "pdf":
@@ -308,30 +310,38 @@ class ParseQueueMixin:
                 tip_lines.append(f"Progress: {parsed}/{total} pages parsed")
                 tip_text = "\n".join(tip_lines)
 
-                sig = (strip_html, tip_text, self.parse_paused)
+                sig = ("queue", strip_html, tip_text, self.parse_paused)
                 if sig != self.last_queue_sig:
+                    prev_mode = self.last_queue_sig[0] if self.last_queue_sig else None
+                    prev_paused = self.last_queue_sig[3] if (self.last_queue_sig and len(self.last_queue_sig) > 3) else None
                     self.last_queue_sig = sig
                     self.header_queue_html.set_content(strip_html)
                     self.header_queue_tooltip.set_text(tip_text)
-                    self.parse_pause_btn.props(f'icon={"play_arrow" if self.parse_paused else "pause"}')
-                    self._set_toggle_cls(self.parse_pause_btn, self.parse_paused, "is-paused")
-                self.header_queue_bar.set_visibility(True)
-                self.header_spinner.set_visibility(False)
-                self.header_status_label.set_text("")
-                self.header_status_label.set_visibility(False)
-                self.header_queue_tooltip.set_visibility(True)
+                    if prev_paused != self.parse_paused:
+                        self.parse_pause_btn.props(f'icon={"play_arrow" if self.parse_paused else "pause"}')
+                        self._set_toggle_cls(self.parse_pause_btn, self.parse_paused, "is-paused")
+                    if prev_mode != "queue":
+                        self.header_queue_bar.set_visibility(True)
+                        self.header_spinner.set_visibility(False)
+                        self.header_status_label.set_text("")
+                        self.header_status_label.set_visibility(False)
+                        self.header_queue_tooltip.set_visibility(True)
                 return
 
             text = f"{parsed}/{total} parsed"
         else:
             text = f"{total} chapters"
 
-        self.last_queue_sig = None
-        self.header_queue_html.set_content("")
-        self.header_queue_bar.set_visibility(False)
-        self.header_queue_tooltip.set_text("")
-        self.header_queue_tooltip.set_visibility(False)
         if suffix:
             text = f"{text} · {suffix}"
-        self.header_status_label.set_text(text)
-        self.header_status_label.set_visibility(True)
+        idle_sig = ("idle", text)
+        if idle_sig != self.last_queue_sig:
+            prev_mode = self.last_queue_sig[0] if self.last_queue_sig else None
+            self.last_queue_sig = idle_sig
+            if prev_mode != "idle":
+                self.header_queue_html.set_content("")
+                self.header_queue_bar.set_visibility(False)
+                self.header_queue_tooltip.set_text("")
+                self.header_queue_tooltip.set_visibility(False)
+                self.header_status_label.set_visibility(True)
+            self.header_status_label.set_text(text)

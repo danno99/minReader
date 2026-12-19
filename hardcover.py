@@ -7,7 +7,6 @@ Per-book Hardcover links are stored inside ~/.cache/minreader/books/{sha256}/har
 from __future__ import annotations
 
 import datetime
-import json
 import logging
 import os
 from dataclasses import asdict, dataclass
@@ -16,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from models import CACHE_BOOKS_DIR, atomic_write_json
+from models import CACHE_BOOKS_DIR, atomic_write_json, is_safe_book_id, read_json_dict
 
 logger = logging.getLogger(__name__)
 
@@ -104,25 +103,25 @@ def _link_path(book_sha: str) -> Path:
 
 
 def load_hardcover_link(book_sha: str) -> HardcoverBook | None:
-    if not book_sha:
+    if not is_safe_book_id(book_sha):
         return None
-    path = _link_path(book_sha)
-    if not path.exists():
+    data = read_json_dict(_link_path(book_sha))
+    if data is None:
         return None
     try:
-        return HardcoverBook.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        return HardcoverBook.from_dict(data)
     except Exception:
         return None
 
 
 def save_hardcover_link(book_sha: str, hc_book: HardcoverBook) -> None:
-    if not book_sha:
+    if not is_safe_book_id(book_sha):
         return
     atomic_write_json(_link_path(book_sha), hc_book.to_dict(), indent=2)
 
 
 def delete_hardcover_link(book_sha: str) -> None:
-    if not book_sha:
+    if not is_safe_book_id(book_sha):
         return
     try:
         _link_path(book_sha).unlink(missing_ok=True)

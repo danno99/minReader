@@ -14,12 +14,10 @@ from parser import parse_book_bytes
 from routes import clear_session_book, register_media_items, set_session_book
 from storage import (
     delete_cached_book,
-    flush_pending_saves,
     list_cached_books,
     load_annotations,
     load_cached_book_or_default,
     load_reading_position,
-    save_reading_position,
 )
 
 logger = logging.getLogger(__name__)
@@ -241,25 +239,19 @@ class LibraryMixin:
         self.parse_paused = False
         self._maybe_schedule_hc_sync()
         self._cancel_all_work()
-        prev_book_id = self.state.book.book_id
-        prev_ch, prev_sent = self.state.chapter_idx, self.state.sentence_idx
-
-        def _flush_prev() -> None:
-            if prev_book_id:
-                save_reading_position(prev_book_id, prev_ch, prev_sent)
-            flush_pending_saves()
-
-        asyncio.create_task(asyncio.to_thread(_flush_prev))
+        self._persist_reading_pos_bg()
         self.on_close_lookup()
         self.drawer.hide()
         self.in_library = True
         self.last_saved_pos = None
         self._last_page_jump_sig = None
+        self._last_bookmark_active = None
         self.editing_note_key = None
         self.nav_back.clear()
         self.nav_forward.clear()
         clear_session_book(self.client.id)
         self.book_annotations = {"bookmarks": [], "highlights": []}
+        self._bookmarked_chapters: set[int] = set()
         self.js(
             "window.minReader.clearCanvas();"
             "window.minReader.setProgress(0);"
@@ -272,7 +264,7 @@ class LibraryMixin:
         self._refresh_notes_panel()
         self._set_reader_chrome(False)
         self.hc_btn.set_visibility(False)
-        self._update_header_status()
+        self._update_header_status(force=True)
         self.book_title_label.set_text("Library")
         self.library_view.set_visibility(True)
         asyncio.create_task(self._refresh_library_grid_async())
@@ -303,14 +295,10 @@ class LibraryMixin:
         ui.notify(f"Removed “{title}” from cache", type="info")
         await self._refresh_library_grid_async()
 
-    def remove_cached_book(self, book_id: str, title: str) -> None:
-        delete_cached_book(book_id)
-        ui.notify(f"Removed “{title}” from cache", type="info")
-        self.refresh_library_grid()
-
     async def _open_book(self, book: Book, from_cache: bool, expected_gen: int) -> None:
         self.parse_paused = False
         self.editing_note_key = None
+        self._last_bookmark_active = None
         self.nav_back.clear()
         self.nav_forward.clear()
         self._cancel_hc_sync_debounce()
@@ -345,6 +333,7 @@ class LibraryMixin:
             from_cache,
         )
         self.book_annotations = load_annotations(book.book_id)
+        self._rebuild_bookmark_index()
         self._hide_library()
         self.book_title_label.set_text(book.title)
         self.library_uploader.reset()
@@ -382,7 +371,7 @@ class LibraryMixin:
             return
         if book is None or not book.chapters:
             ui.notify("Could not load cached book.", type="warning")
-            self.refresh_library_grid()
+            await self._refresh_library_grid_async()
             return
         await self._open_book(book, from_cache=True, expected_gen=my_gen)
 

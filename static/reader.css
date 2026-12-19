@@ -51,7 +51,7 @@ html[data-theme], body {
   --q-primary: var(--accent) !important;
 }
 
-html, body, .sidebar-scroll, .pdf-preview-body, .lookup-body, .reader-canvas pre {
+html, body, .sidebar-scroll, .pdf-preview-scroll, .lookup-scroll, .reader-canvas pre {
   scrollbar-width: thin;
   scrollbar-color: var(--border-subtle) transparent;
 }
@@ -152,8 +152,7 @@ html, body {
   transition: max-width 180ms ease, flex-basis 180ms ease, line-height 150ms ease;
 }
 
-.reader-canvas.para-indented > section > p,
-.reader-canvas.para-indented > p {
+.reader-canvas.para-indented > section > p {
   text-indent: 1.6em;
   margin-bottom: 0.45em;
 }
@@ -211,6 +210,7 @@ html, body {
   color: var(--text-secondary);
   opacity: 0.62;
   margin: 0 0 1.25rem 0;
+  user-select: none;
 }
 
 .reader-canvas.is-pdf h1.reader-chapter-title::before,
@@ -267,6 +267,139 @@ html, body {
   margin-bottom: 1.1rem;
 }
 
+/* Seamless cross-page continuation for PDF code blocks, callouts, and mid-sentence prose */
+.reader-canvas.is-pdf .reader-section.has-cont-next-code,
+.reader-canvas.is-pdf .reader-section.has-cont-next-quote {
+  padding-bottom: 0;
+  margin-bottom: 0;
+}
+
+.reader-canvas.is-pdf .reader-section.has-cont-prev-code,
+.reader-canvas.is-pdf .reader-section.has-cont-prev-quote {
+  padding-top: 0;
+  margin-top: 0;
+}
+
+.reader-canvas.is-pdf .reader-section.has-cont-next-prose {
+  padding-bottom: 0;
+  margin-bottom: 0.15rem;
+}
+
+.reader-canvas.is-pdf .reader-section.has-cont-prev-prose > h1.reader-chapter-title {
+  margin: 0.15rem 0 0.25rem 0;
+  font-size: 0.6rem;
+  opacity: 0.38;
+  gap: 0.55rem;
+}
+
+.reader-canvas.is-pdf p.is-continued-next {
+  margin-bottom: 0.2rem;
+}
+
+.reader-canvas.is-pdf p.is-continued-from-prev {
+  margin-top: 0.2rem;
+  text-indent: 0 !important;
+}
+
+.reader-canvas.is-pdf pre.is-continued-next,
+.reader-canvas.is-pdf .codehilite:has(> pre.is-continued-next),
+.reader-canvas.is-pdf .code-block-wrap:has(pre.is-continued-next) {
+  margin-bottom: 0;
+}
+
+.reader-canvas.is-pdf .codehilite:has(> pre.is-continued-from-prev) {
+  margin-top: 0;
+}
+
+.reader-canvas.is-pdf pre.is-continued-next {
+  border-bottom: none;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  padding-bottom: 0.5rem;
+}
+
+.reader-canvas.is-pdf pre.is-continued-from-prev {
+  margin-top: 0;
+  border-top: none;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  padding-top: 0.5rem;
+}
+
+.reader-canvas.is-pdf pre.is-continued-from-prev::before {
+  display: none;
+}
+
+.reader-canvas.is-pdf pre.is-continued-from-prev > .block-copy-btn,
+.reader-canvas.is-pdf blockquote.is-continued-from-prev > .block-copy-btn {
+  opacity: 0;
+}
+
+.reader-canvas.is-pdf pre.is-continued-from-prev:hover > .block-copy-btn,
+.reader-canvas.is-pdf blockquote.is-continued-from-prev:hover > .block-copy-btn,
+.reader-canvas.is-pdf pre.is-continued-from-prev > .block-copy-btn:focus-visible,
+.reader-canvas.is-pdf blockquote.is-continued-from-prev > .block-copy-btn:focus-visible,
+.reader-canvas.is-pdf pre.is-continued-from-prev > .block-copy-btn.is-copied,
+.reader-canvas.is-pdf blockquote.is-continued-from-prev > .block-copy-btn.is-copied {
+  opacity: 1;
+}
+
+.reader-canvas.is-pdf .reader-section.has-cont-prev-code > h1.reader-chapter-title {
+  margin: 0;
+  padding: 0.24rem 1.1rem;
+  background-color: var(--bg-surface);
+  border-left: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
+  font-size: 0.6rem;
+  opacity: 0.58;
+  gap: 0.55rem;
+}
+
+.reader-canvas.is-pdf .reader-section.has-cont-prev-code > h1.reader-chapter-title::before,
+.reader-canvas.is-pdf .reader-section.has-cont-prev-code > h1.reader-chapter-title::after,
+.reader-canvas.is-pdf .reader-section.has-cont-prev-quote > h1.reader-chapter-title::before,
+.reader-canvas.is-pdf .reader-section.has-cont-prev-quote > h1.reader-chapter-title::after {
+  height: 0;
+  border-top: 1px dashed var(--border-subtle);
+  background: none;
+}
+
+.reader-canvas.is-pdf blockquote.is-continued-next {
+  margin-bottom: 0;
+  border-bottom: none;
+  border-bottom-right-radius: 0;
+  padding-bottom: 0.45rem;
+}
+
+.reader-canvas.is-pdf blockquote.is-continued-from-prev {
+  margin-top: 0;
+  border-top: none;
+  border-top-right-radius: 0;
+  padding-top: 0.45rem;
+}
+
+.reader-canvas.is-pdf .reader-section.has-cont-prev-quote > h1.reader-chapter-title {
+  margin: 0;
+  padding: 0.22rem 1.1rem;
+  background-color: var(--bg-surface);
+  border-left: 3.5px solid var(--accent);
+  border-right: 1px solid var(--border-subtle);
+  font-size: 0.6rem;
+  opacity: 0.58;
+  gap: 0.55rem;
+}
+
+.reader-canvas.is-pdf .reader-section.cont-quote-plain > h1.reader-chapter-title {
+  background-color: var(--bg-pill);
+  border-left-width: 3px;
+  border-right: none;
+}
+
+.reader-canvas.is-pdf .reader-section.cont-quote-tip > h1.reader-chapter-title { border-left-color: #22c55e; }
+.reader-canvas.is-pdf .reader-section.cont-quote-warning > h1.reader-chapter-title { border-left-color: #ef4444; }
+.reader-canvas.is-pdf .reader-section.cont-quote-exercise > h1.reader-chapter-title { border-left-color: #38bdf8; }
+.reader-canvas.is-pdf .reader-section.cont-quote-note > h1.reader-chapter-title { border-left-color: var(--accent); }
+
 .reader-section {
   padding-top: 4px;
   margin-top: -4px;
@@ -307,7 +440,7 @@ html, body {
   margin: 0 auto;
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14);
   cursor: zoom-in;
-  transition: transform 160ms ease, box-shadow 160ms ease;
+  transition: box-shadow 160ms ease;
 }
 
 .reader-figure img:hover {
@@ -356,7 +489,6 @@ html, body {
   text-align: center;
   margin: 0.55em auto 0 auto;
   max-width: 85%;
-  text-indent: 0 !important;
 }
 
 .reader-canvas p {
@@ -393,7 +525,7 @@ html, body {
 .reader-canvas h3 { font-size: 1.18em; margin-top: 1.45em; }
 .reader-canvas h4,
 .reader-canvas h5,
-.reader-canvas h6 { font-size: 1.04em; font-weight: 700; margin-top: 1.3em; margin-bottom: 0.45em; }
+.reader-canvas h6 { font-size: 1.04em; margin-top: 1.3em; margin-bottom: 0.45em; }
 
 .reader-canvas ul,
 .reader-canvas ol {
@@ -403,10 +535,13 @@ html, body {
 
 .reader-canvas ol {
   padding-left: 2.5em;
+}
+
+:is(.reader-canvas, .lookup-body) ol {
   list-style-type: decimal;
 }
 
-.reader-canvas ul {
+:is(.reader-canvas, .lookup-body) ul {
   list-style-type: disc;
 }
 
@@ -838,21 +973,27 @@ blockquote:hover > .block-copy-btn,
   margin: 0;
 }
 
-.reader-canvas table {
+:is(.reader-canvas, .lookup-body) table {
   width: 100%;
   border-collapse: collapse;
+}
+
+.reader-canvas table {
   margin: 1.2em 0;
   font-size: 0.88em;
 }
 
-.reader-canvas th,
-.reader-canvas td {
+:is(.reader-canvas, .lookup-body) :is(th, td) {
   border: 1px solid var(--border-subtle);
-  padding: 0.42rem 0.6rem;
   text-align: left;
 }
 
-.reader-canvas th {
+.reader-canvas th,
+.reader-canvas td {
+  padding: 0.42rem 0.6rem;
+}
+
+:is(.reader-canvas, .lookup-body) th {
   background-color: var(--bg-pill);
   font-weight: 650;
 }
@@ -867,7 +1008,7 @@ blockquote:hover > .block-copy-btn,
   font-style: italic;
 }
 
-.reader-canvas tbody tr:nth-child(even) {
+:is(.reader-canvas, .lookup-body) tbody tr:nth-child(even) {
   background-color: var(--bg-pill);
 }
 
@@ -913,7 +1054,6 @@ blockquote:hover > .block-copy-btn,
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.24), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  will-change: transform;
   contain: layout style;
   padding: 0.35rem 0.55rem 0.35rem 0.45rem;
   display: flex;
@@ -1006,7 +1146,7 @@ blockquote:hover > .block-copy-btn,
   color: var(--text-secondary) !important;
   background-color: transparent !important;
   opacity: 0.28 !important;
-  transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+  transition: opacity 140ms ease, color 140ms ease;
 }
 
 .reader-header .q-btn.nav-history-btn .q-icon {
@@ -1062,10 +1202,16 @@ blockquote:hover > .block-copy-btn,
   background-color: var(--accent);
 }
 
-body.is-resizing-sidebar,
-body.is-resizing-sidebar * {
+/* Targeted drag-resize rules (avoids universal * style recalc across 20k+ word spans). */
+body.is-resizing-sidebar {
   cursor: col-resize !important;
   user-select: none !important;
+}
+
+body.is-resizing-sidebar .q-drawer,
+body.is-resizing-sidebar .q-page-container,
+body.is-resizing-sidebar .reader-canvas,
+body.is-resizing-sidebar .pdf-preview-card {
   transition: none !important;
 }
 
@@ -1527,7 +1673,6 @@ body.is-resizing-sidebar * {
 .reader-canvas.two-column .table-wrap,
 .reader-canvas.two-column table {
   break-inside: avoid;
-  page-break-inside: avoid;
 }
 
 /* Sidebar In-Book Search */
@@ -1722,17 +1867,7 @@ body.is-resizing-sidebar * {
   padding: 0;
 }
 
-.lookup-body ul {
-  list-style-type: disc;
-}
-
-.lookup-body ol {
-  list-style-type: decimal;
-}
-
 .lookup-body table {
-  width: 100%;
-  border-collapse: collapse;
   margin: 0.55em 0 0.75em 0;
   font-size: 0.84rem;
   line-height: 1.45;
@@ -1740,20 +1875,9 @@ body.is-resizing-sidebar * {
 
 .lookup-body th,
 .lookup-body td {
-  border: 1px solid var(--border-subtle);
   padding: 0.35rem 0.55rem;
-  text-align: left;
   vertical-align: top;
   overflow-wrap: break-word;
-}
-
-.lookup-body th {
-  background-color: var(--bg-pill);
-  font-weight: 650;
-}
-
-.lookup-body tbody tr:nth-child(even) {
-  background-color: var(--bg-pill);
 }
 
 .lookup-followup-q {
@@ -1920,7 +2044,6 @@ body.is-resizing-sidebar * {
     margin: 0;
     z-index: 2200;
     width: 92vw !important;
-    flex-basis: 92vw !important;
   }
 }
 

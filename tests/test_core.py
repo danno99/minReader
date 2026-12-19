@@ -251,7 +251,7 @@ class TestCore(unittest.TestCase):
                 self.assertEqual(storage.list_cached_books()[0]["parsed_chapters"], 2)
 
                 # Deleting cancels pending debounced saves and removes the folder.
-                storage.schedule_save_cached_book(book, delay=10.0)
+                storage.schedule_meta_update(book, delay=10.0)
                 storage.delete_cached_book(book.book_id)
                 self.assertFalse((books_dir / book.book_id).exists())
                 self.assertEqual(storage.list_cached_books(), [])
@@ -1777,6 +1777,30 @@ class TestCore(unittest.TestCase):
         p6.insert_text((82, 338), "python3 examples/temperature.py", fontsize=8.5, fontname="cour", color=(0.95, 0.95, 0.95))
         p6.insert_text((72, 375), "Your output will not match another reader's output exactly, especially with a higher temperature.", fontsize=10.5, fontname="helv")
 
+        # Page 7: Styled "Tip" callout card (background fill + left accent bar + protruding top-left "Tip" pill badge
+        # + prose with inline monospace tokens) AND a "Note" card with a left-margin vector icon.
+        # Neither callout card may be extracted as an image by Tier 2 or duplicated by Tier 3 FIGURE_BOX.
+        p7 = doc.new_page(width=612, height=792)
+        p7.insert_text((72, 72), "Start small, learn the workflow, and then test larger models when you know what you are measuring.", fontsize=10.5, fontname="helv")
+        p7.draw_rect(pymupdf.Rect(72, 108, 520, 198), fill=(0.91, 0.96, 0.91))
+        p7.draw_rect(pymupdf.Rect(72, 108, 76, 198), fill=(0.25, 0.65, 0.30))
+        p7.draw_rect(pymupdf.Rect(88, 96, 124, 118), fill=(0.25, 0.65, 0.30))
+        p7.insert_text((96, 111), "Tip", fontsize=9.5, fontname="hebo", color=(1, 1, 1))
+        p7.insert_text((90, 134), "If your hardware supports it, you can also try ", fontsize=10.0, fontname="helv")
+        p7.insert_text((312, 134), "llama3.1:8b", fontsize=9.5, fontname="cour")
+        p7.insert_text((378, 134), " for comparison. Keep", fontsize=10.0, fontname="helv")
+        p7.insert_text((90, 152), "llama3.2:3b", fontsize=9.5, fontname="cour")
+        p7.insert_text((156, 152), " as the book baseline so your outputs stay close to the repository", fontsize=10.0, fontname="helv")
+        p7.insert_text((90, 170), "examples.", fontsize=10.0, fontname="helv")
+        p7.insert_text((72, 232), "We will keep the setup mostly operating system neutral across macOS, Linux, and Windows.", fontsize=10.5, fontname="helv")
+        # Second callout card with multi-path left-margin vector icon + prose
+        p7.draw_rect(pymupdf.Rect(72, 260, 520, 336), fill=(0.94, 0.95, 0.98), color=(0.75, 0.80, 0.90))
+        p7.draw_circle((94, 290), 10, color=(0.2, 0.4, 0.8))
+        p7.draw_line((94, 285), (94, 292), color=(0.2, 0.4, 0.8))
+        p7.draw_circle((94, 296), 1.5, fill=(0.2, 0.4, 0.8))
+        p7.insert_text((116, 284), "Note: Always verify local endpoint URLs before running long batch jobs.", fontsize=10.0, fontname="helv")
+        p7.insert_text((116, 302), "You can switch models at any time from the settings panel without losing cached pages.", fontsize=10.0, fontname="helv")
+
         pdf_bytes = doc.tobytes()
         doc.close()
 
@@ -1867,6 +1891,118 @@ class TestCore(unittest.TestCase):
                     book, 6, "Page 7", "", "Original", use_text_layer=True
                 )
                 self.assertEqual(imgs6, [])
+
+                # Page 7: Styled "Tip" badge callout card and left-icon "Note" card must produce 0 extracted pictures,
+                # route as prose-callout, and drop any duplicate Tier 3 FIGURE_BOX emitted over transcribed callout prose.
+                m7, _c7, _jpg7, _h7, imgs7, _hints7, _r7 = reader_parser._prepare_pdf_page(
+                    book, 7, "Page 8", "", "Original", use_text_layer=True
+                )
+                self.assertEqual(m7, "prose-callout")
+                self.assertEqual(imgs7, [])
+                dup_tip_md = (
+                    "Start small, learn the workflow, and then test larger models.\n\n"
+                    "[[FIGURE_BOX: 100, 0, 480, 1000]]\n\n"
+                    "> **Tip**\n"
+                    ">\n"
+                    "> If your hardware supports it, you can also try `llama3.1:8b` for comparison. "
+                    "Keep `llama3.2:3b` as the book baseline so your outputs stay close to the repository examples.\n\n"
+                    "We will keep the setup mostly operating system neutral."
+                )
+                with patch.object(
+                    reader_parser, "llm_parse_page_async", new_callable=AsyncMock, return_value=dup_tip_md
+                ):
+                    ch7 = asyncio.run(reader_parser.parse_pdf_page_async(book, 7, use_text_layer=True))
+                    self.assertNotIn("<figure", ch7.rendered_html)
+                    self.assertIn("callout-tip", ch7.rendered_html)
+                    self.assertEqual(ch7.rendered_html.count("llama3.1:8b"), 1)
+
+                # Stacked/duplicated Separation /Black QR code xrefs + occluded copy must produce 1 crisp black-on-white QR
+                # (never 4+ inverted white-on-black spam copies), and repeated Tier 3 FIGURE_BOX loops must deduplicate to 1.
+                doc_qr = pymupdf.open()
+                pqr = doc_qr.new_page(width=612, height=792)
+                pqr.insert_text((72, 100), "For discussions around the book, join us on Discord or scan the QR code below:", fontsize=10.5, fontname="helv")
+                qr_rect = pymupdf.Rect(250, 140, 340, 230)
+                sep_cs = "[/Separation /Black /DeviceCMYK <</FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 0 1] /N 1>>]"
+                for layer_i in range(4):
+                    qpix = pymupdf.Pixmap(pymupdf.csGRAY, (0, 0, 48, 48), False)
+                    qpix.clear_with(0)  # 0 ink = white paper in Separation /Black
+                    for yy in range(8, 40):
+                        for xx in range(8, 40):
+                            if (xx in (8, 9, 38, 39) or yy in (8, 9, 38, 39)) or (16 <= xx <= 31 and 16 <= yy <= 31):
+                                qpix.set_pixel(xx, yy, (255,))  # 100% black ink
+                    qpix.set_pixel(0, 0, (layer_i,))  # force 4 distinct xrefs
+                    pqr.insert_image(qr_rect, pixmap=qpix)
+                # Also place an identical duplicate QR at another rect AND an occluded copy covered by white
+                qpix_dup = pymupdf.Pixmap(pymupdf.csGRAY, (0, 0, 48, 48), False)
+                qpix_dup.clear_with(0)
+                for yy in range(8, 40):
+                    for xx in range(8, 40):
+                        if (xx in (8, 9, 38, 39) or yy in (8, 9, 38, 39)) or (16 <= xx <= 31 and 16 <= yy <= 31):
+                            qpix_dup.set_pixel(xx, yy, (255,))
+                pqr.insert_image(pymupdf.Rect(420, 140, 510, 230), pixmap=qpix_dup)
+                pqr.draw_rect(pymupdf.Rect(418, 138, 512, 232), fill=(1, 1, 1))
+                for info in pqr.get_images(full=True):
+                    doc_qr.xref_set_key(info[0], "ColorSpace", sep_cs)
+                qr_bytes = doc_qr.tobytes()
+                doc_qr.close()
+                qr_book, _ = reader_parser.parse_book_bytes(qr_bytes, "qr_spam.pdf")
+                _mqr, _cqr, _jpgqr, _hqr, imgs_qr, _hintsqr, _rqr = reader_parser._prepare_pdf_page(
+                    qr_book, 0, "Page 1", "", "Original", use_text_layer=True
+                )
+                self.assertEqual(len(imgs_qr), 1)
+                qr_out = pymupdf.Pixmap(qr_book.media[imgs_qr[0][1]].data)
+                # Outer quiet zone must be pure white (not inverted black) and center square dark ink (not white)
+                self.assertEqual(qr_out.pixel(1, 1)[:3], (255, 255, 255))
+                center_rgb = qr_out.pixel(qr_out.width // 2, qr_out.height // 2)[:3]
+                self.assertLess(max(center_rgb), 80)
+
+                # Tightly-cropped RGB QR code (black finder rings touching pixel 0 on all edges, 0 margin inside bbox)
+                # must NEVER trim off the black finder border AND must synthesize a 12px pure-white quiet zone;
+                # a dark full-bleed photo must NOT receive an unwanted white border.
+                doc_tight = pymupdf.open()
+                ptq = doc_tight.new_page(width=612, height=792)
+                tqr = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 48, 48), False)
+                tqr.clear_with(255)
+                for yy in range(48):
+                    for xx in range(48):
+                        if xx < 6 or xx >= 42 or yy < 6 or yy >= 42 or (18 <= xx < 30 and 18 <= yy < 30):
+                            tqr.set_pixel(xx, yy, (0, 0, 0))
+                ptq.insert_image(pymupdf.Rect(100, 100, 190, 190), pixmap=tqr)
+                dark_photo = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 64, 48), False)
+                dark_photo.clear_with(30)
+                ptq.insert_image(pymupdf.Rect(280, 100, 420, 200), pixmap=dark_photo)
+                tight_bytes = doc_tight.tobytes()
+                doc_tight.close()
+                tight_book, _ = reader_parser.parse_book_bytes(tight_bytes, "tight_qr.pdf")
+                _mtq, _ctq, _jpgtq, _htq, imgs_tq, _hintstq, _rtq = reader_parser._prepare_pdf_page(
+                    tight_book, 0, "Page 1", "", "Original", use_text_layer=True
+                )
+                self.assertEqual(len(imgs_tq), 2)
+                tight_qr_pix = pymupdf.Pixmap(tight_book.media[imgs_tq[0][1]].data)
+                # 12px white quiet zone added around all 4 edges, with intact black finder ring right inside it
+                self.assertEqual(tight_qr_pix.pixel(2, 2)[:3], (255, 255, 255))
+                self.assertEqual(tight_qr_pix.pixel(tight_qr_pix.width - 2, tight_qr_pix.height - 2)[:3], (255, 255, 255))
+                self.assertLess(max(tight_qr_pix.pixel(14, 14)[:3]), 60)
+                dark_out_pix = pymupdf.Pixmap(tight_book.media[imgs_tq[1][1]].data)
+                self.assertLess(max(dark_out_pix.pixel(1, 1)[:3]), 60)
+                storage.delete_cached_book(tight_book.book_id)
+
+                # Repeated Tier 3 FIGURE_BOX tags targeting the same region must collapse to 1 figure
+                loop_md = (
+                    "Scan the diagram below:\n\n"
+                    "[[FIGURE_BOX: 280, 200, 620, 600]]\n\n"
+                    "[[FIGURE_BOX: 285, 205, 615, 595]]\n\n"
+                    "[[FIGURE_BOX: 280, 200, 620, 600]]\n\n"
+                    "Figure 4.1 Hardware translation pipeline."
+                )
+                with patch.object(
+                    reader_parser, "llm_parse_page_async", new_callable=AsyncMock, return_value=loop_md
+                ):
+                    book.chapters[4].is_parsed = False
+                    ch4_dedup = asyncio.run(reader_parser.parse_pdf_page_async(book, 4, use_text_layer=True))
+                    self.assertEqual(ch4_dedup.rendered_html.count('<figure class="reader-figure">'), 1)
+
+                storage.delete_cached_book(qr_book.book_id)
 
                 # Separate syntax-colored code spans with horizontal gaps (no literal space char) must preserve spaces
                 doc_gap = pymupdf.open()

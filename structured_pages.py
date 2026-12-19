@@ -8,6 +8,7 @@ page indices for clickable jumps, and renders clean dedicated HTML components.
 
 from __future__ import annotations
 
+import bisect
 import html
 import re
 import threading
@@ -17,6 +18,8 @@ from dataclasses import dataclass, field
 import pymupdf
 
 from models import Chapter, Sentence
+
+_TEXT_ONLY_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 
 # --- Shared patterns ---
 
@@ -287,7 +290,7 @@ def _probe_margin_offset(doc: pymupdf.Document) -> int | None:
     for p_idx in sample_indices:
         page = doc[p_idx]
         ph = max(1.0, page.rect.height)
-        for blk in page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES).get("blocks", ()):
+        for blk in page.get_text("dict", flags=_TEXT_ONLY_DICT_FLAGS).get("blocks", ()):
             if blk.get("type") != 0:
                 continue
             for ln in blk.get("lines", ()):
@@ -407,11 +410,7 @@ def is_italic_font(font: str, flags: int) -> bool:
 def collect_page_spans(page: pymupdf.Page, *, text_dict: dict | None = None) -> list[PageSpan]:
     """Return raw text spans (x0, y0, x1, y1, text, size, is_bold, is_italic) on `page`."""
     out: list[PageSpan] = []
-    raw_dict = (
-        page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
-        if text_dict is None
-        else text_dict
-    )
+    raw_dict = page.get_text("dict", flags=_TEXT_ONLY_DICT_FLAGS) if text_dict is None else text_dict
     for blk in raw_dict.get("blocks", ()):
         if blk.get("type") != 0:
             continue
@@ -553,6 +552,7 @@ def _extract_goto_links(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, int]]:
                     links.append((pymupdf.Rect(rect), int(lk["page"])))
     except Exception:
         pass
+    links.sort(key=lambda item: item[0].y0)
     return links
 
 
@@ -560,6 +560,10 @@ def _find_link_for_rect(rect: pymupdf.Rect, links: list[tuple[pymupdf.Rect, int]
     best_page: int | None = None
     best_area = 0.0
     for lrect, dest in links:
+        if lrect.y0 >= rect.y1:
+            break
+        if lrect.y1 <= rect.y0:
+            continue
         inter = rect & lrect
         if not inter.is_empty:
             area = inter.get_area()
@@ -570,7 +574,7 @@ def _find_link_for_rect(rect: pymupdf.Rect, links: list[tuple[pymupdf.Rect, int]
 
 
 def _detect_column_split(
-    spans: list[tuple[float, float, float, float, str, float, bool, bool]],
+    spans: list[PageSpan],
     pw: float,
     ph: float,
 ) -> float | None:
@@ -584,34 +588,52 @@ def _detect_column_split(
     med_sz = sizes[len(sizes) // 2]
     reg_body = [s for s in body if s[5] <= med_sz * 1.05 and not s[6]]
     probe = reg_body if len(reg_body) >= 16 else body
+    n_probe = len(probe)
 
-    left_count = sum(1 for s in probe if s[2] < pw * 0.52)
-    right_count = sum(1 for s in probe if s[0] > pw * 0.46)
+    # Pre-sort x0 and x1 once so all 49 gutter probes run in O(log N) via bisect instead of O(N) scans.
+    by_x0 = sorted(probe, key=lambda s: s[0])
+    x0s = [s[0] for s in by_x0]
+    x1s = sorted(s[2] for s in probe)
+    is_plain_num = [bool(_PLAIN_INDEX_NUM_RE.match(s[4].strip())) for s in by_x0]
+
+    left_count = bisect.bisect_left(x1s, pw * 0.52)
+    right_count = n_probe - bisect.bisect_right(x0s, pw * 0.46)
     if left_count < 6 or right_count < 6:
         return None
 
-    min_x0 = min(s[0] for s in probe)
-    max_x1 = max(s[2] for s in probe)
+    min_x0 = x0s[0]
+    max_x1 = x1s[-1]
     mid_x = (min_x0 + max_x1) / 2.0
-    max_cross = max(1, int(len(probe) * 0.03))
+    max_cross = max(1, int(n_probe * 0.03))
 
     # Collect valid candidate gutter positions (every 0.5% from 38% to 62% of page width)
     # and group contiguous candidates into intervals so we pick the widest true column gutter
     # (not a narrow hanging-indent gap between section numbers like "1.8" and titles).
     valid: list[tuple[float, int, int]] = []
+    near_w = pw * 0.10
     for step in range(76, 125):
         cx = pw * (step / 200.0)
-        cross = sum(1 for s in probe if s[0] < cx - 2.0 and s[2] > cx + 2.0)
-        if cross > max_cross:
-            continue
-        l_cnt = sum(1 for s in probe if s[2] <= cx + 2.0)
-        r_cnt = sum(1 for s in probe if s[0] >= cx - 2.0)
+        lo_x = cx - 2.0
+        hi_x = cx + 2.0
+        l_cnt = bisect.bisect_right(x1s, hi_x)
+        r_start = bisect.bisect_left(x0s, lo_x)
+        r_cnt = n_probe - r_start
         if l_cnt < 6 or r_cnt < 6:
             continue
-        near_right = [s[4].strip() for s in probe if cx - 2.0 <= s[0] <= cx + pw * 0.10]
-        if near_right:
-            plain_num_right = sum(1 for t in near_right if _PLAIN_INDEX_NUM_RE.match(t))
-            num_penalty = 1 if (plain_num_right / len(near_right)) >= 0.45 else 0
+        # Inclusion-exclusion: spans strictly crossing [lo_x, hi_x] = N - |L| - |R| + |L ∩ R|
+        narrow_end = bisect.bisect_right(x0s, hi_x, r_start)
+        both_lr = 0
+        for idx_s in range(r_start, narrow_end):
+            if by_x0[idx_s][2] <= hi_x:
+                both_lr += 1
+        cross = n_probe - l_cnt - r_cnt + both_lr
+        if cross > max_cross:
+            continue
+        near_end = bisect.bisect_right(x0s, cx + near_w, r_start)
+        near_len = near_end - r_start
+        if near_len:
+            plain_num_right = sum(1 for idx_s in range(r_start, near_end) if is_plain_num[idx_s])
+            num_penalty = 1 if (plain_num_right / near_len) >= 0.45 else 0
         else:
             num_penalty = 1
         valid.append((cx, cross, num_penalty))
@@ -768,10 +790,12 @@ def classify_pdf_page(
         return "prose"
 
     toc_hits = 0
+    non_heading_cnt = 0
     toc_nums: list[int] = []
     for r in toc_rows:
         if _TOC_HEADING_RE.match(r.text):
             continue
+        non_heading_cnt += 1
         _t, p_lbl = _split_toc_row_parts(r)
         if p_lbl:
             val = _parse_page_token(p_lbl)
@@ -780,7 +804,7 @@ def classify_pdf_page(
                 if p_lbl.isdigit():
                     toc_nums.append(val)
 
-    non_heading_rows = max(1, sum(1 for r in toc_rows if not _TOC_HEADING_RE.match(r.text)))
+    non_heading_rows = max(1, non_heading_cnt)
     toc_ratio = toc_hits / non_heading_rows
     avg_words = sum(len(r.text.split()) for r in toc_rows) / max(1, len(toc_rows))
 
@@ -934,17 +958,20 @@ def extract_toc_from_pdf_page(
     links = _extract_goto_links(page)
     resolver = build_page_resolver(doc, book_id)
 
-    # Pre-split every row once (reused for link/outline calibration and wrapped-title merging)
+    # Pre-split every row and resolve its link destination once (reused for calibration and row merging)
     row_parts = [_split_toc_row_parts(r) for r in body_rows]
+    row_links: list[int | None] = (
+        [_find_link_for_rect(pymupdf.Rect(r.x0, r.y0, r.x1, r.y1), links) for r in body_rows]
+        if links
+        else [None] * len(body_rows)
+    )
 
     # Calibrate local arabic offset from any LINK_GOTO annotations on this TOC page
     if resolver.arabic_offset is None and links:
         link_deltas: Counter[int] = Counter()
-        for r, (_t, p_lbl) in zip(body_rows, row_parts):
-            if p_lbl.isdigit():
-                dest = _find_link_for_rect(pymupdf.Rect(r.x0, r.y0, r.x1, r.y1), links)
-                if dest is not None:
-                    link_deltas[dest - int(p_lbl)] += 1
+        for (_t, p_lbl), dest in zip(row_parts, row_links):
+            if p_lbl.isdigit() and dest is not None:
+                link_deltas[dest - int(p_lbl)] += 1
         if link_deltas:
             best_d, cnt = link_deltas.most_common(1)[0]
             if cnt >= 2:
@@ -970,8 +997,7 @@ def extract_toc_from_pdf_page(
     while i < len(body_rows):
         r = body_rows[i]
         title, page_lbl = row_parts[i]
-        rect = pymupdf.Rect(r.x0, r.y0, r.x1, r.y1)
-        dest = _find_link_for_rect(rect, links) if links else None
+        dest = row_links[i]
         if not page_lbl and i + 1 < len(body_rows):
             nxt = body_rows[i + 1]
             dy = nxt.y0 - r.y1
@@ -987,8 +1013,7 @@ def extract_toc_from_pdf_page(
                 and not _PART_OR_CHAPTER_RE.match(nxt_title)
             ):
                 comb_title = f"{title} {nxt_title}".strip()
-                comb_rect = rect | pymupdf.Rect(nxt.x0, nxt.y0, nxt.x1, nxt.y1)
-                comb_dest = dest if dest is not None else (_find_link_for_rect(comb_rect, links) if links else None)
+                comb_dest = dest if dest is not None else row_links[i + 1]
                 merged.append((r, comb_title, nxt_lbl, comb_dest))
                 i += 2
                 continue

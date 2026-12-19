@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from hardcover import DEFAULT_HARDCOVER_TOKEN, HardcoverBook
-from models import CACHE_ROOT, Book, Chapter, atomic_write_json
+from models import CACHE_ROOT, Book, Chapter, atomic_write_json, read_json_dict
 from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence
 
 logger = logging.getLogger(__name__)
@@ -135,6 +134,7 @@ THEME_OPTIONS: tuple[tuple[str, str, bool, str, str, str, str], ...] = (
     ("solarized-light", "Solarized Light", False, "#fdf6e3", "#eee8d5", "#586e75", "#b58900"),
 )
 LIGHT_THEMES: frozenset[str] = frozenset(k for k, _lbl, is_dark, *_rest in THEME_OPTIONS if not is_dark)
+_THEME_KEYS: frozenset[str] = frozenset(t[0] for t in THEME_OPTIONS)
 
 
 @dataclass(slots=True)
@@ -180,16 +180,14 @@ class ReaderState:
         return None
 
 
+def is_original_language(lang: str | None) -> bool:
+    """Return True when target_language is unset or 'Original' (no translation requested)."""
+    return not lang or lang.strip().lower() == "original"
+
+
 def load_settings() -> dict:
     """Load persisted UI settings from settings.json (returns empty dict on missing/corrupt file)."""
-    if not SETTINGS_PATH.exists():
-        return {}
-    try:
-        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception as exc:
-        logger.warning("Could not load settings from %s: %s", SETTINGS_PATH, exc)
-        return {}
+    return read_json_dict(SETTINGS_PATH) or {}
 
 
 def save_settings(state: ReaderState) -> None:
@@ -208,7 +206,7 @@ def apply_saved_settings(state: ReaderState) -> None:
         if key not in saved:
             continue
         val = saved[key]
-        if key == "theme" and not any(t[0] == val for t in THEME_OPTIONS):
+        if key == "theme" and val not in _THEME_KEYS:
             continue
         if key == "speed" and val not in SPEED_OPTIONS:
             continue

@@ -38,6 +38,19 @@ _session_books: OrderedDict[str, Book] = OrderedDict()
 _SESSION_BOOKS_MAX = 32
 
 
+_PARSE_SOURCE_LABELS: dict[str, tuple[str, str]] = {
+    "text": ("Direct Text", "Parsed directly from PDF text layer (no LLM)"),
+    "toc": ("Direct TOC", "Parsed deterministically from PDF table of contents"),
+    "index": ("Direct Index", "Parsed deterministically from PDF index"),
+    "blank": ("Blank", "Blank PDF page"),
+    "epub": ("EPUB", "Native EPUB HTML"),
+    "vision": ("Vision", "Parsed by Vision LLM"),
+    "llm-text": ("LLM Text", "Formatted/translated by Text LLM"),
+    "vision-toc": ("Vision TOC", "Parsed by Vision LLM (TOC)"),
+    "vision-index": ("Vision Index", "Parsed by Vision LLM (Index)"),
+}
+
+
 def format_parse_source_badge(parse_source: str) -> str:
     """Format a compact HTML pill describing which engine/model parsed a page."""
     raw = (parse_source or "").strip()
@@ -49,18 +62,7 @@ def format_parse_source_badge(parse_source: str) -> str:
     if len(model) > 28:
         model = model[:27] + "…"
     is_llm = kind_l.startswith(("vision", "llm"))
-    base_labels = {
-        "text": ("Direct Text", "Parsed directly from PDF text layer (no LLM)"),
-        "toc": ("Direct TOC", "Parsed deterministically from PDF table of contents"),
-        "index": ("Direct Index", "Parsed deterministically from PDF index"),
-        "blank": ("Blank", "Blank PDF page"),
-        "epub": ("EPUB", "Native EPUB HTML"),
-        "vision": ("Vision", "Parsed by Vision LLM"),
-        "llm-text": ("LLM Text", "Formatted/translated by Text LLM"),
-        "vision-toc": ("Vision TOC", "Parsed by Vision LLM (TOC)"),
-        "vision-index": ("Vision Index", "Parsed by Vision LLM (Index)"),
-    }
-    label, tip = base_labels.get(kind_l, (kind.upper(), f"Parsed by {raw}"))
+    label, tip = _PARSE_SOURCE_LABELS.get(kind_l, (kind.upper(), f"Parsed by {raw}"))
     if model:
         label = f"{label} · {model}"
         tip = f"{tip} ({model})"
@@ -132,6 +134,28 @@ async def _on_app_shutdown() -> None:
     tts_engine.shutdown()
 
 
+def _parse_byte_range(range_hdr: str | None, total: int) -> tuple[int, int] | str | None:
+    """Parse an HTTP Range header; returns (start, end), 'invalid' for 416, or None if no valid range."""
+    if not range_hdr or not range_hdr.startswith("bytes="):
+        return None
+    spec = range_hdr[6:].split(",", 1)[0].strip()
+    start_s, _, end_s = spec.partition("-")
+    try:
+        if start_s == "":
+            suffix = int(end_s)
+            if suffix <= 0:
+                return "invalid"
+            start, end = max(0, total - suffix), total - 1
+        else:
+            start = int(start_s)
+            end = min(int(end_s), total - 1) if end_s else total - 1
+    except ValueError:
+        return None
+    if start >= total or start < 0 or start > end:
+        return "invalid"
+    return start, end
+
+
 def register_routes() -> None:
     """Mount static files, shutdown hook, and FastAPI endpoints once."""
     global _registered
@@ -178,35 +202,22 @@ def register_routes() -> None:
             raise HTTPException(status_code=404, detail="Audio chunk not found in cache")
         data = item.wav_bytes
         total = len(data)
-        range_hdr = request.headers.get("range")
-        if range_hdr and range_hdr.startswith("bytes="):
-            spec = range_hdr[6:].split(",", 1)[0].strip()
-            start_s, _, end_s = spec.partition("-")
-            try:
-                if start_s == "":
-                    suffix = int(end_s)
-                    if suffix <= 0:
-                        return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
-                    start = max(0, total - suffix)
-                    end = total - 1
-                else:
-                    start = int(start_s)
-                    end = min(int(end_s), total - 1) if end_s else total - 1
-                if start >= total or start < 0 or start > end:
-                    return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
-                return Response(
-                    content=data[start : end + 1],
-                    status_code=206,
-                    media_type="audio/wav",
-                    headers={
-                        "Cache-Control": "public, max-age=3600",
-                        "Accept-Ranges": "bytes",
-                        "Content-Range": f"bytes {start}-{end}/{total}",
-                        "Content-Length": str(end - start + 1),
-                    },
-                )
-            except ValueError:
-                pass
+        parsed_range = _parse_byte_range(request.headers.get("range"), total)
+        if parsed_range == "invalid":
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
+        if parsed_range is not None:
+            start, end = parsed_range
+            return Response(
+                content=data[start : end + 1],
+                status_code=206,
+                media_type="audio/wav",
+                headers={
+                    "Cache-Control": "public, max-age=3600",
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes {start}-{end}/{total}",
+                    "Content-Length": str(end - start + 1),
+                },
+            )
         return Response(
             content=data,
             media_type="audio/wav",
@@ -220,7 +231,9 @@ def register_routes() -> None:
     @app.get("/api/media/{media_id}")
     async def get_media(media_id: str) -> Response:
         item = media_store.get(media_id)
-        if item is None:
+        if item is not None:
+            media_store.move_to_end(media_id)
+        else:
             for b in reversed(_session_books.values()):
                 item = b.media.get(media_id)
                 if item is not None:
@@ -234,8 +247,9 @@ def register_routes() -> None:
                 media_type=item.mime_type,
                 headers={"Cache-Control": "public, max-age=3600"},
             )
+        data = item._data or await asyncio.to_thread(lambda: item.data)
         return Response(
-            content=item.data,
+            content=data,
             media_type=item.mime_type,
             headers={"Cache-Control": "public, max-age=3600"},
         )
