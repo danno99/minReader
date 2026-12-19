@@ -2002,6 +2002,57 @@ class TestCore(unittest.TestCase):
                     ch4_dedup = asyncio.run(reader_parser.parse_pdf_page_async(book, 4, use_text_layer=True))
                     self.assertEqual(ch4_dedup.rendered_html.count('<figure class="reader-figure">'), 1)
 
+                # Page replicating OSC p.490: shallow 8pt horizontal bitfield bar (Figure 9.26) with spaced labels &
+                # bit numbers at top + large hierarchical diagram (Figure 9.27) at bottom -> Tier 1 must extract BOTH
+                # in top-to-bottom order, and indexed [[FIGURE_1]]/[[FIGURE_2]] placement must keep each under its caption.
+                doc_dual = pymupdf.open()
+                pdual = doc_dual.new_page(width=612, height=792)
+                pdual.insert_text((72, 42), "384", fontsize=8.5, fontname="helv")
+                pdual.insert_text((112, 42), "Chapter 9 Main Memory", fontsize=8.5, fontname="helv")
+                # Shallow horizontal bitfield diagram (Figure 9.26): 350pt wide x 8pt tall bracket + 7 vertical ticks
+                for lx, lbl in ((146, "level 0"), (206, "level 1"), (266, "level 2"), (326, "level 3")):
+                    pdual.insert_text((lx, 76), lbl, fontsize=7.5, fontname="helv")
+                for lx, lbl in ((96, "unused"), (148, "index"), (208, "index"), (268, "index"), (328, "index"), (398, "offset")):
+                    pdual.insert_text((lx, 86), lbl, fontsize=7.5, fontname="helv")
+                pdual.draw_line((90, 96), (440, 96), color=(0.15, 0.15, 0.15))
+                for tx in (90, 140, 200, 260, 320, 380, 440):
+                    pdual.draw_line((tx, 89), (tx, 96), color=(0.15, 0.15, 0.15))
+                for nx, num in (
+                    (90, "63"), (126, "48"), (142, "47"), (186, "39"), (202, "38"), (246, "30"),
+                    (262, "29"), (306, "21"), (322, "20"), (366, "12"), (382, "11"), (432, "0"),
+                ):
+                    pdual.insert_text((nx, 108), num, fontsize=7.0, fontname="helv")
+                pdual.insert_text((160, 128), "Figure 9.26 ARM 4-KB translation granule.", fontsize=8.5, fontname="hebo")
+                pdual.insert_text((72, 164), "level 2 may refer either to another table or to a 1-GB region or a 2-MB region.", fontsize=10.0, fontname="helv")
+                pdual.insert_text((72, 180), "The ARM architecture also supports two levels of TLBs in hardware.", fontsize=10.0, fontname="helv")
+                # Large bottom diagram (Figure 9.27)
+                for bx in (120, 210, 300, 390):
+                    pdual.draw_rect(pymupdf.Rect(bx, 480, bx + 55, 560), color=(0.2, 0.2, 0.2))
+                pdual.draw_line((175, 520), (210, 520), color=(0.2, 0.2, 0.2))
+                pdual.draw_line((265, 520), (300, 520), color=(0.2, 0.2, 0.2))
+                pdual.insert_text((160, 588), "Figure 9.27 ARM four-level hierarchical paging.", fontsize=8.5, fontname="hebo")
+                dual_bytes = doc_dual.tobytes()
+                doc_dual.close()
+                dual_book, _ = reader_parser.parse_book_bytes(dual_bytes, "dual_figs.pdf")
+                _md, _cd, _jpgd, _hd, imgs_dual, hints_dual, _rd = reader_parser._prepare_pdf_page(
+                    dual_book, 0, "Page 490", "", "Original", use_text_layer=True
+                )
+                self.assertEqual(len(imgs_dual), 2)
+                self.assertIn("top", hints_dual[0])
+                self.assertIn("bottom", hints_dual[1])
+                indexed_md = (
+                    "[[FIGURE_1]]\n\nFigure 9.26 ARM 4-KB translation granule.\n\n"
+                    "Middle prose paragraph.\n\n"
+                    "[[FIGURE_2]]\n\nFigure 9.27 ARM four-level hierarchical paging."
+                )
+                ch_dual = reader_parser._build_chapter_from_markdown(0, "Page 490", indexed_md, imgs_dual)
+                pos_fig1 = ch_dual.rendered_html.find(imgs_dual[0][1])
+                pos_cap1 = ch_dual.rendered_html.find("9.26")
+                pos_fig2 = ch_dual.rendered_html.find(imgs_dual[1][1])
+                pos_cap2 = ch_dual.rendered_html.find("9.27")
+                self.assertTrue(0 <= pos_fig1 < pos_cap1 < pos_fig2 < pos_cap2)
+                storage.delete_cached_book(dual_book.book_id)
+
                 storage.delete_cached_book(qr_book.book_id)
 
                 # Separate syntax-colored code spans with horizontal gaps (no literal space char) must preserve spaces

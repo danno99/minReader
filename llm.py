@@ -235,11 +235,22 @@ async def llm_parse_page_async(
     )
     if num_images > 0:
         hint_clause = f" ({'; '.join(img_hints)})" if img_hints else ""
+        if num_images == 1:
+            marker_inst = "output a standalone line [[FIGURE_1]] at the exact spot where Image 1 appears"
+        else:
+            marker_inst = (
+                f"output a standalone line [[FIGURE_1]] .. [[FIGURE_{num_images}]] at the exact spot "
+                "where each numbered image appears (matching the Image 1..N position hints; for side-by-side grids, "
+                "pair each marker with its caption one by one left-to-right)"
+            )
         user_text = (
-            f"Convert this page to Markdown. This page has {num_images} embedded image(s)/screenshot(s){hint_clause}: "
-            "output a standalone line [[FIGURE]] at the exact spot where each image appears (even at the very top of the page), "
-            "followed immediately by its own caption or description (for side-by-side grids, pair each [[FIGURE]] with its caption "
-            "one by one left-to-right instead of grouping all [[FIGURE]] lines together). Do not transcribe text inside screenshots."
+            f"Convert this page to Markdown. This page has {num_images} pre-extracted graphic(s){hint_clause}: "
+            f"{marker_inst}, followed immediately by its caption. "
+            "Do NOT place [[FIGURE_k]] at a different diagram's position. If the page ALSO contains an additional "
+            "visual diagram, chart, or illustration NOT covered by those Image position hints, output a standalone line "
+            "[[FIGURE_BOX: ymin, xmin, ymax, xmax]] (integers 0–1000 tightly enclosing that graphic and its labels, "
+            "excluding its caption) at its spot. Do NOT use FIGURE_BOX for text tables, code blocks, equations, or "
+            "shaded text callout boxes, and do not transcribe text inside screenshots."
         )
     else:
         user_text = (

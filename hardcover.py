@@ -7,6 +7,7 @@ Per-book Hardcover links are stored inside ~/.cache/minreader/books/{sha256}/har
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import os
 from dataclasses import asdict, dataclass

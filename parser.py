@@ -76,7 +76,7 @@ _ABBREVIATIONS = frozenset({
 _SENTENCE_END_RE = re.compile(r'([.!?]["\')\]]*)\s+(?=[A-Z0-9"\'(\[“‘])')
 _SUB_SENTENCE_SPLIT_RE = re.compile(r"(?<=[;:—])\s+")
 _WHITESPACE_RE = re.compile(r"\s+")
-_FIGURE_MARKER_RE = re.compile(r"\[\[\s*FIGURE\s*\]\]", re.IGNORECASE)
+_FIGURE_MARKER_RE = re.compile(r"\[\[\s*(?:FIGURE|IMAGE)(?:[_\s-]*(\d+))?\s*\]\]", re.IGNORECASE)
 _FIGURE_BOX_RE = re.compile(
     r"\[\[\s*FIGURE_BOX\s*:\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\]\]",
     re.IGNORECASE,
@@ -609,14 +609,39 @@ def _build_chapter_from_markdown(
             f"</figure>\n\n"
         )
 
-    img_iter = iter(img_items)
+    used_img_indices: set[int] = set()
+    seq_cursor = 0
 
-    def _replace_figure(_match: re.Match) -> str:
-        nxt = next(img_iter, None)
-        return _figure_html(nxt[1]) if nxt is not None else ""
+    def _next_unused() -> int | None:
+        nonlocal seq_cursor
+        while seq_cursor < len(img_items) and seq_cursor in used_img_indices:
+            seq_cursor += 1
+        if seq_cursor < len(img_items):
+            idx = seq_cursor
+            seq_cursor += 1
+            return idx
+        return None
+
+    def _replace_figure(match: re.Match) -> str:
+        idx_str = match.group(1)
+        chosen: int | None = None
+        if idx_str is not None:
+            k = int(idx_str) - 1
+            if 0 <= k < len(img_items):
+                if k in used_img_indices:
+                    return ""
+                chosen = k
+            else:
+                chosen = _next_unused()
+        else:
+            chosen = _next_unused()
+        if chosen is None:
+            return ""
+        used_img_indices.add(chosen)
+        return _figure_html(img_items[chosen][1])
 
     md_with_figs = _ANY_FIGURE_BOX_RE.sub("", _FIGURE_MARKER_RE.sub(_replace_figure, cleaned_md))
-    leftovers = "".join(_figure_html(mid) for _k, mid in img_iter)
+    leftovers = "".join(_figure_html(mid) for i, (_k, mid) in enumerate(img_items) if i not in used_img_indices)
 
     protected_md, math_slots = _protect_markdown_math(md_with_figs + leftovers)
     raw_html = markdown2.markdown(
@@ -1643,6 +1668,7 @@ def _trim_pixmap_margins(
     min_ink_pixels: int = 0,
     diff_thresh: int = 10,
     ensure_white_quiet_zone: bool = False,
+    out_frac_box: list[tuple[float, float, float, float]] | None = None,
 ) -> bytes | None:
     """Trim uniform near-white outer margins from a rendered figure pixmap down to exact ink bounds + padding.
 
@@ -1664,6 +1690,7 @@ def _trim_pixmap_margins(
     corners = np.stack([rgb[0, 0], rgb[0, w - 1], rgb[h - 1, 0], rgb[h - 1, w - 1]], axis=0).astype(np.int16)
     bg = np.median(corners, axis=0)
     # Only trim margins when outer corners are near-white paper (never treat black QR finder squares as margin!).
+    tx0, ty0, tx1, ty1 = 0, 0, w, h
     if np.all(bg >= 230):
         mask = np.any(np.abs(rgb.astype(np.int16) - bg) > diff_thresh, axis=2)
         row_has = np.flatnonzero(mask.any(axis=1))
@@ -1674,9 +1701,15 @@ def _trim_pixmap_margins(
         y0 = max(0, int(row_has[0]) - pad)
         x1 = min(w, int(col_has[-1]) + pad + 1)
         y1 = min(h, int(row_has[-1]) + pad + 1)
-        sub = arr[y0:y1, x0:x1, :] if ((x1 - x0) >= 8 and (y1 - y0) >= 8) else arr
+        if (x1 - x0) >= 8 and (y1 - y0) >= 8:
+            tx0, ty0, tx1, ty1 = x0, y0, x1, y1
+            sub = arr[y0:y1, x0:x1, :]
+        else:
+            sub = arr
     else:
         sub = arr
+    if out_frac_box is not None and w > 0 and h > 0:
+        out_frac_box.append((tx0 / w, ty0 / h, tx1 / w, ty1 / h))
 
     if ensure_white_quiet_zone and pad > 0:
         sub_rgb = sub[:, :, :3]
@@ -1747,7 +1780,7 @@ def _group_spans_into_rows(
         for s in grp:
             st = s[4].strip()
             parts.append(st)
-            if prev_x1 is not None and (s[0] - prev_x1) > 36.0:
+            if prev_x1 is not None and (s[0] - prev_x1) > 18.0:
                 if cur_seg > max_seg:
                     max_seg = cur_seg
                 cur_seg = len(st)
@@ -1804,7 +1837,8 @@ def _classify_page_rows(
             and rsz <= page_rows[r_idx - 1][5] * 1.05
             and len(rtxt) >= 3
         )
-        is_prose = (max_seg >= 38) and not is_caption and not is_caption_cont and not in_diagram_box
+        alpha_cnt = sum(1 for ch in rtxt if ch.isalpha())
+        is_prose = (max_seg >= 38) and (alpha_cnt >= 18) and not is_caption and not is_caption_cont and not in_diagram_box
         is_para_tail = (
             not is_caption
             and not is_caption_cont
@@ -1846,6 +1880,7 @@ def _extract_page_images(
     drawings: list[dict] | None = None,
     raw_dict: dict | None = None,
     out_uncaptured_fig_gap: list[bool] | None = None,
+    out_img_rects: list[pymupdf.Rect] | None = None,
 ) -> tuple[
     list[tuple[str, str]],
     list[str],
@@ -1856,7 +1891,7 @@ def _extract_page_images(
     list[pymupdf.Rect] | None,
 ]:
     """Extract raster images & vector diagrams via a 3-tier framework (caption bands, slot union, VLM fallback)."""
-    positioned: list[tuple[float, float, float, str]] = []
+    positioned: list[tuple[float, float, float, float, str]] = []
     raster_rects: list[pymupdf.Rect] = []
     raster_entries: list[tuple[pymupdf.Rect, str]] = []
     superseded_ids: set[str] = set()
@@ -1874,7 +1909,7 @@ def _extract_page_images(
         pic_counter += 1
         with cache_write_lock:
             book.media[media_id] = MediaItem(media_id=media_id, mime_type="image/png", data=png_bytes)
-        positioned.append((rect.y0, rect.x0, rect.y1, media_id))
+        positioned.append((rect.y0, rect.x0, rect.y1, rect.x1, media_id))
         return media_id
 
     raw_imgs = page.get_images(full=True) if raw_images is None else raw_images
@@ -2002,6 +2037,13 @@ def _extract_page_images(
         and not (dr.width > pw * 0.90 and dr.height > ph * 0.85)
         and (dr.width >= 2.0 or dr.height >= 2.0)
     ]
+    body_h_rule_rects = [
+        dr
+        for d in body_drawings
+        if (dr := d.get("rect")) is not None
+        and dr.width >= pw * 0.45
+        and dr.height <= 3.0
+    ]
     diagram_box_rects = [dr for dr in non_rule_drawings if dr.width < pw * 0.65 and dr.height >= 8.0]
     table_rects: list[pymupdf.Rect] | None = None
 
@@ -2025,7 +2067,8 @@ def _extract_page_images(
         bx1 = min(min(right_p) - 4.0, vis_rect.x1 + 36.0) if right_p else min(page.rect.x1 - 4.0, vis_rect.x1 + 36.0)
         return pymupdf.Rect(bx0, b_top, bx1, b_bot) & page.rect
 
-    # Tier 1: Caption-Anchored Band Extraction (captures multi-part narrow diagrams like Figure 9.9 cleanly).
+    # Tier 1: Caption-Anchored Band Extraction (captures multi-part narrow diagrams like Figure 9.9
+    # as well as shallow horizontal bitfield/bracket diagrams like Figure 9.26 cleanly).
     def _probe_caption_band(
         b_top: float,
         b_bot: float,
@@ -2033,11 +2076,18 @@ def _extract_page_images(
         caption_edge_y: float | None = None,
         max_gap_from_caption: float | None = None,
     ) -> tuple[str, pymupdf.Rect, list[str]] | None:
-        if (b_bot - b_top) < 22.0:
+        if (b_bot - b_top) < 16.0:
             return None
         b_drawings = [
             dr
             for dr in non_rule_drawings
+            if (b_top - 4.0) <= ((dr.y0 + dr.y1) * 0.5) <= (b_bot + 4.0)
+            and dr.y1 > b_top
+            and dr.y0 < b_bot
+        ]
+        b_rules = [
+            dr
+            for dr in body_h_rule_rects
             if (b_top - 4.0) <= ((dr.y0 + dr.y1) * 0.5) <= (b_bot + 4.0)
             and dr.y1 > b_top
             and dr.y0 < b_bot
@@ -2049,14 +2099,23 @@ def _extract_page_images(
             and r.y1 > b_top
             and r.y0 < b_bot
         ]
-        has_enough_drawings = len(b_drawings) >= 2 or (len(b_drawings) == 1 and b_drawings[0].get_area() >= 1500.0)
+        has_enough_drawings = (
+            len(b_drawings) >= 2
+            or (len(b_drawings) == 1 and b_drawings[0].get_area() >= 1200.0)
+            or (bool(b_drawings) and bool(b_rules))
+            or len(b_rules) >= 2
+        )
         if not has_enough_drawings and not b_rasters:
             return None
-        vis_parts = list(b_drawings) + [r for r, _mid in b_rasters]
-        vis_rect = pymupdf.Rect(vis_parts[0])
-        for vp in vis_parts[1:]:
-            vis_rect |= vp
-        if vis_rect.width < 20.0 or vis_rect.height < 16.0 or vis_rect.get_area() < 800.0:
+        vis_parts = list(b_drawings) + (b_rules if (b_drawings or len(b_rules) >= 2) else []) + [r for r, _mid in b_rasters]
+        vis_rect = pymupdf.Rect(
+            min(vp.x0 for vp in vis_parts),
+            min(vp.y0 for vp in vis_parts),
+            max(vp.x1 for vp in vis_parts),
+            max(vp.y1 for vp in vis_parts),
+        )
+        is_shallow_wide = vis_rect.width >= 90.0 and vis_rect.height >= 4.0
+        if not is_shallow_wide and (vis_rect.width < 20.0 or vis_rect.height < 16.0 or vis_rect.get_area() < 800.0):
             return None
         if max_gap_from_caption is not None and caption_edge_y is not None:
             gap = (vis_rect.y0 - caption_edge_y) if vis_rect.y0 >= caption_edge_y else (caption_edge_y - vis_rect.y1)
@@ -2137,7 +2196,13 @@ def _extract_page_images(
             used[i] = True
             for j in range(i + 1, len(merged_t2)):
                 if not used[j] and _can_merge_slot(cur, merged_t2[j]):
-                    cur |= merged_t2[j]
+                    nxt = merged_t2[j]
+                    cur = pymupdf.Rect(
+                        min(cur.x0, nxt.x0),
+                        min(cur.y0, nxt.y0),
+                        max(cur.x1, nxt.x1),
+                        max(cur.y1, nxt.y1),
+                    )
                     used[j] = True
                     changed = True
             next_t2.append(cur)
@@ -2321,20 +2386,33 @@ def _extract_page_images(
             unified_vecs.append((b_rect, list(sub_mids)))
 
     for band_rect, sub_mids in unified_vecs:
+        frac_box: list[tuple[float, float, float, float]] = []
         try:
             raw_pix = page.get_pixmap(dpi=150, clip=band_rect, alpha=False)
-            png_bytes = _trim_pixmap_margins(raw_pix, pad=12)
+            png_bytes = _trim_pixmap_margins(raw_pix, pad=12, out_frac_box=frac_box)
             if not png_bytes:
                 continue
         except Exception:
             continue
         superseded_ids.update(sub_mids)
-        _store_image("vec", png_bytes, band_rect)
+        if frac_box:
+            fx0, fy0, fx1, fy1 = frac_box[0]
+            ink_rect = pymupdf.Rect(
+                band_rect.x0 + fx0 * band_rect.width,
+                band_rect.y0 + fy0 * band_rect.height,
+                band_rect.x0 + fx1 * band_rect.width,
+                band_rect.y0 + fy1 * band_rect.height,
+            )
+        else:
+            ink_rect = band_rect
+        _store_image("vec", png_bytes, ink_rect)
 
     if superseded_ids:
-        positioned = [p for p in positioned if p[3] not in superseded_ids]
+        positioned = [p for p in positioned if p[4] not in superseded_ids]
     positioned.sort(key=lambda t: (round(t[0] / 12.0), t[1]))
-    _purge_page_media(book, page_idx, keep_ids={mid for _y0, _x0, _y1, mid in positioned})
+    _purge_page_media(book, page_idx, keep_ids={mid for _y0, _x0, _y1, _x1, mid in positioned})
+    if out_img_rects is not None:
+        out_img_rects.extend(pymupdf.Rect(x0, y0, x1, y1) for y0, x0, y1, x1, _mid in positioned)
     clip_rect = _compute_content_clip_rect(
         page,
         spans or [],
@@ -2342,14 +2420,14 @@ def _extract_page_images(
     )
     hints: list[str] = []
     safe_ch = max(1.0, clip_rect.height)
-    for idx, (y0, _x0, y1, _mid) in enumerate(positioned, start=1):
+    for idx, (y0, _x0, y1, _x1, _mid) in enumerate(positioned, start=1):
         p0 = max(0, min(100, round((y0 - clip_rect.y0) / safe_ch * 100)))
         p1 = max(p0, min(100, round((y1 - clip_rect.y0) / safe_ch * 100)))
         mid_pct = (p0 + p1) / 2
         band = "top" if mid_pct < 33 else ("bottom" if mid_pct > 66 else "middle")
         hints.append(f"Image {idx}: {band} ({p0}%–{p1}% down)")
     has_content = bool(positioned or page_text_len or drawings)
-    return [("image", mid) for _y0, _x0, _y1, mid in positioned], hints, has_content, clip_rect, drawings, page_rows, table_rects
+    return [("image", mid) for _y0, _x0, _y1, _x1, mid in positioned], hints, has_content, clip_rect, drawings, page_rows, table_rects
 
 
 def _prepare_pdf_page(
@@ -2361,6 +2439,7 @@ def _prepare_pdf_page(
     *,
     use_text_layer: bool = True,
     out_clip_rect: list[pymupdf.Rect] | None = None,
+    out_img_rects: list[pymupdf.Rect] | None = None,
 ) -> tuple[str, Chapter | None, bytes | None, str | None, list[tuple[str, str]], list[str], PageResolver | None]:
     """Classify a PDF page, run deterministic TOC/Index extraction, or prepare hybrid text / Vision payload."""
     use_original = is_original_language(target_language)
@@ -2427,6 +2506,7 @@ def _prepare_pdf_page(
                 drawings=pre_drawings,
                 raw_dict=clean_text_dict,
                 out_uncaptured_fig_gap=uncaptured_fig_probe,
+                out_img_rects=out_img_rects,
             )
             if not has_content:
                 return "blank", None, None, None, [], [], None
@@ -2488,19 +2568,23 @@ def _crop_vlm_figure_boxes(
     page_idx: int,
     md_text: str,
     clip_rect: pymupdf.Rect,
+    *,
+    existing_img_items: list[tuple[str, str]] | None = None,
+    existing_rects: list[pymupdf.Rect] | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
-    """Tier 3 fallback: crop VLM-reported [[FIGURE_BOX: ymin, xmin, ymax, xmax]] regions natively at 150 DPI."""
+    """Tier 3 fallback/supplement: crop VLM-reported [[FIGURE_BOX: ymin, xmin, ymax, xmax]] regions natively at 150 DPI."""
+    all_img_items: list[tuple[str, str]] = list(existing_img_items or ())
     matches = list(_FIGURE_BOX_RE.finditer(md_text))
     if not matches:
-        return _ANY_FIGURE_BOX_RE.sub("", md_text), []
+        return _ANY_FIGURE_BOX_RE.sub("", md_text), all_img_items
 
-    new_img_items: list[tuple[str, str]] = []
     replacements: list[tuple[int, int, str]] = []
+    added_any = False
 
     with pdf_doc_lock:
         doc = get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
         if doc is None or not (0 <= page_idx < len(doc)):
-            return _ANY_FIGURE_BOX_RE.sub("", md_text), []
+            return _ANY_FIGURE_BOX_RE.sub("", md_text), all_img_items
         page = doc[page_idx]
         pr = page.rect
         ph = pr.height
@@ -2523,7 +2607,7 @@ def _crop_vlm_figure_boxes(
             except ValueError:
                 parsed_boxes.append((idx, m, None))
                 continue
-            if (ymax - ymin) < 25.0 or (xmax - xmin) < 25.0:
+            if (ymax - ymin) < 20.0 or (xmax - xmin) < 25.0:
                 parsed_boxes.append((idx, m, None))
                 continue
             rx0 = clip_rect.x0 + (xmin / 1000.0) * clip_rect.width
@@ -2532,17 +2616,17 @@ def _crop_vlm_figure_boxes(
             ry1 = clip_rect.y0 + (ymax / 1000.0) * clip_rect.height
             parsed_boxes.append((idx, m, pymupdf.Rect(rx0, ry0, rx1, ry1) & pr))
 
-        accepted_vlm_rects: list[pymupdf.Rect] = []
+        accepted_vlm_rects: list[pymupdf.Rect] = list(existing_rects or ())
         seen_vlm_hashes: set[str] = set()
         for idx, m, base_rect in parsed_boxes:
-            if base_rect is None or base_rect.is_empty or base_rect.width < 24.0 or base_rect.height < 16.0:
+            if base_rect is None or base_rect.is_empty or base_rect.width < 24.0 or base_rect.height < 14.0:
                 replacements.append((m.start(), m.end(), ""))
                 continue
-            # Drop repeated overlapping FIGURE_BOX emissions (e.g. VLM repetition loops on a QR code or diagram).
+            # Drop overlapping FIGURE_BOX emissions (covers both VLM repetition loops and already-extracted Tier 1/2 images).
             base_area = max(1.0, base_rect.get_area())
             if any(
                 not (base_rect & ar).is_empty
-                and (base_rect & ar).get_area() / min(base_area, max(1.0, ar.get_area())) >= 0.45
+                and (base_rect & ar).get_area() / min(base_area, max(1.0, ar.get_area())) >= 0.40
                 for ar in accepted_vlm_rects
             ):
                 replacements.append((m.start(), m.end(), ""))
@@ -2591,7 +2675,7 @@ def _crop_vlm_figure_boxes(
             exp_x1 = max(exp_x1, base_rect.x1 + 4.0)
 
             crop_rect = pymupdf.Rect(exp_x0, exp_y0, exp_x1, exp_y1) & pr
-            if crop_rect.is_empty or crop_rect.width < 24.0 or crop_rect.height < 16.0:
+            if crop_rect.is_empty or crop_rect.width < 24.0 or crop_rect.height < 14.0:
                 replacements.append((m.start(), m.end(), ""))
                 continue
             try:
@@ -2612,8 +2696,9 @@ def _crop_vlm_figure_boxes(
             media_id = f"{book.book_id[:12]}-p{page_idx + 1}-vlm{idx}-{img_hash}"
             with cache_write_lock:
                 book.media[media_id] = MediaItem(media_id=media_id, mime_type="image/png", data=png_bytes)
-            new_img_items.append(("image", media_id))
-            replacements.append((m.start(), m.end(), "\n\n[[FIGURE]]\n\n"))
+            all_img_items.append(("image", media_id))
+            added_any = True
+            replacements.append((m.start(), m.end(), f"\n\n[[FIGURE_{len(all_img_items)}]]\n\n"))
 
     # Any matches beyond cap of 6 are stripped cleanly.
     for m in matches[6:]:
@@ -2627,9 +2712,9 @@ def _crop_vlm_figure_boxes(
         pos = end
     out_parts.append(md_text[pos:])
     updated_md = _ANY_FIGURE_BOX_RE.sub("", "".join(out_parts))
-    if new_img_items:
-        _purge_page_media(book, page_idx, keep_ids={mid for _k, mid in new_img_items})
-    return updated_md, new_img_items
+    if added_any:
+        _purge_page_media(book, page_idx, keep_ids={mid for _k, mid in all_img_items})
+    return updated_md, all_img_items
 
 
 async def parse_pdf_page_async(
@@ -2653,6 +2738,7 @@ async def parse_pdf_page_async(
 
         t0 = time.perf_counter()
         clip_rect_holder: list[pymupdf.Rect] = []
+        img_rects_holder: list[pymupdf.Rect] = []
         mode, direct_chapter, page_jpg, hybrid_text, img_items, img_hints, resolver = await asyncio.to_thread(
             _prepare_pdf_page,
             book,
@@ -2662,6 +2748,7 @@ async def parse_pdf_page_async(
             target_language,
             use_text_layer=use_text_layer,
             out_clip_rect=clip_rect_holder,
+            out_img_rects=img_rects_holder,
         )
         parse_kind = mode
         parse_source = ""
@@ -2718,13 +2805,15 @@ async def parse_pdf_page_async(
                     llm_api_key=llm_api_key,
                     has_callout=(mode == "prose-callout"),
                 )
-                if not img_items and clip_rect_holder and _FIGURE_BOX_RE.search(md_text):
+                if clip_rect_holder and _FIGURE_BOX_RE.search(md_text):
                     md_text, img_items = await asyncio.to_thread(
                         _crop_vlm_figure_boxes,
                         book,
                         page_idx,
                         md_text,
                         clip_rect_holder[0],
+                        existing_img_items=img_items,
+                        existing_rects=img_rects_holder,
                     )
             else:
                 parse_kind = "blank"

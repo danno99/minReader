@@ -17,7 +17,7 @@ from config import (
     apply_saved_settings,
     save_settings,
 )
-from models import Book, Chapter
+from models import Chapter
 from reader_ui.annotations import AnnotationsMixin
 from reader_ui.library import LibraryMixin
 from reader_ui.panels import PanelsMixin
