@@ -352,7 +352,6 @@ def export_book_epub(book: Book) -> bytes:
         epub_chapters.append(empty)
 
     eb.toc = tuple(epub_chapters)
-    eb.add_item(epub.EpubNcx())
     eb.add_item(epub.EpubNav())
     eb.spine = ["nav", *epub_chapters]
 

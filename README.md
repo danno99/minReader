@@ -27,15 +27,19 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** power
 ## Features
 
 - **60fps Read-Along & Seeking:** Highlights each word in sync with Pocket TTS audio (`requestAnimationFrame` runs only while playing for 0% idle CPU). Click any word to jump playback, or step word-by-word and sentence-by-sentence with keyboard shortcuts.
-- **Print-Grade Reflowable Formatting:** Parses PDF pages into rich Markdown (headings, **bold**/*italic*, syntax-highlighted code blocks with filename/listing header bars & styled terminal prompts, KaTeX LaTeX math, striped tables, Note/Tip/Warning/Exercise & titled sidebar callout cards, footnotes, and strikethrough) with optional live translation, and preserves full rich HTML formatting in EPUBs. Blank PDF pages are skipped locally with zero API calls.
+- **Print-Grade Reflowable Formatting & Cross-Page Stitching:** Converts PDF pages into rich Markdown (headings, **bold**/*italic*, structural syntax-highlighted code blocks across 26 languages with filename/listing header bars & styled terminal prompts, KaTeX LaTeX math, striped tables with grouped headers, Note/Tip/Warning/Exercise & titled sidebar callout cards, footnotes, and strikethrough) with optional live translation, and preserves full rich HTML formatting in EPUBs. In continuous scroll mode, code blocks, callouts, and mid-sentence prose split across PDF page breaks stitch seamlessly (preserving indentation and copying the full multi-page block in one click). Each page header displays a subtle **parse-source badge** (`Direct Text`, `Hybrid · <model>`, `Vision · <model>`, `Direct TOC`, `Direct Index`), and blank PDF pages are skipped locally with zero API calls.
 - **Deterministic TOC & 2-Column Index Framework:** Automatically detects PDF Table of Contents and Back-of-Book Index pages, extracts clean hierarchy, wrapped titles, dot-leader rows, alphabetical letter headers, and 2-column reading order directly from PDF geometry (~2 ms, **0 LLM calls** on digital PDFs) with dedicated structured LLM fallbacks for scanned or translated books. Resolves printed page numbers (via PDF links, `/PageLabels`, margin probing, and outlines) so **clicking any TOC row or Index page number jumps directly to that page**.
-- **Code- & Math-Aware Narration:** Fenced code blocks, standalone code lines, and LaTeX math are rendered cleanly on screen while being **automatically skipped by TTS**, so technical books read naturally without narrating raw syntax.
-- **Inline Figures, Vector Diagrams, Lightbox Zoom & Captions:** Extracts both embedded raster images and vector PDF diagrams/charts (via PyMuPDF drawing clustering) with vertical position hints for accurate placement, styled `<figcaption>` captions, and click-to-zoom lightbox viewing, while skipping full-page backgrounds, shared unused XObjects, and chapter-opener prose frames.
+- **Code-, Table- & Math-Aware Narration:** Fenced code blocks, standalone code lines, tables, and LaTeX math are rendered cleanly on screen while being **automatically skipped by TTS**, so technical books read naturally without narrating raw syntax or grid cells.
+- **3-Tier Figure Extraction, Lightbox Zoom & Captions:** Extracts embedded raster images, composite vector diagrams/charts, and QR codes (with automatic white quiet zones) using caption-anchored bands (Tier 1), prose-bounded slot union (Tier 2), and VLM `FIGURE_BOX` native cropping (Tier 3), while filtering out code cards, callout boxes, full-page backgrounds, and recurring margin icons. Includes styled `<figcaption>` captions and click-to-zoom lightbox viewing.
 - **Side-by-Side Original PDF Preview:** Press `O` (or click the header PDF icon) to toggle the original PDF page right beside the converted text—never leaves your spot or opens a new tab, auto-syncs as you turn pages or scroll, supports **drag-to-resize** on its left edge (persisted automatically), and uses an in-memory LRU render cache.
 - **Unified Sidebar Table of Contents, Notes & Resizable Sidebar:** Automatically builds a clean 2-level sidebar TOC (and synced `CHAPTER · PAGE` dividers) by normalizing PDF outlines (unwrapping single-root books, merging split chapter numbers, dropping duplicate subtitles, and flattening 1-child accordions) and automatically falling back to printed Table of Contents pages when a PDF's outline is missing or noisy. Includes live muted/crisp parsed status, per-chapter progress counts, auto-scroll tracking, a one-click **✦ Recap** chapter summary button, a **Notes** tab for saved bookmarks and highlights (with inline personal comments and **Markdown export**), and a drag-to-resize sidebar edge (persisted automatically).
-- **Smart Hybrid PDF Parsing & Live Priority Queue:** Automatically analyzes each digital PDF page and converts clean single-column prose/code pages **directly to Markdown in ~10 ms with 0 LLM calls** (preserving headings, de-hyphenated paragraphs, bullet/numbered lists, bold/italic, inline code, and syntax-highlighted fenced code blocks; uses a fast text-only LLM pass when translating), while seamlessly falling back to **Vision LLM** (with automatic blank-margin cropping) for pages containing figures, diagrams, tables, shaded/bordered/accent-bar callout boxes, math notation, multi-column layouts, or scans. Toggleable in **Settings** (`Smart hybrid PDF parsing`), with the header **↻ Re-parse** button always forcing Vision on the current page. Pages parse via a parallel priority queue (`MINREADER_LLM_PARALLEL`, default `2`) centered on your current reading position, with a compact header queue pill (`● 25/226`), **Pause / Resume**, automatic urgent preemption, and an optional **Background-parse full book** toggle.
+- **PDF Document Intelligence, Book Profiles & Region-Level Hybrid Parsing:** Builds and persists a per-book **`BookProfile`** (`profile.json`) that learns even/odd running header & footer bands, body typography, dominant code languages, and recurring margin admonition icons (from the book's *Conventions* page + cross-book scan, with optional 1-shot Vision verification and a **Settings → PDF Book Profile** inspector to override any icon as `Note` / `Tip` / `Warning` / `Ignore` or **Rebuild**). Pages route automatically to the fastest accurate engine:
+  - **`Direct Text` (0 LLM calls, ~10 ms):** Deterministic region rendering for clean digital pages—including pages with figures, margin-icon callouts, and structurally classified code blocks in exact reading order (uses a fast text-only LLM pass when translating).
+  - **`Hybrid` (table-only Vision):** Detects table bounding boxes and sends **only** tight cropped table images to Vision while keeping surrounding prose, code blocks, and callouts 100% deterministic.
+  - **`Vision` (full-page Vision):** Used only when needed (scans, math-heavy layouts, multi-column prose, custom shaded callout cards, side-by-side figure grids, or forced via the header **↻ Re-parse** button).
+  Pages parse via an `O(log n)` parallel priority queue (`MINREADER_LLM_PARALLEL`, default `2`) centered on your current reading position, with a compact header queue pill (`● 25/226`), **Pause / Resume**, automatic urgent preemption, and an optional **Background-parse full book** toggle.
 - **Local Dictionary, "Explain This", Chapter Recap & Follow-Up Q&A:** Double-click any word, `Alt + Click`, or drag-select any phrase or code snippet (`Highlight | Copy | ✦ Explain`) for an instant context-aware definition or explanation, or click **✦ Recap** in the sidebar to summarize the current chapter into 4–6 key bullets—then ask follow-up questions directly inside the card.
-- **Highlights, Personal Notes, Bookmarks, Copy Buttons & Book Export:** Highlight passages in 4 colors (`amber`, `green`, `blue`, `pink`), press `B` to bookmark pages, attach inline personal notes to any bookmark or highlight, export reading notes to `.md`, export any parsed book to clean **Markdown (`.md`)** or reflowable **EPUB (`.epub`)** from the Settings menu, and copy any code block, terminal command, callout box, or explanation in one click.
+- **Highlights, Personal Notes, Bookmarks, Copy Buttons & Book Export:** Highlight passages in 4 colors (`amber`, `green`, `blue`, `pink`), press `B` to bookmark pages, attach inline personal notes to any bookmark or highlight, export reading notes to `.md`, export any parsed book to clean **Markdown (`.md`)** or reflowable **EPUB 3 (`.epub`)** from the Settings menu, and copy any code block (including cross-page continuations), terminal command, callout box, or explanation in one click.
 - **In-Book Search & Jump History:** Press `/` or `Ctrl+K` to search across all parsed pages/chapters with highlighted snippets and jump straight to any match. Non-adjacent jumps (TOC/Index clicks, sidebar jumps, search hits, bookmarks, page jumps) are tracked in a **Back / Forward jump history** (`Alt + ←` / `Alt + →`, plus pinned header arrows).
 - **Built-In + Zero-Shot Cloned Voices:** Ships with Pocket TTS's 8 built-in voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) plus instant voice cloning from any `.wav` / `.mp3` / `.flac` / `.ogg` / `.safetensors` prompt in `~/.cache/minreader/voices/`.
 - **Calm Reading UI & Bookshelf Library:** Opens on a visual **Library** landing page with automatic **Page-1 PDF / EPUB cover thumbnails**, instant **search, status filtering (`All | Reading | Finished`), and sorting (`Recent | Title | Progress`)**, local **resume-where-you-left-off** tracking, and one-click cache removal. Includes a 2px reading-progress hairline, a **collapsible bottom TTS & page-jump bar** (collapses in place to a compact corner pill with live `p. N / Total`, press `P` to jump from anywhere), unified **`Aa` Appearance** popover (**Typography** + **20 color schemes**), **Continuous Scroll** or **Page** view (with full-height left/right tap zones), fluid **2-Page Spread**, and a keyboard shortcuts cheat sheet (`?`).
@@ -152,7 +156,7 @@ find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
 
 1. Copy your personal API token from [hardcover.app/settings](https://hardcover.app/settings).
 2. Paste it into **Settings → Hardcover.app → API Token** (or set `MINREADER_HARDCOVER_TOKEN`) and click **Test**.
-3. Leave **Auto-link & sync** enabled to automatically match books on open, resume from your saved Hardcover page, and sync progress when you pause TTS or finish a page/chapter. You can also link, unlink, jump, or mark **Finished** manually from the header bookmark icon.
+3. Leave **Auto-link & sync** enabled to automatically match books on open, resume from your saved Hardcover page, and sync progress when you pause TTS or finish a page/chapter. You can also link, unlink, jump, or mark **Finished** manually from the header cloud icon.
 
 ---
 
@@ -210,7 +214,7 @@ Example:
 All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\minreader\`):
 
 - **`settings.json`** — UI, typography, theme, layout, and API preferences.
-- **`books/{sha256}/`** — Self-contained folder per book holding `meta.json` (including saved reading position), `cover.jpg` (auto-extracted cover thumbnail), `annotations.json` (bookmarks & highlights), `original.json`, any translated `{lang}.json`, optional `hardcover.json`, `media/` for extracted images, and `source.pdf` for PDFs (removed automatically when deleting the book from the Library).
+- **`books/{sha256}/`** — Self-contained folder per book holding `meta.json` (including saved reading position), `profile.json` (persisted PDF `BookProfile`: learned margins, icon registry, and code language priors), `cover.jpg` (auto-extracted cover thumbnail), `annotations.json` (bookmarks & highlights), `original.json` + incremental `pages/{lang}/` deltas (auto-compacted safely across tabs), any translated `{lang}.json`, optional `hardcover.json`, `media/` for extracted images, and `source.pdf` for PDFs (removed automatically when deleting the book from the Library).
 - **`voices/`** — Optional custom voice prompts for Pocket TTS zero-shot cloning.
 - **TTS audio** — Content-hashed in-memory LRU cache only (never written to disk).
 
@@ -218,27 +222,30 @@ All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\m
 .
 ├── main.py                  # Thin CLI entrypoint & NiceGUI runner
 ├── config.py                # Theme/font/speed presets, ReaderState, and settings.json persistence
-├── routes.py                # Shared TTS/media singletons, FastAPI /api/* endpoints, and shutdown hook
+├── routes.py                # Shared TTS/media singletons, parse-source badges, FastAPI /api/* endpoints & shutdown
 ├── reader_ui/               # Modular class-based NiceGUI reader UI
 │   ├── session.py           # ReaderSession: TTS playback, chapter rendering, jump history, events, layout
-│   ├── parse_queue.py       # Priority PDF parse queue, preemption, and header status strip
+│   ├── parse_queue.py       # Heap-backed priority PDF parse queue, preemption, and header status strip
 │   ├── library.py           # Library view, search/filter/sort, upload, and book open/close
 │   ├── annotations.py       # Sidebar TOC, in-book search, bookmarks, highlights, inline notes, exports
-│   └── panels.py            # Lookup/Recap card, Hardcover popover, PDF preview, Appearance & Settings
-├── parser.py                # PDF & EPUB ingestion, PyMuPDF image extraction, and Markdown/HTML word wrapping
+│   └── panels.py            # Lookup/Recap card, Hardcover popover, PDF preview, Appearance, Book Profile & Settings
+├── parser.py                # Document parser orchestrating PDF framework, Markdown/HTML TTS wrapping & EPUB ingestion
+├── pdf_profile.py           # Persisted per-book BookProfile: statistical margins, recurring icons & Vision check
+├── pdf_layout.py            # Typed PageRegion/PagePlan layout analyzer, 3-tier figure extraction & hybrid tables
+├── pdf_code.py              # Structural + multi-signal code language classifier (26 languages + book priors)
 ├── structured_pages.py      # Deterministic PDF TOC & 2-column Index classifier, geometry extractors & renderers
-├── storage.py               # SHA-256 disk cache, meta.json, covers, annotations, debounced saves & PDF render LRU
-├── llm.py                   # OpenAI-compatible async vision/chat client (parsing, lookups, follow-ups, chapter recap)
-├── exporter.py              # Markdown (.md) and reflowable EPUB (.epub) book & notes exporters
+├── storage.py               # SHA-256 disk cache, O(1) page deltas with safe compaction, covers & PDF render LRU
+├── llm.py                   # OpenAI-compatible async vision/chat client (pages, tables, conventions, lookups, recap)
+├── exporter.py              # Markdown (.md) and reflowable EPUB 3 (.epub) book & notes exporters
 ├── tts.py                   # Kyutai Pocket TTS wrapper, voice-state caching, word timings, in-memory LRU cache
 ├── hardcover.py             # Optional async Hardcover.app GraphQL client (linking & progress sync)
-├── models.py                # Dataclasses & compact JSON serialization
+├── models.py                # Dataclasses & compact external-media JSON serialization
 ├── static/
 │   ├── reader.css           # 20 color schemes, fluid Markdown & typography styles, tap zones & floating controls
-│   └── reader.js            # 60fps word highlight sync, O(log N) lazy scroll, keyboard & lookup triggers
+│   └── reader.js            # 60fps word highlight sync, virtualized HTTP scroll, cross-page stitching & shortcuts
 ├── docs/                    # README screenshots (excluded from Docker builds)
 ├── tests/
-│   └── test_core.py         # Unit tests for models, parsing, caching, exports, LLM helpers, UI logic, and TTS rules
+│   └── test_core.py         # Unit tests for models, PDF framework, caching, exports, LLM helpers, UI & TTS rules
 ├── .github/workflows/
 │   └── test.yml             # GitHub Actions CI (ruff lint, syntax/unit tests, Docker build check)
 ├── Dockerfile               # Container image using uv layer caching

@@ -15,6 +15,7 @@ from config import (
     SPEED_OPTIONS,
     ReaderState,
     apply_saved_settings,
+    font_css,
     save_settings,
 )
 from models import Chapter
@@ -70,9 +71,13 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self._preempting = False
         self.last_queue_sig: tuple | None = None
         self._last_page_jump_sig: tuple[int, int] | None = None
+        self._last_status_update_ts = 0.0
+        self._queue_heap: list[tuple[int, int, int]] = []
+        self._queue_heap_anchor: int | None = None
 
         # TOC, navigation history & progress state
         self.toc_entries: list[tuple[int, ui.element, ui.expansion | None]] = []
+        self.toc_entry_pages: list[int] = []
         self.toc_rows_by_page: dict[int, list[ui.element]] = {}
         self.toc_group_expansions: list[tuple[int, int, ui.expansion]] = []
         self.active_toc_el: ui.element | None = None
@@ -90,6 +95,9 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
 
         # Notes, lookup, PDF preview & Hardcover state
         self.book_annotations: dict = {"bookmarks": [], "highlights": []}
+        self._bookmarked_chapters: set[int] = set()
+        self._last_bookmark_active: bool | None = None
+        self._notes_panel_dirty = False
         self.editing_note_key: tuple[str, str | int] | None = None
         self.sidebar_tab = "contents"
         self.lookup_generation = 0
@@ -97,6 +105,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.lookup_html_parts: list[str] = []
         self.pdf_preview_open = False
         self.pdf_preview_shown: tuple[str, int] | None = None
+        self._pdf_preview_prefetch_task: asyncio.Task | None = None
         self.hc_sync_debounce_task: asyncio.Task | None = None
 
     # --- Shared UI Helpers ---
@@ -625,10 +634,12 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         if not visible:
             self.pdf_preview_btn.set_visibility(False)
             self.reparse_page_btn.set_visibility(False)
+            self.book_profile_section.set_visibility(False)
             self._set_pdf_preview_open(False)
         else:
             self._update_pdf_preview_availability()
             self._update_bookmark_btn()
+            self._refresh_book_profile_panel()
 
     # --- Client -> Server Events ---
     async def on_word_click(self, e) -> None:
@@ -950,8 +961,20 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
 
     def mount(self) -> None:
         """Attach static assets, bind client events, build layout, and enter the Library view."""
+        s = self.state
+        init_root_script = (
+            "(function(){var d=document.documentElement,r=d.style;"
+            f"d.setAttribute('data-theme',{json.dumps(s.theme)});"
+            f"r.setProperty('--reader-font-family',{json.dumps(font_css(s.font_name))});"
+            f"r.setProperty('--reader-font-size',{json.dumps(f'{s.font_size}px')});"
+            f"r.setProperty('--reader-max-width',{json.dumps(s.max_width)});"
+            f"r.setProperty('--reader-line-height',{json.dumps(f'{s.line_height:.2f}')});"
+            f"r.setProperty('--reader-text-align',{json.dumps(s.text_align)});"
+            "})();"
+        ).replace("</", "<\\/")
         ui.add_head_html(
             f'<link rel="stylesheet" href="{_static_asset_url("reader.css")}">'
+            f"<script>{init_root_script}</script>"
             '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">'
             '<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>'
             '<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>'

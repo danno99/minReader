@@ -134,6 +134,10 @@ def book_annotations_path(sha256_hex: str) -> Path:
     return book_cache_dir(sha256_hex) / "annotations.json"
 
 
+def book_profile_path(sha256_hex: str) -> Path:
+    return book_cache_dir(sha256_hex) / "profile.json"
+
+
 def save_cover_from_pdf_doc(sha256_hex: str, doc: pymupdf.Document) -> None:
     """Save a crisp <= 280px wide JPEG thumbnail from page 0 of an already-open PyMuPDF Document."""
     if not is_safe_book_id(sha256_hex) or len(doc) == 0:

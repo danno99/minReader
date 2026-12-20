@@ -302,13 +302,8 @@ html, body {
 }
 
 .reader-canvas.is-pdf pre.is-continued-next,
-.reader-canvas.is-pdf .codehilite:has(> pre.is-continued-next),
 .reader-canvas.is-pdf .code-block-wrap:has(pre.is-continued-next) {
   margin-bottom: 0;
-}
-
-.reader-canvas.is-pdf .codehilite:has(> pre.is-continued-from-prev) {
-  margin-top: 0;
 }
 
 .reader-canvas.is-pdf pre.is-continued-next {
@@ -723,6 +718,7 @@ html, body {
   color: var(--accent);
   text-decoration: none;
   cursor: pointer;
+  white-space: nowrap;
   padding: 0.04em 0.24em;
   margin: 0 -0.08em;
   border-radius: 4px;
@@ -737,6 +733,7 @@ html, body {
 
 .reader-canvas .idx-page-num {
   color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .reader-canvas code {

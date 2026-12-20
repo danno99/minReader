@@ -31,8 +31,9 @@ from hardcover import (
     verify_token_async,
 )
 from llm import ask_lookup_followup_async, explain_selection_async, summarize_chapter_async
+from pdf_profile import build_book_profile, invalidate_book_profile, load_book_profile, override_icon_role
 from routes import tts_engine
-from storage import has_pdf_source, render_pdf_page_image, save_reading_position
+from storage import get_cached_pdf_doc, has_pdf_source, pdf_doc_lock, render_pdf_page_image, save_reading_position
 from tts import verify_hf_token_async
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,7 @@ class PanelsMixin:
             f'<img src="{src}" alt="Original PDF page {idx + 1}" class="pdf-preview-img" />'
         )
         # Debounce speculative next-page 150-DPI pre-render so rapid scrolling doesn't spawn an unbounded render storm.
-        prev_task = getattr(self, "_pdf_preview_prefetch_task", None)
+        prev_task = self._pdf_preview_prefetch_task
         if prev_task is not None and not prev_task.done():
             prev_task.cancel()
         if idx + 1 < len(self.state.book.chapters):
@@ -89,7 +90,8 @@ class PanelsMixin:
         self.pdf_preview_card.set_visibility(open_state)
         self._set_toggle_cls(self.pdf_preview_btn, open_state, "is-active-toggle")
         if open_state:
-            self.js(f"window.minReader.setPdfPreviewWidth({self.state.pdf_preview_width_vw});")
+            vw = self.state.pdf_preview_width_vw
+            self.pdf_preview_card.style(f"flex-basis: {vw}vw; width: {vw}vw;")
             self._sync_pdf_preview()
         else:
             self.pdf_preview_shown = None
@@ -103,6 +105,7 @@ class PanelsMixin:
         except (TypeError, ValueError):
             return
         self.state.pdf_preview_width_vw = max(22, min(62, vw))
+        self.pdf_preview_card.style(f"flex-basis: {self.state.pdf_preview_width_vw}vw; width: {self.state.pdf_preview_width_vw}vw;")
         save_settings(self.state)
 
     # --- Dictionary / Explain / Chapter Recap Card ---
@@ -533,15 +536,15 @@ class PanelsMixin:
 
     def _apply_typography(self) -> None:
         s = self.state
+        self._set_toggle_cls(self.canvas_html, s.para_style == "indented", "para-indented")
+        self._set_toggle_cls(self.canvas_html, bool(s.two_column), "two-column")
         self.js(
             f"window.minReader.applyTypography("
             f"{json.dumps(font_css(s.font_name))}, "
             f"{s.font_size}, "
             f"{json.dumps(s.max_width)}, "
             f"{s.line_height:.2f}, "
-            f"{json.dumps(s.text_align)}, "
-            f"{json.dumps(s.para_style)}, "
-            f"{'true' if s.two_column else 'false'});"
+            f"{json.dumps(s.text_align)});"
         )
 
     def on_font_change(self, e) -> None:
@@ -732,7 +735,7 @@ class PanelsMixin:
         def _strip(v) -> str:
             return (v or "").strip()
 
-        with ui.button(icon="tune").props("flat round dense size=sm").tooltip("Settings"):
+        with ui.button(icon="tune", on_click=self._refresh_book_profile_panel).props("flat round dense size=sm").tooltip("Settings"):
             with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu settings-menu"):
                 with ui.column().classes("w-full gap-2"):
                     ui.label("LLM API & Translation").classes("aa-section-label m-0")
@@ -774,7 +777,7 @@ class PanelsMixin:
                         value=self.state.smart_hybrid,
                         on_change=_bind_setting("smart_hybrid", bool),
                     ).props("dense size=xs color=primary").classes("text-xs opacity-85").tooltip(
-                        "Direct zero-LLM Markdown on clean prose/code pages; Vision on figures, tables, callouts & math"
+                        "Direct zero-LLM Markdown on prose, code, figures & callouts; table-only Vision on tables; full Vision on scans/math"
                     )
 
                     ui.separator().classes("my-1 opacity-20")
@@ -813,6 +816,19 @@ class PanelsMixin:
                             "flat dense no-caps size=sm"
                         ).classes("control-pill px-2 text-xs")
 
+                    with ui.column().classes("w-full gap-1.5") as self.book_profile_section:
+                        ui.separator().classes("my-1 opacity-20")
+                        with ui.row().classes("w-full items-center justify-between no-wrap"):
+                            ui.label("PDF Book Profile").classes("aa-section-label m-0")
+                            ui.button(
+                                "Rebuild",
+                                icon="refresh",
+                                on_click=self._rebuild_book_profile_and_reparse,
+                            ).props("flat dense no-caps size=xs").classes("control-pill px-2 text-xs")
+                        self.book_profile_summary = ui.label("").classes("text-xs opacity-75 leading-snug")
+                        self.book_profile_icons_box = ui.column().classes("w-full gap-1")
+                    self.book_profile_section.set_visibility(False)
+
                     with ui.column().classes("w-full gap-1.5") as self.export_book_section:
                         ui.separator().classes("my-1 opacity-20")
                         ui.label("Export Book").classes("aa-section-label m-0")
@@ -834,8 +850,94 @@ class PanelsMixin:
                         "flat dense no-caps size=sm"
                     ).classes("w-full control-pill text-xs")
 
+    def _refresh_book_profile_panel(self) -> None:
+        """Populate the compact PDF Book Profile summary and learned-icon role overrides in Settings."""
+        book = self.state.book
+        is_pdf = bool(not self.in_library and book.book_id and book.source_format == "pdf" and has_pdf_source(book))
+        self.book_profile_section.set_visibility(is_pdf)
+        if not is_pdf:
+            return
+        prof = load_book_profile(book.book_id)
+        if prof is None:
+            self.book_profile_summary.set_text("Profile builds automatically on first page parse.")
+            self.book_profile_icons_box.clear()
+            return
+        parts = [f"Body {prof.body_size:.1f}pt"]
+        hdr_f = max(prof.even_margins.top_cutoff_frac, prof.odd_margins.top_cutoff_frac)
+        ftr_f = min(prof.even_margins.bottom_cutoff_frac, prof.odd_margins.bottom_cutoff_frac)
+        if hdr_f > 0.0:
+            parts.append(f"Header top {round(hdr_f * 100)}%")
+        if ftr_f < 1.0:
+            parts.append(f"Footer bottom {round((1.0 - ftr_f) * 100)}%")
+        if prof.primary_code_langs:
+            parts.append("Code: " + ", ".join(prof.primary_code_langs))
+        self.book_profile_summary.set_text(" · ".join(parts))
+
+        self.book_profile_icons_box.clear()
+        with self.book_profile_icons_box:
+            if not prof.icons:
+                ui.label("No recurring margin icons detected.").classes("text-xs opacity-55")
+            else:
+                for ic in prof.icons[:8]:
+                    with ui.row().classes("w-full items-center justify-between gap-2 no-wrap"):
+                        if ic.thumb_b64:
+                            ui.html(
+                                f'<img src="data:image/png;base64,{ic.thumb_b64}" '
+                                'style="width:24px;height:24px;object-fit:contain;background:#fff;border-radius:4px;padding:1px;" />',
+                                sanitize=False,
+                            )
+                        ui.label(f"{ic.source} ({ic.occurrences}×)").classes("text-xs opacity-75 flex-1 truncate")
+
+                        def _on_role(e, _icon_id: str = ic.icon_id) -> None:
+                            new_role = str(e.value or "Note")
+                            if override_icon_role(book.book_id, _icon_id, new_role) is not None:
+                                ui.notify(f"Icon updated to {new_role}. Re-parsing page…", type="positive")
+                                asyncio.create_task(self._reparse_current_smart())
+
+                        ui.select(
+                            ["Note", "Tip", "Warning", "Ignore"],
+                            value=ic.role,
+                            on_change=_on_role,
+                        ).props("dense borderless options-dense").classes("text-xs w-24")
+
+    async def _reparse_current_smart(self) -> None:
+        """Re-parse the current PDF page using the BookProfile + smart hybrid layout engine."""
+        if self.in_library or self.state.book.source_format != "pdf":
+            return
+        idx = self.state.chapter_idx
+        if not (0 <= idx < len(self.state.book.chapters)):
+            return
+        if idx in self.active_workers and not self.active_workers[idx].done():
+            return
+        book = self.state.book
+        self.force_vision_pages.discard(idx)
+        prev_chapter = book.chapters[idx]
+        prev_chapter.is_parsed = False
+        await self.render_chapter(idx, preserve_scroll_dom=True)
+        self._refresh_book_profile_panel()
+
+    async def _rebuild_book_profile_and_reparse(self) -> None:
+        """Re-scan the current PDF's layout profile from scratch and re-parse the current page."""
+        book = self.state.book
+        if self.in_library or not book.book_id or book.source_format != "pdf" or not has_pdf_source(book):
+            return
+        invalidate_book_profile(book.book_id)
+
+        def _rebuild() -> None:
+            with pdf_doc_lock:
+                doc = get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
+                if doc is not None:
+                    toc_titles = [t for _lv, t, _p in book.toc[:60]] if book.toc else []
+                    build_book_profile(doc, book.book_id, title=book.title, toc_titles=toc_titles)
+
+        await asyncio.to_thread(_rebuild)
+        self._refresh_book_profile_panel()
+        await self._reparse_current_smart()
+        ui.notify("Rebuilt PDF Book Profile and re-parsed current page.", type="positive")
+
     def _build_pdf_preview_card(self) -> None:
-        with ui.column().classes("pdf-preview-card gap-0") as self.pdf_preview_card:
+        vw = self.state.pdf_preview_width_vw
+        with ui.column().classes("pdf-preview-card gap-0").style(f"flex-basis: {vw}vw; width: {vw}vw;") as self.pdf_preview_card:
             ui.element("div").classes("pdf-resizer").props('title="Drag to resize (double-click to reset)"')
             with ui.row().classes("pdf-preview-header w-full items-center justify-between no-wrap gap-2"):
                 self.pdf_preview_title = ui.label("Original PDF").classes("pdf-preview-title truncate")

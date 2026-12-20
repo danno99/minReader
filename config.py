@@ -212,11 +212,17 @@ def apply_saved_settings(state: ReaderState) -> None:
             continue
         if key == "target_language" and val not in LANGUAGE_OPTIONS:
             continue
+        if key == "text_align" and val not in ("left", "justify"):
+            continue
+        if key == "para_style" and val not in ("spaced", "indented"):
+            continue
         try:
             if key == "font_size":
                 val = max(14, min(30, int(val)))
             elif key == "line_height":
                 val = max(1.3, min(2.4, float(val)))
+            elif key == "two_column":
+                val = bool(val)
             elif key == "sidebar_width":
                 val = max(200, min(900, int(val)))
             elif key == "pdf_preview_width_vw":

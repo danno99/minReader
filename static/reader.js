@@ -698,18 +698,13 @@
       document.documentElement.setAttribute('data-theme', theme);
     },
 
-    applyTypography(fontCss, fontSizePx, maxWidth, lineHeight, textAlign, paraStyle, twoColumn) {
+    applyTypography(fontCss, fontSizePx, maxWidth, lineHeight, textAlign) {
       const root = document.documentElement.style;
       root.setProperty('--reader-font-family', fontCss);
       root.setProperty('--reader-font-size', fontSizePx + 'px');
       if (maxWidth) root.setProperty('--reader-max-width', maxWidth);
       if (lineHeight) root.setProperty('--reader-line-height', String(lineHeight));
       if (textAlign) root.setProperty('--reader-text-align', textAlign);
-      const canvas = getCanvas();
-      if (canvas) {
-        canvas.classList.toggle('para-indented', paraStyle === 'indented');
-        canvas.classList.toggle('two-column', Boolean(twoColumn));
-      }
     },
 
     setInLibrary(inLib) {
@@ -1339,22 +1334,10 @@
   }
 
   // --- Cross-Page Continuation Stitching (Code Blocks, Callouts & Mid-Sentence Prose in Continuous PDF Mode) ---
-  const LANG_CANON = {
-    py: 'python', python3: 'python',
-    js: 'javascript', jsx: 'javascript',
-    ts: 'typescript', tsx: 'typescript',
-    sh: 'bash', shell: 'bash', zsh: 'bash',
-    yml: 'yaml', rb: 'ruby', rs: 'rust',
-  };
   const CALLOUT_CLASSES = ['callout-note', 'callout-tip', 'callout-warning', 'callout-exercise'];
   const CALLOUT_START_RE = /^(?:note|tip|pro\s+tip|hint|warning|caution|important|info|danger|try\s+it|exercise|summary|key\s+takeaway)\b/i;
   const SENT_END_RE = /[.!?:\u2026]["”’')\]]*$/;
   const LIST_START_RE = /^(?:(?:\([a-z0-9]+\)|[a-z0-9]+[.)])\s|[•▪▸◦‣\-*]\s)/i;
-
-  function canonicalLang(lang) {
-    const lo = (lang || '').toLowerCase().trim();
-    return LANG_CANON[lo] || lo;
-  }
 
   function shiftCodeLines(raw, spaces) {
     if (!spaces) return raw;
@@ -1489,7 +1472,6 @@
   function unwrapCodePre(el, allowTitledWrap) {
     if (!el) return null;
     if (el.tagName === 'PRE') return el;
-    if (el.classList.contains('codehilite')) return el.querySelector(':scope > pre');
     if (allowTitledWrap && el.classList.contains('code-block-wrap')) return el.querySelector('pre');
     return null;
   }
@@ -1578,7 +1560,7 @@
       const lastA = edgesA.lastEl;
       const firstB = edgesB.firstEl;
 
-      // Case A: Split code block (<pre> or .codehilite > <pre> -> bare/codehilite <pre> without a new listing title)
+      // Case A: Split code block (<pre> -> bare <pre> without a new listing title)
       if (lastPreA && firstPreB) {
         if (touchedPres.has(lastPreA) && !stitchedPres.has(lastPreA)) {
           const origLangA = lastPreA.dataset.origLang !== undefined ? lastPreA.dataset.origLang : (lastPreA.getAttribute('data-lang') || '');
@@ -1586,10 +1568,13 @@
         }
         const langA = lastPreA.getAttribute('data-lang') || '';
         const origLangB = firstPreB.dataset.origLang !== undefined ? firstPreB.dataset.origLang : (firstPreB.getAttribute('data-lang') || '');
-        const cA = canonicalLang(langA);
-        const cB = canonicalLang(origLangB);
+        const cA = langA.toLowerCase().trim();
+        const cB = origLangB.toLowerCase().trim();
         if (!cA || !cB || cA === cB) {
           const effLang = langA || origLangB;
+          if (!langA && effLang) {
+            applyCodeContinuationState(lastPreA, effLang, 0);
+          }
           const codeElA = lastPreA.querySelector('code');
           const codeElB = firstPreB.querySelector('code');
           const prevAccum = chainCodeByEl.get(lastPreA) || (codeElA ? (codeElA.textContent || '') : '');

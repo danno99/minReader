@@ -44,6 +44,7 @@ _PARSE_SOURCE_LABELS: dict[str, tuple[str, str]] = {
     "index": ("Direct Index", "Parsed deterministically from PDF index"),
     "blank": ("Blank", "Blank PDF page"),
     "epub": ("EPUB", "Native EPUB HTML"),
+    "hybrid-table": ("Hybrid", "Direct PDF text/figures/callouts + Vision table extraction"),
     "vision": ("Vision", "Parsed by Vision LLM"),
     "llm-text": ("LLM Text", "Formatted/translated by Text LLM"),
     "vision-toc": ("Vision TOC", "Parsed by Vision LLM (TOC)"),
@@ -61,7 +62,7 @@ def format_parse_source_badge(parse_source: str) -> str:
     model = model.strip()
     if len(model) > 28:
         model = model[:27] + "…"
-    is_llm = kind_l.startswith(("vision", "llm"))
+    is_llm = kind_l.startswith(("vision", "llm", "hybrid"))
     label, tip = _PARSE_SOURCE_LABELS.get(kind_l, (kind.upper(), f"Parsed by {raw}"))
     if model:
         label = f"{label} · {model}"

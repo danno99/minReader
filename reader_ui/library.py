@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+from pathlib import Path
 
 from nicegui import ui
 
@@ -380,12 +381,10 @@ class LibraryMixin:
         my_gen = self.book_generation
         self._cancel_all_work()
         try:
-            if hasattr(e, "file"):
-                filename = e.file.name
-                data = await e.file.read()
-            else:
-                filename = e.name
-                data = e.content.read()
+            filename = e.file.name
+            self.header_spinner.set_visibility(True)
+            self.book_title_label.set_text(f"Opening {Path(filename).stem}…")
+            data = await e.file.read()
 
             book, from_cache = await asyncio.to_thread(
                 parse_book_bytes,
@@ -406,3 +405,9 @@ class LibraryMixin:
                 return
             logger.exception("Upload parse failed")
             ui.notify(f"Could not open file: {exc}", type="negative")
+        finally:
+            if my_gen == self.book_generation:
+                if self.inflight_llm_count == 0:
+                    self.header_spinner.set_visibility(False)
+                if self.in_library:
+                    self.book_title_label.set_text("Library")

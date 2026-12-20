@@ -324,16 +324,13 @@ class AnnotationsMixin:
         self._bookmarked_chapters = {int(b.get("chapter_idx", -1)) for b in self.book_annotations["bookmarks"]}
 
     def _is_bookmarked(self, ch_idx: int) -> bool:
-        bms_set = getattr(self, "_bookmarked_chapters", None)
-        if bms_set is not None:
-            return ch_idx in bms_set
-        return any(int(b.get("chapter_idx", -1)) == ch_idx for b in self.book_annotations["bookmarks"])
+        return ch_idx in self._bookmarked_chapters
 
     def _update_bookmark_btn(self) -> None:
         if self.in_library or not self.state.book.book_id:
             return
         active = self._is_bookmarked(self.state.chapter_idx)
-        if active == getattr(self, "_last_bookmark_active", None):
+        if active == self._last_bookmark_active:
             return
         self._last_bookmark_active = active
         try:
@@ -359,7 +356,7 @@ class AnnotationsMixin:
         else:
             self.search_results_container.set_visibility(False)
             self.chapter_list_container.set_visibility(False)
-            if getattr(self, "_notes_panel_dirty", False):
+            if self._notes_panel_dirty:
                 self._refresh_notes_panel(force=True)
 
     def _save_and_refresh_notes(self, *, highlights_changed: bool = True) -> None:
@@ -485,7 +482,7 @@ class AnnotationsMixin:
     def _refresh_notes_panel(self, *, force: bool = False) -> None:
         total_notes = len(self.book_annotations["bookmarks"]) + len(self.book_annotations["highlights"])
         self.notes_tab_btn.set_text(f"Notes ({total_notes})" if total_notes else "Notes")
-        if not force and getattr(self, "sidebar_tab", "contents") != "notes":
+        if not force and self.sidebar_tab != "notes":
             self._notes_panel_dirty = True
             return
         self._notes_panel_dirty = False

@@ -179,6 +179,7 @@ async def post_vision_completion_async(
     llm_model: str = DEFAULT_LLM_MODEL,
     llm_api_key: str = DEFAULT_LLM_API_KEY,
     temperature: float = 0.1,
+    max_tokens: int = 4096,
     frequency_penalty: float | None = None,
 ) -> str:
     """Send a base64 JPEG page image with system/user prompts to an OpenAI-compatible vision API."""
@@ -195,7 +196,7 @@ async def post_vision_completion_async(
             },
         ],
         "temperature": temperature,
-        "max_tokens": 4096,
+        "max_tokens": max_tokens,
     }
     if frequency_penalty is not None:
         payload["frequency_penalty"] = frequency_penalty
@@ -212,6 +213,7 @@ async def llm_parse_page_async(
     llm_api_key: str = DEFAULT_LLM_API_KEY,
     *,
     has_callout: bool = False,
+    admonition_labels: list[str] | None = None,
 ) -> str:
     """Send a rendered PDF page image to an OpenAI-compatible multimodal LLM and return Markdown."""
     translate_clause = (
@@ -226,9 +228,9 @@ async def llm_parse_page_async(
         "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections, `####` for minor bold/italic subheadings like `On Windows`) for every heading—never leave headings as plain or italic paragraphs.\n"
         "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), bullet/numbered lists, and tables.\n"
         "- Wrap ANY visually distinct shaded, tinted, colored-background, or bordered sidebar/callout/exercise box (such as NOTE, TIP, WARNING, TRY IT YOURSELF, or titled topic boxes) in a single Markdown `>` blockquote—prefix its heading, every paragraph/list item, and every blank line inside the box with `>`. Never render a shaded/colored box as plain unquoted text.\n"
-        "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks (with language name when obvious, e.g. ```python).\n"
+        "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks with an accurate language tag (e.g. ```yaml, ```bash, ```python, ```json, ```dockerfile, ```javascript).\n"
         "- Use LaTeX math ($...$ inline, $$...$$ display) for mathematical equations and formulas.\n"
-        "- Omit running page headers, footers (such as section names or roman/arabic page numbers in the top/bottom margin), and standalone page numbers.\n"
+        "- Omit running page headers, footers (such as `68 | Chapter 5: Runners`, `Chapter 5 | 69`, section titles, or roman/arabic page numbers in the top/bottom margin), and standalone page numbers.\n"
         f"- {translate_clause}\n"
         "- If the page is blank, output an empty string.\n"
         "- Output ONLY the raw Markdown—no commentary, and do NOT wrap the whole page in a ```markdown fence."
@@ -249,8 +251,8 @@ async def llm_parse_page_async(
             "Do NOT place [[FIGURE_k]] at a different diagram's position. If the page ALSO contains an additional "
             "visual diagram, chart, or illustration NOT covered by those Image position hints, output a standalone line "
             "[[FIGURE_BOX: ymin, xmin, ymax, xmax]] (integers 0–1000 tightly enclosing that graphic and its labels, "
-            "excluding its caption) at its spot. Do NOT use FIGURE_BOX for text tables, code blocks, equations, or "
-            "shaded text callout boxes, and do not transcribe text inside screenshots."
+            "excluding its caption) at its spot. Do NOT use FIGURE_BOX for text paragraphs, headings, terminal/command "
+            "listings, code blocks, tables, equations, or shaded text callout boxes, and do not transcribe text inside screenshots."
         )
     else:
         user_text = (
@@ -259,7 +261,17 @@ async def llm_parse_page_async(
             "(integers 0–1000: top, left, bottom, right edges of the graphic in this image, tightly enclosing "
             "the graphic and its diagram labels, excluding its caption) at the exact spot where it appears, "
             "followed by its caption; do not transcribe diagram labels into prose or ASCII art. "
-            "Do NOT use FIGURE_BOX for text tables, code blocks, equations, or shaded text callout boxes."
+            "Do NOT use FIGURE_BOX for text paragraphs, headings, terminal/command listings, code blocks, "
+            "tables, equations, or shaded text callout boxes."
+        )
+    if admonition_labels:
+        desc = "; ".join(admonition_labels)
+        user_text += (
+            f" Note: Per this book's conventions, this page has left-margin icon callout(s): {desc}. "
+            "Format each callout IN PLACE at its exact reading-order position as a single Markdown `>` blockquote "
+            "starting with `> **Label**` (or `> **Label: Title**` if it has a bold title), followed by `>` and its "
+            "indented body text. NEVER output a callout's text twice (do NOT emit it as a plain heading/paragraph AND "
+            "again as a blockquote), and do NOT emit FIGURE_BOX for those small margin icons."
         )
     if has_callout:
         user_text += (
@@ -349,6 +361,89 @@ async def llm_parse_structured_page_async(
     )
 
 
+async def llm_parse_table_region_async(
+    table_jpg: bytes,
+    llm_url: str = DEFAULT_LLM_URL,
+    target_language: str = DEFAULT_LANGUAGE,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+) -> str:
+    """Convert a cropped PDF table image into clean GitHub-Flavored Markdown table(s) only."""
+    translate_clause = (
+        "Keep all text in its original language."
+        if is_original_language(target_language)
+        else f"Translate prose cells naturally into {target_language} (keep identifiers and code verbatim)."
+    )
+    system_prompt = (
+        "You convert a cropped document table image into clean GitHub-Flavored Markdown.\n"
+        "- If a table title/caption (e.g. `Table 5-1. ...`) appears above or below the table, include it on its own line.\n"
+        "- Output a faithful Markdown pipe table (`| col1 | col2 |` with `| --- | --- |` separator) preserving inline `code`, **bold**, and *italic*.\n"
+        "- Merge wrapped multi-line cells onto a single cell line.\n"
+        f"- {translate_clause}\n"
+        "- Output ONLY the table (and its caption if shown)—no commentary and no surrounding ```markdown fence."
+    )
+    return await post_vision_completion_async(
+        table_jpg,
+        system_prompt,
+        "Convert this cropped table into clean Markdown.",
+        llm_url=llm_url,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        temperature=0.05,
+        max_tokens=2048,
+    )
+
+
+async def llm_classify_conventions_page_async(
+    page_jpg: bytes,
+    icon_descriptions: list[str],
+    llm_url: str = DEFAULT_LLM_URL,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+) -> dict[int, str]:
+    """One-shot Vision classifier for a book's 'Conventions Used in This Book' page mapping icon index -> role."""
+    if not icon_descriptions:
+        return {}
+    system_prompt = (
+        "You read a book's 'Conventions Used in This Book' page to identify what each small left-margin icon means.\n"
+        "- For each numbered icon, output ONE line: `<index>|<role>` where `<role>` is strictly one of: "
+        "`Note`, `Tip`, `Warning`, `Ignore`.\n"
+        "- Map general notes/info/important to `Note`, tips/hints/suggestions to `Tip`, warnings/cautions/pitfalls to `Warning`, "
+        "and unrelated/decorative graphics to `Ignore`.\n"
+        "- Output ONLY those `<index>|<role>` lines, nothing else."
+    )
+    user_text = "Identify the meaning of each icon shown on this Conventions page:\n" + "\n".join(icon_descriptions)
+    raw = await post_vision_completion_async(
+        page_jpg,
+        system_prompt,
+        user_text,
+        llm_url=llm_url,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        temperature=0.0,
+        max_tokens=256,
+    )
+    out: dict[int, str] = {}
+    valid = {"note": "Note", "tip": "Tip", "warning": "Warning", "caution": "Warning", "ignore": "Ignore"}
+    for ln in (raw or "").splitlines():
+        parts = [p.strip() for p in ln.split("|")]
+        if len(parts) < 2:
+            continue
+        try:
+            idx = int(re.sub(r"[^\d]", "", parts[0]))
+        except ValueError:
+            continue
+        role = valid.get(parts[1].lower())
+        if role:
+            out[idx] = role
+    return out
+
+
+class _PlainMarkdown(markdown2.Markdown):
+    def _get_pygments_lexer(self, lexer_name: str):
+        return None
+
+
 async def _complete_markdown_chat(
     messages: list[dict[str, str]],
     *,
@@ -368,10 +463,9 @@ async def _complete_markdown_chat(
         error_prefix=error_prefix,
     )
     history = [*messages, {"role": "assistant", "content": raw_md}]
-    rendered = markdown2.markdown(
-        raw_md,
+    rendered = _PlainMarkdown(
         extras=["fenced-code-blocks", "tables", "strike", "task_list", "cuddled-lists", "code-friendly"],
-    )
+    ).convert(raw_md)
     return rendered, raw_md, history
 
 

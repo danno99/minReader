@@ -22,7 +22,7 @@ RUN uv pip install --system --no-cache -r pyproject.toml \
     --extra-index-url https://download.pytorch.org/whl/cpu \
     --index-strategy unsafe-best-match
 
-COPY config.py exporter.py hardcover.py llm.py main.py models.py parser.py routes.py storage.py structured_pages.py tts.py ./
+COPY config.py exporter.py hardcover.py llm.py main.py models.py parser.py pdf_code.py pdf_layout.py pdf_profile.py routes.py storage.py structured_pages.py tts.py ./
 COPY reader_ui ./reader_ui
 COPY static ./static
 

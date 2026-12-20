@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import uuid
@@ -108,38 +107,26 @@ class MediaItem:
         sub = self.mime_type.split("/")[-1].lower()
         return {"jpeg": "jpg", "svg+xml": "svg"}.get(sub, sub or "png")
 
-    def to_dict(self, media_dir: Path | None = None) -> dict[str, Any]:
-        if media_dir is not None:
-            file_name = f"{self.media_id}.{self.extension}"
-            dest = media_dir / file_name
-            if self.disk_path != dest:
-                if not dest.exists():
-                    atomic_write_bytes(dest, self.data)
-                self.disk_path = dest
-                self._data = b""
-            return {
-                "media_id": self.media_id,
-                "mime_type": self.mime_type,
-                "file_name": file_name,
-            }
+    def to_dict(self, media_dir: Path) -> dict[str, Any]:
+        file_name = f"{self.media_id}.{self.extension}"
+        dest = media_dir / file_name
+        if self.disk_path != dest:
+            if not dest.exists():
+                atomic_write_bytes(dest, self.data)
+            self.disk_path = dest
+            self._data = b""
         return {
             "media_id": self.media_id,
             "mime_type": self.mime_type,
-            "data_b64": base64.b64encode(self.data).decode("ascii"),
+            "file_name": file_name,
         }
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any], media_dir: Path | None = None) -> MediaItem:
-        if "file_name" in d and media_dir is not None:
-            return cls(
-                media_id=str(d["media_id"]),
-                mime_type=str(d["mime_type"]),
-                disk_path=media_dir / str(d["file_name"]),
-            )
+    def from_dict(cls, d: dict[str, Any], media_dir: Path) -> MediaItem:
         return cls(
             media_id=str(d["media_id"]),
             mime_type=str(d["mime_type"]),
-            data=base64.b64decode(d["data_b64"]) if "data_b64" in d else b"",
+            disk_path=media_dir / str(d["file_name"]),
         )
 
 
@@ -241,20 +228,20 @@ class Book:
             pdf_bytes=pdf_bytes,
         )
 
-    def to_dict(self, media_dir: Path | None = None) -> dict[str, Any]:
+    def to_dict(self, media_dir: Path) -> dict[str, Any]:
         d: dict[str, Any] = {
             "book_id": self.book_id,
             "title": self.title,
             "source_format": self.source_format,
             "chapters": [c.to_dict() for c in self.chapters],
-            "media": {k: v.to_dict(media_dir=media_dir) for k, v in self.media.items()},
+            "media": {k: v.to_dict(media_dir) for k, v in self.media.items()},
         }
         if self.toc:
             d["toc"] = [[lvl, title, page_idx] for lvl, title, page_idx in self.toc]
         return d
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any], media_dir: Path | None = None) -> Book:
+    def from_dict(cls, d: dict[str, Any], media_dir: Path) -> Book:
         raw_toc = d.get("toc") or []
         toc = [
             (int(item[0]), str(item[1]), int(item[2]))
@@ -267,7 +254,7 @@ class Book:
             source_format=str(d["source_format"]),
             chapters=[Chapter.from_dict(c) for c in d.get("chapters", [])],
             media={
-                k: MediaItem.from_dict(v, media_dir=media_dir)
+                k: MediaItem.from_dict(v, media_dir)
                 for k, v in d.get("media", {}).items()
             },
             toc=toc,

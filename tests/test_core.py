@@ -14,8 +14,13 @@ from ebooklib import epub
 
 import config
 import exporter
+import hardcover
 import llm
+import models
 import parser as reader_parser
+import pdf_code
+import pdf_layout
+import pdf_profile
 import storage
 import structured_pages
 from models import Book, Chapter, MediaItem, Sentence
@@ -25,6 +30,24 @@ from tts import _SPACED_DASH_RE, _prepare_spoken_text
 
 
 class TestCore(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        books_dir = root / "books"
+        for target, attr, value in (
+            (models, "CACHE_BOOKS_DIR", books_dir),
+            (storage, "CACHE_BOOKS_DIR", books_dir),
+            (hardcover, "CACHE_BOOKS_DIR", books_dir),
+            (config, "SETTINGS_PATH", root / "settings.json"),
+        ):
+            patcher = patch.object(target, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        pdf_profile._profile_cache.clear()
+        self.addCleanup(pdf_profile._profile_cache.clear)
+
     def test_book_serialization_roundtrip_excludes_pdf_bytes(self) -> None:
         media = MediaItem(
             media_id="abc-img0",
@@ -49,17 +72,21 @@ class TestCore(unittest.TestCase):
             pdf_bytes=b"%PDF-1.7 raw bytes",
         )
 
-        serialized = book.to_dict()
-        self.assertNotIn("pdf_bytes", serialized)
-        self.assertEqual(serialized["chapters"][0]["sentences"], ["Hello world"])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_dir = pathlib.Path(tmpdir) / "media"
+            serialized = book.to_dict(media_dir)
+            self.assertNotIn("pdf_bytes", serialized)
+            self.assertNotIn("data_b64", serialized["media"]["abc-img0"])
+            self.assertEqual(serialized["media"]["abc-img0"]["file_name"], "abc-img0.png")
+            self.assertEqual(serialized["chapters"][0]["sentences"], ["Hello world"])
 
-        restored = Book.from_dict(serialized)
-        self.assertEqual(restored.book_id, "deadbeef")
-        self.assertIsNone(restored.pdf_bytes)
-        self.assertEqual(restored.chapters[0].group_title, "Chapter 1")
-        self.assertEqual(restored.chapters[0].word_count, 2)
-        self.assertEqual(restored.chapters[0].find_sentence_for_word(1), 0)
-        self.assertEqual(restored.media["abc-img0"].data, b"\x89PNG\r\n\x1a\nfake")
+            restored = Book.from_dict(serialized, media_dir)
+            self.assertEqual(restored.book_id, "deadbeef")
+            self.assertIsNone(restored.pdf_bytes)
+            self.assertEqual(restored.chapters[0].group_title, "Chapter 1")
+            self.assertEqual(restored.chapters[0].word_count, 2)
+            self.assertEqual(restored.chapters[0].find_sentence_for_word(1), 0)
+            self.assertEqual(restored.media["abc-img0"].data, b"\x89PNG\r\n\x1a\nfake")
 
     def test_pdf_toc_chapter_grouping(self) -> None:
         doc = pymupdf.open()
@@ -356,6 +383,99 @@ class TestCore(unittest.TestCase):
                 self.assertNotIn(">ii<", ch.rendered_html)
                 storage.delete_cached_book(book.book_id)
 
+    def test_toc_correlates_reset_appendix_pages_with_outline_and_page_labels(self) -> None:
+        """Printed TOC appendices whose page numbers reset to 1 must correlate with the PDF outline and /PageLabels."""
+        doc = pymupdf.open()
+        # 50 pages: front (0..3), main book 1..20 (4..23), Appendix A A-1..A-10 (24..33), Appendix B B-1..B-10 (34..43), Credits (44), Index (45..49)
+        for _ in range(50):
+            doc.new_page(width=540, height=720)
+        doc.set_page_labels([
+            {"startpage": 0, "prefix": "", "style": "r", "firstpagenum": 1},
+            {"startpage": 4, "prefix": "", "style": "D", "firstpagenum": 1},
+            {"startpage": 24, "prefix": "A-", "style": "D", "firstpagenum": 1},
+            {"startpage": 34, "prefix": "B-", "style": "D", "firstpagenum": 1},
+            {"startpage": 44, "prefix": "", "style": "D", "firstpagenum": 963},
+        ])
+        doc.set_toc([
+            [1, "PART ONE OVERVIEW", 5],
+            [2, "Chapter 1 Introduction", 5],
+            [1, "PART TEN APPENDICES", 25],
+            [2, "Appendix A Influential Operating Systems", 25],
+            [3, "A.1 Feature Migration", 25],
+            [3, "A.11 CP/M and MS/DOS", 30],
+            [3, "A.12 Macintosh Operating System and Windows", 31],
+            [3, "Further Reading", 33],
+            [2, "Appendix B Windows", 35],
+            [3, "B.1 History", 35],
+            [1, "Credits", 45],
+            [1, "Index", 47],
+        ])
+
+        p = doc[2]
+        p.insert_text((85, 65), "PART TEN APPENDICES", fontsize=14.0, fontname="hebo")
+        p.insert_text((85, 92), "Chapter A  Influential Operating Systems", fontsize=12.0, fontname="hebo")
+        # Two columns under Chapter A with 9pt em-quad gap before printed page numbers
+        for y, code, title, pg in (
+            (110, "A.1", "Feature Migration", "1"),
+            (122, "A.2", "Early Systems", "2"),
+            (134, "A.3", "Atlas", "4"),
+            (146, "A.4", "CTSS", "5"),
+        ):
+            p.insert_text((85, y), code, fontsize=9.0, fontname="helv")
+            p.insert_text((104, y), title, fontsize=9.0, fontname="helv")
+            p.insert_text((195, y), pg, fontsize=9.0, fontname="helv")
+        p.insert_text((265, 110), "A.11", fontsize=9.0, fontname="helv")
+        p.insert_text((290, 110), "CP/M and MS/DOS", fontsize=9.0, fontname="helv")
+        p.insert_text((380, 110), "7", fontsize=9.0, fontname="helv")
+        p.insert_text((265, 122), "A.12", fontsize=9.0, fontname="helv")
+        p.insert_text((290, 122), "Macintosh Operating System and", fontsize=9.0, fontname="helv")
+        p.insert_text((290, 134), "Windows", fontsize=9.0, fontname="helv")
+        p.insert_text((336, 134), "8", fontsize=9.0, fontname="helv")
+        p.insert_text((290, 146), "Further Reading", fontsize=9.0, fontname="helv")
+        p.insert_text((366, 146), "10", fontsize=9.0, fontname="helv")
+        # Chapter B + Further Reading (not in outline -> must resolve via B-10 /PageLabel, never Appendix A!)
+        p.insert_text((85, 180), "Chapter B  Windows 7", fontsize=12.0, fontname="hebo")
+        for y, code, title, pg in (
+            (198, "B.1", "History", "1"),
+            (210, "B.2", "Design Principles", "3"),
+        ):
+            p.insert_text((85, y), code, fontsize=9.0, fontname="helv")
+            p.insert_text((104, y), title, fontsize=9.0, fontname="helv")
+            p.insert_text((195, y), pg, fontsize=9.0, fontname="helv")
+        p.insert_text((265, 198), "B.3", fontsize=9.0, fontname="helv")
+        p.insert_text((290, 198), "Summary", fontsize=9.0, fontname="helv")
+        p.insert_text((344, 198), "8", fontsize=9.0, fontname="helv")
+        p.insert_text((290, 210), "Further Reading", fontsize=9.0, fontname="helv")
+        p.insert_text((366, 210), "10", fontsize=9.0, fontname="helv")
+        # Credits + Index at bottom (must come AFTER B's right column and resolve to 45 and 47!)
+        p.insert_text((85, 250), "Credits", fontsize=12.0, fontname="hebo")
+        p.insert_text((138, 250), "963", fontsize=12.0, fontname="hebo")
+        p.insert_text((85, 272), "Index", fontsize=12.0, fontname="hebo")
+        p.insert_text((138, 272), "965", fontsize=12.0, fontname="hebo")
+
+        bid = "osc_appendix_toc_test"
+        structured_pages.evict_page_resolver(bid)
+        _hd, items = structured_pages.extract_toc_from_pdf_page(doc, doc[2], bid)
+        doc.close()
+
+        by_title = [(it.title, (it.pdf_page_idx + 1) if it.pdf_page_idx is not None else None) for it in items]
+        self.assertIn(("PART TEN APPENDICES", 25), by_title)
+        self.assertIn(("Chapter A Influential Operating Systems", 25), by_title)
+        self.assertIn(("A.1 Feature Migration", 25), by_title)
+        self.assertIn(("A.2 Early Systems", 26), by_title)
+        self.assertIn(("A.11 CP/M and MS/DOS", 30), by_title)
+        self.assertIn(("A.12 Macintosh Operating System and Windows", 31), by_title)
+        self.assertIn(("Chapter B Windows 7", 35), by_title)
+        self.assertIn(("B.1 History", 35), by_title)
+        self.assertIn(("Credits", 45), by_title)
+        self.assertIn(("Index", 47), by_title)
+        # B's Further Reading (printed 10) must resolve via B-10 -> PDF page 44, NOT Appendix A's page 33!
+        fr_pages = [pg for t, pg in by_title if t == "Further Reading"]
+        self.assertEqual(fr_pages, [33, 44])
+        # Strict monotonicity across the entire TOC page (Credits & Index stay after B's right column!)
+        resolved_pages = [pg for _t, pg in by_title if pg is not None]
+        self.assertEqual(resolved_pages, sorted(resolved_pages))
+
     def test_structured_index_extraction_two_column_and_jumps(self) -> None:
         doc = pymupdf.open()
         # 2 front pages + 14 body pages with footer page numbers (printed p = pdf_idx - 1) + 1 index page
@@ -475,6 +595,125 @@ class TestCore(unittest.TestCase):
         # "Python 3" must NOT have "3" stripped as a page ref
         self.assertIn("Python 3", by_term)
         self.assertEqual(by_term["Python 3"].refs, [])
+
+        # Bold-entry asymmetric 2-column index: numeric terms, trailing ". See also", wrapped L1/L2 & unclosed paren, adaptive 9pt indents
+        doc_osc = pymupdf.open()
+        for i in range(25):
+            pb = doc_osc.new_page(width=504, height=720)
+            pb.insert_text((72, 120), f"Body {i}")
+            pb.insert_text((250, 690), str(i + 1), fontsize=9, fontname="helv")
+        p_osc = doc_osc.new_page(width=504, height=720)
+        p_osc.insert_text((85, 72), "Index", fontsize=16, fontname="hebo")
+        osc_left = [
+            (96.0, 110, "4-byte pages, 3, 4", True, 9.0),
+            (96.0, 122, "32-byte memory, 3, 4", True, 9.0),
+            (96.0, 134, "50-percent rule, 5", True, 9.0),
+            (96.0, 146, "64-bit computing, 6", True, 9.0),
+            (96.0, 162, "A", True, 10.0),
+            (96.0, 176, "API (application program interface),", True, 9.0),
+            (122.9, 187, "7-9. See also specific types", False, 9.0),
+            (96.0, 199, "IA-32, 10", True, 9.0),
+            (96.0, 211, "NVM devices, see nonvolatile memory", True, 9.0),
+            (122.9, 222, "devices", True, 9.0),
+            (96.0, 234, "operating system(s):", True, 9.0),
+            (104.9, 246, "operations, 11-12", False, 9.0),
+            (113.9, 258, "dual-mode, 12", False, 9.0),
+            (113.9, 270, "multilevel feedback-queue scheduling", False, 9.0),
+            (122.9, 281, "of, 13-14", False, 9.0),
+            (113.9, 293, "and timer, 14", False, 9.0),
+        ]
+        osc_right = [
+            (285.0, 110, "page replacement, 15-16. See also frame", True, 9.0),
+            (311.9, 121, "allocation", True, 9.0),
+            (285.0, 133, "RAID level 1 + 0, 17", True, 9.0),
+            (285.0, 145, "scheduling, 18", True, 9.0),
+            (285.0, 157, "semaphores, 19", True, 9.0),
+            (285.0, 169, "sockets, 20", True, 9.0),
+            (285.0, 181, "threads, 21", True, 9.0),
+            (285.0, 193, "VMCSs (virtual machine control", True, 9.0),
+            (311.9, 204, "structures), 22", True, 9.0),
+        ]
+        for x, y, txt, bold, sz in osc_left + osc_right:
+            p_osc.insert_text((x, y), txt, fontsize=sz, fontname="hebo" if bold else "helv")
+        _h_osc, osc_entries = structured_pages.extract_index_from_pdf_page(doc_osc, p_osc, "osc-idx-adv")
+        ch_osc = structured_pages.render_index_chapter(25, "Page 26", "Index", _h_osc, osc_entries)
+        doc_osc.close()
+        osc_by_term = {e.text: e for e in osc_entries if e.kind == "entry"}
+        # All 4 numeric terms remain separate with clickable refs
+        for t_num in ("4-byte pages", "32-byte memory", "50-percent rule", "64-bit computing", "IA-32", "RAID level 1 + 0"):
+            self.assertIn(t_num, osc_by_term)
+            self.assertTrue(osc_by_term[t_num].refs)
+        # Trailing ". See also ..." preserves clickable page refs AND renders italicized tail
+        api_e = osc_by_term["API (application program interface)"]
+        self.assertEqual([r[0] for r in api_e.refs], ["7–9"])
+        self.assertIn("See also specific types", api_e.see_tail)
+        self.assertIn('class="idx-see">. <em>See also</em> specific types</span>', ch_osc.rendered_html)
+        # Wrapped See/See-also, unclosed paren, and singleton L2 continuation all merge cleanly
+        self.assertIn("NVM devices, see nonvolatile memory devices", osc_by_term)
+        pr_e = osc_by_term["page replacement"]
+        self.assertEqual([r[0] for r in pr_e.refs], ["15–16"])
+        self.assertIn("See also frame allocation", pr_e.see_tail)
+        self.assertIn("VMCSs (virtual machine control structures)", osc_by_term)
+        self.assertEqual(osc_by_term["dual-mode"].level, 2)
+        self.assertIn("multilevel feedback-queue scheduling of", osc_by_term)
+        self.assertEqual(osc_by_term["multilevel feedback-queue scheduling of"].level, 2)
+
+        # 3-column index page must split left -> middle -> right without merging columns
+        doc_3c = pymupdf.open()
+        for i in range(15):
+            pb = doc_3c.new_page(width=612, height=792)
+            pb.insert_text((72, 120), f"Body {i}")
+            pb.insert_text((300, 760), str(i + 1), fontsize=9, fontname="helv")
+        p_3c = doc_3c.new_page(width=612, height=792)
+        p_3c.insert_text((48, 60), "Index", fontsize=16, fontname="hebo")
+        for ci, x_col in enumerate((48, 224, 400)):
+            for ri in range(8):
+                p_3c.insert_text((x_col, 110 + ri * 14), f"col{ci}_term{ri}, {ri + 1}", fontsize=8.5, fontname="helv")
+        self.assertEqual(structured_pages.classify_pdf_page(p_3c, "Index"), "index")
+        _h3, e3 = structured_pages.extract_index_from_pdf_page(doc_3c, p_3c, "three-col-idx")
+        doc_3c.close()
+        terms3 = [e.text for e in e3 if e.kind == "entry"]
+        self.assertEqual(len(terms3), 24)
+        self.assertLess(terms3.index("col0_term7"), terms3.index("col1_term0"))
+        self.assertLess(terms3.index("col1_term7"), terms3.index("col2_term0"))
+
+        # O'Reilly-style TOC & Index running headers/footers with pipe separators and margin rules
+        # (e.g. "x | Table of Contents" at y=86%, "412 | Index" at y=8%, "Index | 413" at y=86%) must be pruned
+        # while preserving genuine TOC entries like "Index .... 375".
+        doc3 = pymupdf.open()
+        ptoc = doc3.new_page(width=612, height=792)
+        ptoc.insert_text((72, 62), "Table of Contents  |  ix", fontsize=8.0, fontname="helv")
+        ptoc.draw_line((72, 70), (540, 70), color=(0.75, 0.75, 0.75))
+        ptoc.insert_text((90, 120), "Creating Custom Transformers for the Importer", fontsize=9.5, fontname="helv")
+        ptoc.insert_text((515, 120), "364", fontsize=9.5, fontname="helv")
+        ptoc.insert_text((90, 136), "Doing the Actual Migration", fontsize=9.5, fontname="helv")
+        ptoc.insert_text((515, 136), "369", fontsize=9.5, fontname="helv")
+        ptoc.insert_text((72, 152), "Conclusion", fontsize=9.5, fontname="helv")
+        ptoc.insert_text((515, 152), "373", fontsize=9.5, fontname="helv")
+        ptoc.insert_text((72, 180), "Index. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 375", fontsize=9.5, fontname="hebo")
+        ptoc.draw_line((72, 668), (540, 668), color=(0.75, 0.75, 0.75))
+        ptoc.insert_text((72, 684), "x  |  Table of Contents", fontsize=8.0, fontname="hebo")
+        _ht, oreilly_toc_items = structured_pages.extract_toc_from_pdf_page(doc3, ptoc, "oreilly-toc")
+        toc_titles = [it.title for it in oreilly_toc_items]
+        self.assertIn("Index", toc_titles)
+        self.assertIn("Conclusion", toc_titles)
+        self.assertFalse(any("Table of Contents" in t for t in toc_titles))
+
+        pidx3 = doc3.new_page(width=612, height=792)
+        pidx3.insert_text((72, 62), "412  |  Index", fontsize=8.0, fontname="helv")
+        pidx3.draw_line((72, 70), (540, 70), color=(0.75, 0.75, 0.75))
+        for ri in range(9):
+            y_r = 120 + ri * 18
+            pidx3.insert_text((72, y_r), f"alpha{ri}, {10 + ri}", fontsize=9.5, fontname="helv")
+            pidx3.insert_text((320, y_r), f"beta{ri}, {40 + ri}", fontsize=9.5, fontname="helv")
+        pidx3.draw_line((72, 668), (540, 668), color=(0.75, 0.75, 0.75))
+        pidx3.insert_text((440, 684), "Index  |  413", fontsize=8.0, fontname="hebo")
+        _hi, oreilly_idx_entries = structured_pages.extract_index_from_pdf_page(doc3, pidx3, "oreilly-idx")
+        doc3.close()
+        idx_terms = [e.text for e in oreilly_idx_entries]
+        self.assertIn("alpha0", idx_terms)
+        self.assertIn("beta5", idx_terms)
+        self.assertFalse(any("Index" in t or "412" in t or "413" in t for t in idx_terms))
 
     def test_prose_page_and_scanned_fallback_parsers(self) -> None:
         doc = pymupdf.open()
@@ -930,10 +1169,8 @@ class TestCore(unittest.TestCase):
         epub_bytes = exporter.export_book_epub(book)
         self.assertTrue(epub_bytes.startswith(b"PK\x03\x04"))
         with tempfile.TemporaryDirectory() as tmpdir:
-            out_path = pathlib.Path(tmpdir) / "exported.epub"
-            out_path.write_bytes(epub_bytes)
             with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir) / "books"):
-                reparsed = reader_parser.parse_epub(out_path)
+                reparsed, _from_cache = reader_parser.parse_book_bytes(epub_bytes, "exported.epub")
         self.assertEqual(reparsed.title, "Exportable Guide")
         self.assertEqual(len(reparsed.chapters), 1)
         self.assertEqual(reparsed.chapters[0].title, "Chapter 1: Intro")
@@ -1012,14 +1249,14 @@ class TestCore(unittest.TestCase):
             p0.insert_text((84, 120 + i * 24), f"Body paragraph line {i + 1} with normal book margins.", fontsize=11)
         spans0 = structured_pages.collect_page_spans(p0)
         drawings0 = [d["rect"] for d in p0.get_drawings() if d.get("rect") is not None]
-        clip0 = reader_parser._compute_content_clip_rect(p0, spans0, extra_rects=drawings0)
+        clip0 = pdf_layout.compute_content_clip_rect(p0, spans0, extra_rects=drawings0)
         self.assertLess(clip0.get_area(), p0.rect.get_area() * 0.55)
         self.assertLessEqual(clip0.x0, 84)
         self.assertLessEqual(clip0.y0, 120)
 
         # Page 1: scanned page (0 text spans) -> must NOT crop
         p1 = doc.new_page(width=612, height=792)
-        clip1 = reader_parser._compute_content_clip_rect(p1, [])
+        clip1 = pdf_layout.compute_content_clip_rect(p1, [])
         self.assertEqual(clip1, p1.rect)
         doc.close()
 
@@ -1082,7 +1319,7 @@ class TestCore(unittest.TestCase):
             fontname="helv",
         )
         p2.insert_text((72, 140), "S w_i x_i", fontsize=11, fontname="symb")
-        self.assertTrue(reader_parser._MATH_CHAR_RE.search("For x ≤ 1 we compute ∑ x_i"))
+        self.assertTrue(pdf_layout._MATH_CHAR_RE.search("For x ≤ 1 we compute ∑ x_i"))
 
         # Page 3: 2-column body text -> must fall back to Vision
         p3 = doc.new_page(width=612, height=792)
@@ -1127,7 +1364,13 @@ class TestCore(unittest.TestCase):
         p6.insert_text((72, 142), "========================================", fontsize=9.5, fontname="cour")
         p6.insert_text((72, 156), "Next: python3 labs/lab1-ollama/simple_ollama_test.py", fontsize=9.5, fontname="cour")
 
-        hybrid0 = reader_parser._extract_hybrid_markdown(doc[0], doc[0].get_drawings())
+        def _direct_md(pg: pymupdf.Page) -> str | None:
+            prof = pdf_profile.BookProfile(book_id="test_direct", page_count=1)
+            td = pdf_profile.get_clean_text_dict(pg)
+            regs = pdf_layout._extract_page_regions(pg, 0, prof, pg.get_drawings(), td, [], [], [], [])
+            return pdf_layout.assemble_regions_markdown(regs) if regs is not None else None
+
+        hybrid0 = _direct_md(doc[0])
         self.assertIsNotNone(hybrid0)
         assert hybrid0 is not None
         self.assertIn("## Writing Clean Functions", hybrid0)
@@ -1137,12 +1380,12 @@ class TestCore(unittest.TestCase):
         self.assertIn("```python\ndef greet(name):\n    return f\"Hello, {name}!\"\n```", hybrid0)
         self.assertNotIn("\n42", hybrid0)
 
-        self.assertIsNone(reader_parser._extract_hybrid_markdown(doc[1], doc[1].get_drawings()))
-        self.assertIsNone(reader_parser._extract_hybrid_markdown(doc[2], doc[2].get_drawings()))
-        self.assertIsNone(reader_parser._extract_hybrid_markdown(doc[3], doc[3].get_drawings()))
-        self.assertIsNone(reader_parser._extract_hybrid_markdown(doc[5], doc[5].get_drawings()))
+        self.assertIsNone(_direct_md(doc[1]))
+        self.assertIsNone(_direct_md(doc[2]))
+        self.assertIsNone(_direct_md(doc[3]))
+        self.assertIsNone(_direct_md(doc[5]))
 
-        hybrid6 = reader_parser._extract_hybrid_markdown(doc[6], doc[6].get_drawings())
+        hybrid6 = _direct_md(doc[6])
         self.assertIsNotNone(hybrid6)
         assert hybrid6 is not None
         ch6_rendered = reader_parser._build_chapter_from_markdown(6, "Page 7", hybrid6, [])
@@ -1168,7 +1411,7 @@ class TestCore(unittest.TestCase):
             fontsize=10.5,
             fontname="helv",
         )
-        hybrid_tc = reader_parser._extract_hybrid_markdown(doc_tc[0], doc_tc[0].get_drawings())
+        hybrid_tc = _direct_md(doc_tc[0])
         doc_tc.close()
         self.assertIsNotNone(hybrid_tc)
         assert hybrid_tc is not None
@@ -1188,7 +1431,7 @@ class TestCore(unittest.TestCase):
         pind.insert_text((90, 181), "what is in the book, with active links you can click.", fontsize=10.5, fontname="helv")
         pind.insert_text((90, 196), "Updates\xa0", fontsize=10.5, fontname="hebo")
         pind.insert_text((140, 196), "Python, like all languages, is constantly evolving.", fontsize=10.5, fontname="helv")
-        hybrid_ind = reader_parser._extract_hybrid_markdown(doc_ind[0], doc_ind[0].get_drawings())
+        hybrid_ind = _direct_md(doc_ind[0])
         doc_ind.close()
         self.assertIsNotNone(hybrid_ind)
         assert hybrid_ind is not None
@@ -1205,7 +1448,7 @@ class TestCore(unittest.TestCase):
         ptop.insert_text((138, 50), " shows you how to work with files and handle errors so your", fontsize=10, fontname="helv")
         ptop.insert_text((72, 63), "programs will not crash unexpectedly when reading user input.", fontsize=10, fontname="helv")
         ptop.insert_text((246, 646), "40", fontsize=9, fontname="helv")
-        hybrid_top = reader_parser._extract_hybrid_markdown(doc_top[0], doc_top[0].get_drawings())
+        hybrid_top = _direct_md(doc_top[0])
         doc_top.close()
         self.assertIsNotNone(hybrid_top)
         assert hybrid_top is not None
@@ -1220,7 +1463,7 @@ class TestCore(unittest.TestCase):
         pbio.insert_text((72, 122), "Benjamin Kaufman", fontsize=10.8, fontname="hebo")
         pbio.insert_text((170, 122), " is a Ph.D. candidate at the University of Wisconsin-Madison in Biomedical Data", fontsize=9.5, fontname="helv")
         pbio.insert_text((72, 135), "Science. His research focuses on machine learning methods for drug discovery.", fontsize=9.5, fontname="helv")
-        hybrid_bio = reader_parser._extract_hybrid_markdown(doc_bio[0], doc_bio[0].get_drawings())
+        hybrid_bio = _direct_md(doc_bio[0])
         doc_bio.close()
         self.assertIsNotNone(hybrid_bio)
         assert hybrid_bio is not None
@@ -1239,7 +1482,7 @@ class TestCore(unittest.TestCase):
         pbg1.insert_text((80, 185), "This box uses a stretched 2x2 tint image instead of a vector rect.", fontsize=10.5, fontname="helv")
         pbg1.insert_text((80, 200), "Second line inside the tinted box.", fontsize=10.5, fontname="helv")
 
-        # Clean prose on full-page warm cream paper + gray monospace code block -> stays direct-text!
+        # Clean prose on full-page warm cream paper + gray monospace code block -> stays direct-regions!
         pbg2 = doc_bg.new_page(width=612, height=792)
         pbg2.draw_rect(pymupdf.Rect(0, 0, 612, 792), fill=(0.98, 0.96, 0.92), color=None)
         for row_i in range(4):
@@ -1248,15 +1491,15 @@ class TestCore(unittest.TestCase):
         pbg2.insert_text((80, 200), "def compute(x):", fontsize=9.5, fontname="cour")
         pbg2.insert_text((96, 215), "return x * 2", fontsize=9.5, fontname="cour")
 
-        self.assertIsNone(reader_parser._extract_hybrid_markdown(doc_bg[0], doc_bg[0].get_drawings()))
-        hybrid_cream = reader_parser._extract_hybrid_markdown(doc_bg[1], doc_bg[1].get_drawings())
+        self.assertIsNone(_direct_md(doc_bg[0]))
+        hybrid_cream = _direct_md(doc_bg[1])
         doc_bg.close()
         self.assertIsNotNone(hybrid_cream)
         assert hybrid_cream is not None
         self.assertIn("```python\ndef compute(x):\n", hybrid_cream)
 
         # Unextracted vector-outlined left-margin numbers (e.g. Practice Exercises 1.1..1.3) -> must fall back to Vision;
-        # tiny 3x3 vector bullet dots alone must stay direct-text!
+        # tiny 3x3 vector bullet dots alone must stay direct-regions!
         doc_ink = pymupdf.open()
         pink1 = doc_ink.new_page(width=612, height=792)
         for row_i in range(3):
@@ -1270,8 +1513,8 @@ class TestCore(unittest.TestCase):
             y_ln = 120 + row_i * 26
             pink2.draw_circle((84, y_ln - 3), 2.0, fill=(0.1, 0.5, 0.8), color=None)
             pink2.insert_text((96, y_ln), "Regular bullet item with a tiny drawn vector dot on the left.", fontsize=10, fontname="helv")
-        self.assertIsNone(reader_parser._extract_hybrid_markdown(doc_ink[0], doc_ink[0].get_drawings()))
-        self.assertIsNotNone(reader_parser._extract_hybrid_markdown(doc_ink[1], doc_ink[1].get_drawings()))
+        self.assertIsNone(_direct_md(doc_ink[0]))
+        self.assertIsNotNone(_direct_md(doc_ink[1]))
         doc_ink.close()
 
         # Hanging-indent numbered exercises (1.1, 1.2, 1.3): each item starts a new paragraph and hanging
@@ -1286,7 +1529,7 @@ class TestCore(unittest.TestCase):
         pex.insert_text((132, 162), "of the computing hardware. Why is such a system not really wasteful?", fontsize=10, fontname="helv")
         pex.insert_text((105, 180), "1.3", fontsize=10, fontname="hebo")
         pex.insert_text((132, 180), "What is the main difficulty in writing a real-time OS?", fontsize=10, fontname="helv")
-        hybrid_ex = reader_parser._extract_hybrid_markdown(doc_ex[0], doc_ex[0].get_drawings())
+        hybrid_ex = _direct_md(doc_ex[0])
         doc_ex.close()
         self.assertIsNotNone(hybrid_ex)
         assert hybrid_ex is not None
@@ -1302,7 +1545,7 @@ class TestCore(unittest.TestCase):
         pbib.insert_text((96, 102), "device for which it is caching, why not make it that large?", fontsize=9.0, fontname="helv")
         for b_i in range(6):
             pbib.insert_text((96, 140 + b_i * 12), f"[Author (202{b_i})] Operating Systems Reference Volume {b_i + 1}.", fontsize=8.0, fontname="helv")
-        hybrid_bib = reader_parser._extract_hybrid_markdown(doc_bib[0], doc_bib[0].get_drawings())
+        hybrid_bib = _direct_md(doc_bib[0])
         doc_bib.close()
         self.assertIsNotNone(hybrid_bib)
         assert hybrid_bib is not None
@@ -1314,7 +1557,7 @@ class TestCore(unittest.TestCase):
         pw95 = doc_w95.new_page(width=612, height=792)
         pw95.insert_text((72, 100), "This version's performance was low compared with that of Windows", fontsize=10, fontname="helv")
         pw95.insert_text((72, 114), "95. Windows NT 4.0 partially corrected the performance problem.", fontsize=10, fontname="helv")
-        hybrid_w95 = reader_parser._extract_hybrid_markdown(doc_w95[0], doc_w95[0].get_drawings())
+        hybrid_w95 = _direct_md(doc_w95[0])
         doc_w95.close()
         self.assertIsNotNone(hybrid_w95)
         assert hybrid_w95 is not None
@@ -1335,8 +1578,8 @@ class TestCore(unittest.TestCase):
         pc2.insert_text((72, 130), "pthread_join", fontsize=9.5, fontname="hebo")
         pc2.insert_text((135, 130), "(workers[i], NULL);", fontsize=9.5, fontname="cour")
         pc2.insert_text((72, 160), "In this C example, threads run concurrently across cores.", fontsize=10, fontname="helv")
-        self.assertIsNone(reader_parser._extract_hybrid_markdown(doc_c[0], doc_c[0].get_drawings()))
-        hybrid_c = reader_parser._extract_hybrid_markdown(doc_c[1], doc_c[1].get_drawings())
+        self.assertIsNone(_direct_md(doc_c[0]))
+        hybrid_c = _direct_md(doc_c[1])
         doc_c.close()
         self.assertIsNotNone(hybrid_c)
         assert hybrid_c is not None
@@ -1345,6 +1588,7 @@ class TestCore(unittest.TestCase):
         self.assertNotIn("<h1>define", reader_parser._build_chapter_from_markdown(0, "P", hybrid_c, []).rendered_html)
 
         # Narrow 5-box vertical vector diagram (e.g. OS memory stack ~75x140pt) must be extracted as a vector figure
+        # and rendered directly in direct-regions mode with exact reading-order placement (zero Vision call!).
         doc_vec = pymupdf.open()
         pvec = doc_vec.new_page(width=612, height=792)
         pvec.insert_text((72, 100), "Multitasking is a logical extension of multiprogramming across processes.", fontsize=10.5, fontname="helv")
@@ -1361,13 +1605,13 @@ class TestCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir_vec:
             with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir_vec) / "books"):
                 vec_book, _ = reader_parser.parse_book_bytes(vec_bytes, "vec_stack.pdf")
-                mode_v, _chv, jpg_v, htxt_v, imgs_v, _hints_v, _res_v = reader_parser._prepare_pdf_page(
-                    vec_book, 0, "Page 1", "", "Original", use_text_layer=True
-                )
-                self.assertIn(mode_v, ("prose", "prose-callout"))
-                self.assertIsNotNone(jpg_v)
-                self.assertIsNone(htxt_v)
-                self.assertEqual(len(imgs_v), 1)
+                plan_v = pdf_layout.prepare_pdf_page_plan(vec_book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan_v.mode, "direct-regions")
+                self.assertEqual(len(plan_v.img_items), 1)
+                md_v = pdf_layout.assemble_regions_markdown(plan_v.regions)
+                self.assertIn("[[FIGURE_1]]", md_v)
+                self.assertLess(md_v.index("Multitasking"), md_v.index("[[FIGURE_1]]"))
+                self.assertLess(md_v.index("[[FIGURE_1]]"), md_v.index("Figure 1.12"))
                 storage.delete_cached_book(vec_book.book_id)
 
         # Split vector diagram (left CPU/device + right memory box separated by 45pt labeled arrows) -> 1 unified image
@@ -1377,7 +1621,6 @@ class TestCore(unittest.TestCase):
         psplit.draw_rect(pymupdf.Rect(212, 100, 230, 190), fill=(0.82, 0.82, 0.82), color=(0.2, 0.2, 0.2))
         psplit.draw_line((180, 190), (180, 240), color=(0.2, 0.2, 0.2))
         psplit.draw_rect(pymupdf.Rect(155, 240, 210, 285), fill=(0.80, 0.91, 0.98), color=(0.2, 0.2, 0.2))
-        # Right half (memory box) separated by ~50pt labeled arrow gap
         psplit.draw_rect(pymupdf.Rect(280, 100, 355, 240), fill=(0.86, 0.86, 0.86), color=(0.2, 0.2, 0.2))
         psplit.insert_text((236, 125), "instruction", fontsize=7.5, fontname="helv")
         psplit.insert_text((238, 148), "data", fontsize=7.5, fontname="helv")
@@ -1387,10 +1630,8 @@ class TestCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir_sp:
             with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir_sp) / "books"):
                 sp_book, _ = reader_parser.parse_book_bytes(split_bytes, "vec_split.pdf")
-                _ms, _chs, _jpgs, _htxts, imgs_sp, _hintss, _ress = reader_parser._prepare_pdf_page(
-                    sp_book, 0, "Page 1", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(len(imgs_sp), 1)
+                plan_sp = pdf_layout.prepare_pdf_page_plan(sp_book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(len(plan_sp.img_items), 1)
                 storage.delete_cached_book(sp_book.book_id)
 
         # Composite vector diagram with embedded raster gradient strips (Figure 1.6 pyramid) -> 1 composite vec image
@@ -1417,11 +1658,9 @@ class TestCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir_cp:
             with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir_cp) / "books"):
                 cp_book, _ = reader_parser.parse_book_bytes(comp_bytes, "vec_comp.pdf")
-                _mc, _chc, _jpgc, _htxtc, imgs_cp, _hintsc, _resc = reader_parser._prepare_pdf_page(
-                    cp_book, 0, "Page 1", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(len(imgs_cp), 1)
-                self.assertIn("-vec", imgs_cp[0][1])
+                plan_cp = pdf_layout.prepare_pdf_page_plan(cp_book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(len(plan_cp.img_items), 1)
+                self.assertIn("-vec", plan_cp.img_items[0][1])
                 storage.delete_cached_book(cp_book.book_id)
 
         # Short horizontal linked-list vector diagram (~320x28pt, Figure 1.17) must be extracted as a vector figure
@@ -1440,15 +1679,12 @@ class TestCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir_ll:
             with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir_ll) / "books"):
                 ll_book, _ = reader_parser.parse_book_bytes(ll_bytes, "vec_ll.pdf")
-                _ml, _chl, _jpgl, _htxtl, imgs_ll, _hintsl, _resl = reader_parser._prepare_pdf_page(
-                    ll_book, 0, "Page 1", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(len(imgs_ll), 1)
-                self.assertIn("-vec", imgs_ll[0][1])
+                plan_ll = pdf_layout.prepare_pdf_page_plan(ll_book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(len(plan_ll.img_items), 1)
+                self.assertIn("-vec", plan_ll.img_items[0][1])
                 storage.delete_cached_book(ll_book.book_id)
 
         # Figure 1.21 style diagram: floating label "hash map" sitting >55pt to the right of vector array
-        # must be captured cleanly via prose-bounded full-band crop + pixel-tight trimming.
         doc_hm = pymupdf.open()
         phm = doc_hm.new_page(width=612, height=792)
         phm.insert_text((72, 100), "A bitmap is a string of n binary digits used to represent resource status.", fontsize=10, fontname="helv")
@@ -1463,14 +1699,10 @@ class TestCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir_hm:
             with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir_hm) / "books"):
                 hm_book, _ = reader_parser.parse_book_bytes(hm_bytes, "vec_hm.pdf")
-                _mhm, _chhm, _jpghm, _htxthm, imgs_hm, _hintshm, _reshm = reader_parser._prepare_pdf_page(
-                    hm_book, 0, "Page 1", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(len(imgs_hm), 1)
-                png_pix = pymupdf.Pixmap(hm_book.media[imgs_hm[0][1]].data)
-                # At 150 DPI (2.083 px/pt), array alone is 240pt (~500px); including "hash map" at x=415..460 is >600px!
+                plan_hm = pdf_layout.prepare_pdf_page_plan(hm_book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(len(plan_hm.img_items), 1)
+                png_pix = pymupdf.Pixmap(hm_book.media[plan_hm.img_items[0][1]].data)
                 self.assertGreater(png_pix.width, 580)
-                # Outer padding corner must be clean white (255,255,255), never uninitialized memory/offset garbage
                 self.assertEqual(png_pix.pixel(0, 0), (255, 255, 255))
                 self.assertEqual(png_pix.pixel(png_pix.width - 1, png_pix.height - 1), (255, 255, 255))
                 storage.delete_cached_book(hm_book.book_id)
@@ -1510,11 +1742,9 @@ class TestCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir_fc:
             with patch.object(storage, "CACHE_BOOKS_DIR", pathlib.Path(tmpdir_fc) / "books"):
                 fc_book, _ = reader_parser.parse_book_bytes(fc_bytes, "vec_fc.pdf")
-                _mfc, _chfc, _jpgfc, _htxtfc, imgs_fc, _hintsfc, _resfc = reader_parser._prepare_pdf_page(
-                    fc_book, 0, "Page 1", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(len(imgs_fc), 1)
-                self.assertIn("-vec", imgs_fc[0][1])
+                plan_fc = pdf_layout.prepare_pdf_page_plan(fc_book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(len(plan_fc.img_items), 1)
+                self.assertIn("-vec", plan_fc.img_items[0][1])
                 storage.delete_cached_book(fc_book.book_id)
 
         pdf_bytes = doc.tobytes()
@@ -1525,14 +1755,17 @@ class TestCore(unittest.TestCase):
             with patch.object(storage, "CACHE_BOOKS_DIR", books_dir):
                 book, _ = reader_parser.parse_book_bytes(pdf_bytes, "hybrid_test.pdf")
 
-                # Page 4 (with embedded raster image) routes to Vision ("prose") even when use_text_layer=True
-                mode4, _ch4, jpg4, htxt4, imgs4, _hints4, _res4 = reader_parser._prepare_pdf_page(
-                    book, 4, "Page 5", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(mode4, "prose")
-                self.assertIsNotNone(jpg4)
-                self.assertIsNone(htxt4)
-                self.assertEqual(len(imgs4), 1)
+                # Page 4 (clean prose + 1 stacked embedded raster figure) now renders deterministically in direct-regions!
+                plan4 = pdf_layout.prepare_pdf_page_plan(book, 4, "Page 5", "", "Original", use_text_layer=True)
+                self.assertEqual(plan4.mode, "direct-regions")
+                self.assertEqual(len(plan4.img_items), 1)
+                self.assertIn("[[FIGURE_1]]", pdf_layout.assemble_regions_markdown(plan4.regions))
+
+                # Page 1 (shaded TRY IT YOURSELF box) routes to full-page Vision with has_callout=True
+                plan1 = pdf_layout.prepare_pdf_page_plan(book, 1, "Page 2", "", "Original", use_text_layer=True)
+                self.assertEqual(plan1.mode, "vision-page")
+                self.assertTrue(plan1.has_callout)
+                self.assertIsNotNone(plan1.page_jpg)
 
                 # Page 0 with Original + use_text_layer=True parses directly with ZERO LLM calls
                 canned_md = "## Escribir Funciones Limpias\n\nLas funciones organizan lógica.\n\n```python\ndef greet(name):\n    return f\"Hello, {name}!\"\n```"
@@ -1646,9 +1879,20 @@ class TestCore(unittest.TestCase):
         self.assertIn('data-lang="python"', ch.rendered_html)
         self.assertIn("```hello```", ch.rendered_html)
 
+        # 3b. Malformed single-line / mismatched / inline-content / unclosed LLM code fences (e.g. ```--snip--`````)
+        for bad_fence in (
+            "```--snip--`````",
+            "```--snip--```",
+            "```--snip--\n```",
+            "```\n--snip--",
+        ):
+            ch_snip = reader_parser._build_chapter_from_markdown(0, "P27", bad_fence, [])
+            self.assertIn("<pre><code>--snip--", ch_snip.rendered_html)
+            self.assertNotIn("```", ch_snip.rendered_html)
+
         # 4. Leading whitespace before bullet in _strip_span_prefix
         spans = [("  • ", 10.0, False, False, False, 0.0, 20.0), ("Item text", 10.0, False, False, False, 20.0, 80.0)]
-        stripped = reader_parser._strip_span_prefix(spans, 2)
+        stripped = pdf_layout._strip_span_prefix(spans, 2)
         self.assertEqual("".join(s[0] for s in stripped), "Item text")
 
         # 5. HTTP 200 {"error": ...} raises RuntimeError instead of silently returning ""
@@ -1776,6 +2020,10 @@ class TestCore(unittest.TestCase):
         p6.draw_line((72, 344), (540, 344), color=(0.10, 0.11, 0.15))
         p6.insert_text((82, 338), "python3 examples/temperature.py", fontsize=8.5, fontname="cour", color=(0.95, 0.95, 0.95))
         p6.insert_text((72, 375), "Your output will not match another reader's output exactly, especially with a higher temperature.", fontsize=10.5, fontname="helv")
+        p6.insert_text((72, 410), "After the model is installed, verify that Ollama can see it:", fontsize=10.5, fontname="helv")
+        p6.draw_rect(pymupdf.Rect(72, 422, 540, 444), fill=(0.18, 0.19, 0.24), color=None)
+        p6.draw_rect(pymupdf.Rect(72, 422, 76, 444), fill=(0.45, 0.42, 0.65), color=None)
+        p6.insert_text((86, 436), "ollama list", fontsize=8.5, fontname="cour", color=(0.95, 0.95, 0.95))
 
         # Page 7: Styled "Tip" callout card (background fill + left accent bar + protruding top-left "Tip" pill badge
         # + prose with inline monospace tokens) AND a "Note" card with a left-margin vector icon.
@@ -1809,49 +2057,34 @@ class TestCore(unittest.TestCase):
                 book, _ = reader_parser.parse_book_bytes(pdf_bytes, "three_tier_figs.pdf")
 
                 # Page 0: Tier 1 caption-below extracts 1 unified -vec figure spanning all 3 narrow stacks
-                m0, _c0, jpg0, h0, imgs0, _hints0, _r0 = reader_parser._prepare_pdf_page(
-                    book, 0, "Page 1", "", "Original", use_text_layer=True
-                )
-                self.assertIn(m0, ("prose", "prose-callout"))
-                self.assertIsNotNone(jpg0)
-                self.assertIsNone(h0)
-                self.assertEqual(len(imgs0), 1)
-                self.assertIn("-vec", imgs0[0][1])
-                pix0 = pymupdf.Pixmap(book.media[imgs0[0][1]].data)
-                # All 3 stacks span x=130..386 (~256pt -> >530px at 150 DPI)
+                plan0 = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan0.mode, "direct-regions")
+                self.assertEqual(len(plan0.img_items), 1)
+                self.assertIn("-vec", plan0.img_items[0][1])
+                pix0 = pymupdf.Pixmap(book.media[plan0.img_items[0][1]].data)
                 self.assertGreater(pix0.width, 500)
 
                 # Page 1: Tier 1 caption-above extracts 1 unified -vec figure
-                m1, _c1, _jpg1, h1, imgs1, _hints1, _r1 = reader_parser._prepare_pdf_page(
-                    book, 1, "Page 2", "", "Original", use_text_layer=True
-                )
-                self.assertIn(m1, ("prose", "prose-callout"))
-                self.assertIsNone(h1)
-                self.assertEqual(len(imgs1), 1)
-                self.assertIn("-vec", imgs1[0][1])
+                plan1 = pdf_layout.prepare_pdf_page_plan(book, 1, "Page 2", "", "Original", use_text_layer=True)
+                self.assertEqual(plan1.mode, "direct-regions")
+                self.assertEqual(len(plan1.img_items), 1)
+                self.assertIn("-vec", plan1.img_items[0][1])
 
                 # Page 2: Tier 2 uncaptioned 3 narrow stacks merge via slot union into 1 unified -vec figure
-                m2, _c2, _jpg2, h2, imgs2, _hints2, _r2 = reader_parser._prepare_pdf_page(
-                    book, 2, "Page 3", "", "Original", use_text_layer=True
-                )
-                self.assertIn(m2, ("prose", "prose-callout"))
-                self.assertIsNone(h2)
-                self.assertEqual(len(imgs2), 1)
-                self.assertIn("-vec", imgs2[0][1])
-                pix2 = pymupdf.Pixmap(book.media[imgs2[0][1]].data)
+                plan2 = pdf_layout.prepare_pdf_page_plan(book, 2, "Page 3", "", "Original", use_text_layer=True)
+                self.assertEqual(plan2.mode, "direct-regions")
+                self.assertEqual(len(plan2.img_items), 1)
+                self.assertIn("-vec", plan2.img_items[0][1])
+                pix2 = pymupdf.Pixmap(book.media[plan2.img_items[0][1]].data)
                 self.assertGreater(pix2.width, 500)
 
-                # Page 3: Prose mention "Figure 9.9 shows..." stays fast direct-text with 0 images
-                m3, _c3, jpg3, h3, imgs3, _hints3, _r3 = reader_parser._prepare_pdf_page(
-                    book, 3, "Page 4", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(m3, "direct-text")
-                self.assertIsNone(jpg3)
-                self.assertIsNotNone(h3)
-                self.assertEqual(imgs3, [])
+                # Page 3: Prose mention "Figure 9.9 shows..." stays fast direct-regions with 0 images
+                plan3 = pdf_layout.prepare_pdf_page_plan(book, 3, "Page 4", "", "Original", use_text_layer=True)
+                self.assertEqual(plan3.mode, "direct-regions")
+                self.assertIsNone(plan3.page_jpg)
+                self.assertEqual(plan3.img_items, [])
 
                 # Page 4: Uncaptured figure caption gap routes to Vision, and Tier 3 crops VLM FIGURE_BOX natively.
-                # Deliberately provide a tight/clipped xmax (600) to verify prose-free horizontal expansion prevents clipping!
                 vlm_md = (
                     "Consider the following conceptual topology diagram.\n\n"
                     "[[FIGURE_BOX: 280, 200, 620, 600]]\n\n"
@@ -1870,35 +2103,38 @@ class TestCore(unittest.TestCase):
                     vlm_ids = [mid for mid in book.media if "-p5-vlm0-" in mid]
                     self.assertEqual(len(vlm_ids), 1)
                     vlm_pix = pymupdf.Pixmap(book.media[vlm_ids[0]].data)
-                    # Full text spans ~275pt (~570px at 150 DPI); expanded crop must capture full unclipped width + white right pad
                     self.assertGreater(vlm_pix.width, 500)
                     self.assertEqual(vlm_pix.pixel(vlm_pix.width - 1, vlm_pix.height // 2), (255, 255, 255))
 
                 # Page 5: Uncaptioned short 2-cell horizontal address diagram [ p | d ] extracted cleanly by Tier 2
-                m5, _c5, _jpg5, h5, imgs5, _hints5, _r5 = reader_parser._prepare_pdf_page(
-                    book, 5, "Page 6", "", "Original", use_text_layer=True
-                )
-                self.assertIn(m5, ("prose", "prose-callout"))
-                self.assertIsNone(h5)
-                self.assertEqual(len(imgs5), 1)
-                self.assertIn("-vec", imgs5[0][1])
-                pix5 = pymupdf.Pixmap(book.media[imgs5[0][1]].data)
+                plan5 = pdf_layout.prepare_pdf_page_plan(book, 5, "Page 6", "", "Original", use_text_layer=True)
+                self.assertEqual(plan5.mode, "direct-regions")
+                self.assertEqual(len(plan5.img_items), 1)
+                self.assertIn("-vec", plan5.img_items[0][1])
+                pix5 = pymupdf.Pixmap(book.media[plan5.img_items[0][1]].data)
                 self.assertGreater(pix5.width, 400)
                 self.assertEqual(pix5.pixel(pix5.width - 1, pix5.height // 2), (255, 255, 255))
 
-                # Page 6: Styled Python code card + dark terminal command banner must produce 0 extracted pictures
-                _m6, _c6, _jpg6, _h6, imgs6, _hints6, _r6 = reader_parser._prepare_pdf_page(
-                    book, 6, "Page 7", "", "Original", use_text_layer=True
+                # Page 6: Styled Python code card + dark terminal banners (including short 11-char "ollama list")
+                # must produce 0 extracted pictures in Tier 2 and reject duplicate Tier 3 FIGURE_BOX crops.
+                plan6 = pdf_layout.prepare_pdf_page_plan(book, 6, "Page 7", "", "Original", use_text_layer=True)
+                self.assertEqual(plan6.mode, "direct-regions")
+                self.assertEqual(plan6.img_items, [])
+                md6 = pdf_layout.assemble_regions_markdown(plan6.regions)
+                self.assertIn("ollama list", md6)
+                dup_cmd_md = "After the model is installed, verify that Ollama can see it:\n\n```bash\nollama list\n```\n\n[[FIGURE_BOX: 850, 0, 1000, 1000]]"
+                clean_cmd_md, clean_cmd_imgs = pdf_layout.crop_vlm_figure_boxes(
+                    book, 6, dup_cmd_md, plan6.clip_rect or pymupdf.Rect(0, 0, 612, 792)
                 )
-                self.assertEqual(imgs6, [])
+                self.assertEqual(clean_cmd_imgs, [])
+                self.assertNotIn("[[FIGURE_", clean_cmd_md)
 
                 # Page 7: Styled "Tip" badge callout card and left-icon "Note" card must produce 0 extracted pictures,
-                # route as prose-callout, and drop any duplicate Tier 3 FIGURE_BOX emitted over transcribed callout prose.
-                m7, _c7, _jpg7, _h7, imgs7, _hints7, _r7 = reader_parser._prepare_pdf_page(
-                    book, 7, "Page 8", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(m7, "prose-callout")
-                self.assertEqual(imgs7, [])
+                # route as vision-page with has_callout=True, and drop any duplicate Tier 3 FIGURE_BOX.
+                plan7 = pdf_layout.prepare_pdf_page_plan(book, 7, "Page 8", "", "Original", use_text_layer=True)
+                self.assertEqual(plan7.mode, "vision-page")
+                self.assertTrue(plan7.has_callout)
+                self.assertEqual(plan7.img_items, [])
                 dup_tip_md = (
                     "Start small, learn the workflow, and then test larger models.\n\n"
                     "[[FIGURE_BOX: 100, 0, 480, 1000]]\n\n"
@@ -1946,19 +2182,13 @@ class TestCore(unittest.TestCase):
                 qr_bytes = doc_qr.tobytes()
                 doc_qr.close()
                 qr_book, _ = reader_parser.parse_book_bytes(qr_bytes, "qr_spam.pdf")
-                _mqr, _cqr, _jpgqr, _hqr, imgs_qr, _hintsqr, _rqr = reader_parser._prepare_pdf_page(
-                    qr_book, 0, "Page 1", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(len(imgs_qr), 1)
-                qr_out = pymupdf.Pixmap(qr_book.media[imgs_qr[0][1]].data)
-                # Outer quiet zone must be pure white (not inverted black) and center square dark ink (not white)
+                plan_qr = pdf_layout.prepare_pdf_page_plan(qr_book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(len(plan_qr.img_items), 1)
+                qr_out = pymupdf.Pixmap(qr_book.media[plan_qr.img_items[0][1]].data)
                 self.assertEqual(qr_out.pixel(1, 1)[:3], (255, 255, 255))
                 center_rgb = qr_out.pixel(qr_out.width // 2, qr_out.height // 2)[:3]
                 self.assertLess(max(center_rgb), 80)
 
-                # Tightly-cropped RGB QR code (black finder rings touching pixel 0 on all edges, 0 margin inside bbox)
-                # must NEVER trim off the black finder border AND must synthesize a 12px pure-white quiet zone;
-                # a dark full-bleed photo must NOT receive an unwanted white border.
                 doc_tight = pymupdf.open()
                 ptq = doc_tight.new_page(width=612, height=792)
                 tqr = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 48, 48), False)
@@ -1974,16 +2204,13 @@ class TestCore(unittest.TestCase):
                 tight_bytes = doc_tight.tobytes()
                 doc_tight.close()
                 tight_book, _ = reader_parser.parse_book_bytes(tight_bytes, "tight_qr.pdf")
-                _mtq, _ctq, _jpgtq, _htq, imgs_tq, _hintstq, _rtq = reader_parser._prepare_pdf_page(
-                    tight_book, 0, "Page 1", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(len(imgs_tq), 2)
-                tight_qr_pix = pymupdf.Pixmap(tight_book.media[imgs_tq[0][1]].data)
-                # 12px white quiet zone added around all 4 edges, with intact black finder ring right inside it
+                plan_tq = pdf_layout.prepare_pdf_page_plan(tight_book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(len(plan_tq.img_items), 2)
+                tight_qr_pix = pymupdf.Pixmap(tight_book.media[plan_tq.img_items[0][1]].data)
                 self.assertEqual(tight_qr_pix.pixel(2, 2)[:3], (255, 255, 255))
                 self.assertEqual(tight_qr_pix.pixel(tight_qr_pix.width - 2, tight_qr_pix.height - 2)[:3], (255, 255, 255))
                 self.assertLess(max(tight_qr_pix.pixel(14, 14)[:3]), 60)
-                dark_out_pix = pymupdf.Pixmap(tight_book.media[imgs_tq[1][1]].data)
+                dark_out_pix = pymupdf.Pixmap(tight_book.media[plan_tq.img_items[1][1]].data)
                 self.assertLess(max(dark_out_pix.pixel(1, 1)[:3]), 60)
                 storage.delete_cached_book(tight_book.book_id)
 
@@ -2034,24 +2261,653 @@ class TestCore(unittest.TestCase):
                 dual_bytes = doc_dual.tobytes()
                 doc_dual.close()
                 dual_book, _ = reader_parser.parse_book_bytes(dual_bytes, "dual_figs.pdf")
-                _md, _cd, _jpgd, _hd, imgs_dual, hints_dual, _rd = reader_parser._prepare_pdf_page(
-                    dual_book, 0, "Page 490", "", "Original", use_text_layer=True
-                )
-                self.assertEqual(len(imgs_dual), 2)
-                self.assertIn("top", hints_dual[0])
-                self.assertIn("bottom", hints_dual[1])
-                indexed_md = (
-                    "[[FIGURE_1]]\n\nFigure 9.26 ARM 4-KB translation granule.\n\n"
-                    "Middle prose paragraph.\n\n"
-                    "[[FIGURE_2]]\n\nFigure 9.27 ARM four-level hierarchical paging."
-                )
-                ch_dual = reader_parser._build_chapter_from_markdown(0, "Page 490", indexed_md, imgs_dual)
-                pos_fig1 = ch_dual.rendered_html.find(imgs_dual[0][1])
+                plan_dual = pdf_layout.prepare_pdf_page_plan(dual_book, 0, "Page 490", "", "Original", use_text_layer=True)
+                self.assertEqual(plan_dual.mode, "direct-regions")
+                self.assertEqual(len(plan_dual.img_items), 2)
+                self.assertIn("top", plan_dual.img_hints[0])
+                self.assertIn("bottom", plan_dual.img_hints[1])
+                dual_md = pdf_layout.assemble_regions_markdown(plan_dual.regions)
+                ch_dual = reader_parser._build_chapter_from_markdown(0, "Page 490", dual_md, plan_dual.img_items)
+                pos_fig1 = ch_dual.rendered_html.find(plan_dual.img_items[0][1])
                 pos_cap1 = ch_dual.rendered_html.find("9.26")
-                pos_fig2 = ch_dual.rendered_html.find(imgs_dual[1][1])
+                pos_fig2 = ch_dual.rendered_html.find(plan_dual.img_items[1][1])
                 pos_cap2 = ch_dual.rendered_html.find("9.27")
                 self.assertTrue(0 <= pos_fig1 < pos_cap1 < pos_fig2 < pos_cap2)
                 storage.delete_cached_book(dual_book.book_id)
+
+                # Page replicating How Linux Works p.17: NOTE callout + "2.3.1 ls" heading + prose + "$ ls -l" terminal
+                # output + invisible/white framing rects + VLM hallucinated [[FIGURE_BOX]] over the text/terminal block
+                # must produce 0 extracted pictures and 0 <figure> tags.
+                doc_ls = pymupdf.open()
+                pls = doc_ls.new_page(width=612, height=792)
+                pls.draw_line((72, 70), (540, 70), color=(0.3, 0.3, 0.3))
+                pls.insert_text((280, 86), "NOTE", fontsize=9.5, fontname="hebo")
+                pls.insert_text((72, 104), "Pressing CTRL-D on an empty line stops the current standard input entry from the terminal.", fontsize=10.0, fontname="helv")
+                pls.draw_line((72, 120), (540, 120), color=(0.3, 0.3, 0.3))
+                # Invisible/white framing backdrops around the section (must be ignored by Tier 2!)
+                pls.draw_rect(pymupdf.Rect(68, 220, 544, 520), fill=(1.0, 1.0, 1.0))
+                pls.draw_rect(pymupdf.Rect(70, 224, 540, 516), color=None, fill=None)
+                pls.insert_text((72, 240), "2.3.1 ls", fontsize=11.0, fontname="hebo", color=(0.6, 0.1, 0.1))
+                pls.insert_text((72, 260), "The ls command lists the contents of a directory. The default is the current directory.", fontsize=10.0, fontname="helv")
+                pls.insert_text((72, 276), "Use ls -l for a detailed (long) listing and ls -F to display file type information.", fontsize=10.0, fontname="helv")
+                for li, ls_line in enumerate((
+                    "$ ls -l",
+                    "total 3616",
+                    "-rw-r--r--  1 juser  users    3804 Apr 30  2011 abusive.c",
+                    "-rw-r--r--  1 juser  users    4165 May 26  2010 battery.zip",
+                    "-rw-r--r--  1 juser  users  131219 Oct 26  2012 boav-1.40-13.tar.gz",
+                    "drwxr-xr-x  2 juser  users    4096 Jul 17 20:00 cs335",
+                )):
+                    pls.insert_text((84, 304 + li * 16), ls_line, fontsize=9.0, fontname="cour")
+                pls.insert_text((72, 424), "You'll learn more about the d in column 1 of this output in 2.17 File Modes and Permissions.", fontsize=10.0, fontname="helv")
+                ls_bytes = doc_ls.tobytes()
+                doc_ls.close()
+                ls_book, _ = reader_parser.parse_book_bytes(ls_bytes, "how_linux_p17.pdf")
+                plan_ls = pdf_layout.prepare_pdf_page_plan(ls_book, 0, "Page 17", "", "Original", use_text_layer=True)
+                self.assertEqual(plan_ls.img_items, [])
+                hallucinated_ls_md = (
+                    "> **NOTE**\n>\n> Pressing CTRL-D on an empty line stops the current standard input entry.\n\n"
+                    "### 2.3.1 ls\n\n"
+                    "The `ls` command lists the contents of a directory. The default is the current directory.\n\n"
+                    "```bash\n"
+                    "$ ls -l\n"
+                    "total 3616\n"
+                    "-rw-r--r--  1 juser  users    3804 Apr 30  2011 abusive.c\n"
+                    "-rw-r--r--  1 juser  users    4165 May 26  2010 battery.zip\n"
+                    "-rw-r--r--  1 juser  users  131219 Oct 26  2012 beav-1.40-13.tar.gz\n"
+                    "drwxr-xr-x  2 juser  users    4096 Jul 17 20:00 cs335\n"
+                    "```\n\n"
+                    "You'll learn more about the `d` in column 1 of this output in 2.17 File Modes and Permissions.\n\n"
+                    "[[FIGURE_BOX: 450, 0, 990, 1000]]"
+                )
+                with patch.object(
+                    reader_parser, "llm_parse_page_async", new_callable=AsyncMock, return_value=hallucinated_ls_md
+                ):
+                    ch_ls = asyncio.run(reader_parser.parse_pdf_page_async(ls_book, 0, use_text_layer=False))
+                    self.assertNotIn("<figure", ch_ls.rendered_html)
+                    self.assertIn(">2.3.1</span>", ch_ls.rendered_html)
+                    self.assertIn("abusive.c", ch_ls.rendered_html)
+                storage.delete_cached_book(ls_book.book_id)
+
+                # O'Reilly-style "Conventions Used in This Book" left-margin animal icons (vector & raster)
+                # must be learned per book, excluded from figure extraction, and rendered as clean callout blockquotes.
+                doc_conv = pymupdf.open()
+                # Shared orange raster scorpion-style icon (44x44)
+                scorp_pix = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 44, 44), False)
+                scorp_pix.clear_with(255)
+                for yy in range(44):
+                    for xx in range(44):
+                        if xx in (0, 1, 42, 43) or yy in (0, 1, 42, 43) or (12 <= xx <= 32 and 10 <= yy <= 34 and (xx + yy) % 2 == 0):
+                            scorp_pix.set_pixel(xx, yy, (232, 110, 60))
+
+                def _draw_blue_bird(pg: pymupdf.Page, y_top: float) -> None:
+                    pg.draw_rect(pymupdf.Rect(72, y_top, 118, y_top + 46), color=(0.26, 0.34, 0.56))
+                    pg.draw_circle((92, y_top + 18), 8, fill=(0.26, 0.34, 0.56))
+                    pg.draw_rect(pymupdf.Rect(86, y_top + 24, 108, y_top + 42), fill=(0.26, 0.34, 0.56))
+
+                # Page 0: Conventions Used in This Book (typography only — icon key spills onto Page 1!)
+                pc0 = doc_conv.new_page(width=612, height=792)
+                pc0.insert_text((72, 72), "Conventions Used in This Book", fontsize=16.0, fontname="hebo")
+                pc0.insert_text((72, 102), "The following typographical conventions are used in this book:", fontsize=10.5, fontname="helv")
+                pc0.insert_text((72, 130), "Italic indicates new terms, URLs, filenames, and file extensions.", fontsize=10.5, fontname="helv")
+
+                # Page 1: Split Conventions continuation (blue bird mapped to "Tip", orange raster scorpion to "Warning")
+                pc1 = doc_conv.new_page(width=612, height=792)
+                _draw_blue_bird(pc1, 140)
+                pc1.insert_text((138, 160), "This element signifies a tip or suggestion.", fontsize=10.5, fontname="helv")
+                scorp_xref = pc1.insert_image(pymupdf.Rect(72, 220, 118, 266), pixmap=scorp_pix)
+                pc1.insert_text((138, 240), "This element indicates a warning or caution.", fontsize=10.5, fontname="helv")
+
+                # Page 2: Chapter body with blue vector bird (near horizontal rule) + TWO Warnings reusing the same xref
+                pc2 = doc_conv.new_page(width=612, height=792)
+                pc2.insert_text((72, 80), "Standard body prose introducing database migrations across distributed clusters.", fontsize=10.5, fontname="helv")
+                pc2.draw_line((72, 108), (540, 108), color=(0.75, 0.75, 0.75), width=0.75)
+                _draw_blue_bird(pc2, 116)
+                pc2.insert_text((138, 130), "Always test your migration pipeline against a staging snapshot before", fontsize=10.0, fontname="helv")
+                pc2.insert_text((138, 145), "running against production traffic so rollback steps stay verified.", fontsize=10.0, fontname="helv")
+                pc2.insert_text((72, 190), "Once the staging run passes, schedule the cutover window carefully.", fontsize=10.5, fontname="helv")
+                pc2.insert_image(pymupdf.Rect(72, 220, 118, 266), xref=scorp_xref)
+                pc2.insert_text((138, 234), "Dropping legacy index tables without draining active readers will", fontsize=10.0, fontname="helv")
+                pc2.insert_text((138, 249), "immediately interrupt in-flight queries across every replica.", fontsize=10.0, fontname="helv")
+                pc2.insert_text((72, 294), "Monitor replication lag closely for at least fifteen minutes afterward.", fontsize=10.5, fontname="helv")
+                pc2.insert_image(pymupdf.Rect(72, 326, 118, 372), xref=scorp_xref)
+                pc2.insert_text((138, 340), "Never truncate write-ahead log segments while standby nodes are still", fontsize=10.0, fontname="helv")
+                pc2.insert_text((138, 355), "replaying transactions or replicas will require a full rebuild.", fontsize=10.0, fontname="helv")
+
+                # Page 3: Real screenshot Figure 4-4 + caption immediately (~16pt) ABOVE a left-margin bird icon
+                # with a custom bold title ("Editing the Workflow File's Path") — must extract ONLY Figure 4-4, never the bird!
+                pc3 = doc_conv.new_page(width=612, height=792)
+                pc3.insert_text((72, 80), "When you've finished editing, simply click the Commit changes button shown in Figure 4-4.", fontsize=10.5, fontname="helv")
+                fig44_pix = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 260, 110), False)
+                fig44_pix.clear_with(245)
+                for yy in range(110):
+                    for xx in range(260):
+                        if yy < 18 or xx in (0, 259) or yy == 109:
+                            fig44_pix.set_pixel(xx, yy, (70, 90, 120))
+                pc3.insert_image(pymupdf.Rect(80, 110, 480, 270), pixmap=fig44_pix)
+                pc3.insert_text((72, 288), "Figure 4-4. Location of naming area and button to start the commit process", fontsize=9.5, fontname="heit")
+                _draw_blue_bird(pc3, 304)
+                pc3.insert_text((138, 314), "Editing the Workflow File's Path", fontsize=10.0, fontname="hebo")
+                pc3.insert_text((138, 330), "As previously noted, you could backspace in the path area and change the", fontsize=10.0, fontname="helv")
+                pc3.insert_text((138, 345), "directory where the workflow is stored, but workflows must stay in .github/workflows.", fontsize=10.0, fontname="helv")
+
+                conv_bytes = doc_conv.tobytes()
+                doc_conv.close()
+                conv_book, _ = reader_parser.parse_book_bytes(conv_bytes, "oreilly_conventions.pdf")
+                # Page 1 (Conventions continuation) itself must not extract stray icons
+                plan_c1 = pdf_layout.prepare_pdf_page_plan(conv_book, 1, "Page 2", "", "Original", use_text_layer=True)
+                self.assertEqual(plan_c1.img_items, [])
+                self.assertEqual(plan_c1.mode, "direct-regions")
+                # Page 2 (Chapter body) must convert tip + BOTH repeated-xref warnings cleanly & report Vision hints
+                plan_c2 = pdf_layout.prepare_pdf_page_plan(conv_book, 2, "Page 3", "", "Original", use_text_layer=True)
+                self.assertEqual(plan_c2.img_items, [])
+                self.assertEqual(plan_c2.mode, "direct-regions")
+                h_c2 = pdf_layout.assemble_regions_markdown(plan_c2.regions)
+                self.assertEqual(h_c2.count("> **Tip**"), 1)
+                self.assertEqual(h_c2.count("> **Warning**"), 2)
+                self.assertEqual(len(plan_c2.admonition_hints), 3)
+                self.assertTrue(plan_c2.admonition_hints[0].startswith("Tip ("))
+                self.assertTrue(plan_c2.admonition_hints[1].startswith("Warning ("))
+                self.assertTrue(plan_c2.admonition_hints[2].startswith("Warning ("))
+                ch_c2 = reader_parser._build_chapter_from_markdown(2, "Page 3", h_c2, plan_c2.img_items)
+                self.assertNotIn("<figure", ch_c2.rendered_html)
+                self.assertIn("callout-tip", ch_c2.rendered_html)
+                self.assertEqual(ch_c2.rendered_html.count("callout-warning"), 2)
+                # Page 3 (Figure 4-4 + caption immediately above bird icon): renders deterministically in direct-regions
+                # with ONLY Figure 4-4 extracted (zero Vision call, zero stray bird, exact Tip callout title!).
+                plan_c3 = pdf_layout.prepare_pdf_page_plan(conv_book, 3, "Page 4", "", "Original", use_text_layer=True)
+                self.assertEqual(plan_c3.mode, "direct-regions")
+                self.assertEqual(len(plan_c3.img_items), 1)
+                self.assertEqual(len(plan_c3.admonition_hints), 1)
+                self.assertIn('starts with "Editing the Workflow File\'s Path"', plan_c3.admonition_hints[0])
+                h_c3 = pdf_layout.assemble_regions_markdown(plan_c3.regions)
+                self.assertIn("[[FIGURE_1]]", h_c3)
+                self.assertIn("> **Tip: Editing the Workflow File's Path**", h_c3)
+                self.assertLess(h_c3.index("[[FIGURE_1]]"), h_c3.index("Figure 4-4. Location"))
+                self.assertLess(h_c3.index("Figure 4-4. Location"), h_c3.index("> **Tip: Editing"))
+                # User role override via BookProfile must persist to disk and take effect immediately on next plan
+                prof_conv = pdf_profile.load_book_profile(conv_book.book_id)
+                self.assertIsNotNone(prof_conv)
+                assert prof_conv is not None
+                tip_icon = next(ic for ic in prof_conv.icons if ic.role == "Tip")
+                pdf_profile.override_icon_role(conv_book.book_id, tip_icon.icon_id, "Note")
+                plan_c3_ov = pdf_layout.prepare_pdf_page_plan(conv_book, 3, "Page 4", "", "Original", use_text_layer=True)
+                self.assertIn("> **Note: Editing the Workflow File's Path**", pdf_layout.assemble_regions_markdown(plan_c3_ov.regions))
+                # 1-shot Vision Conventions verification updates unpinned icons, respects user overrides,
+                # and sets conventions_vision_checked=True so Vision is never called twice.
+                prof_v = pdf_profile.load_book_profile(conv_book.book_id)
+                assert prof_v is not None
+                for ic in prof_v.icons:
+                    if ic.icon_id != tip_icon.icon_id:
+                        ic.source = "recurring"
+                prof_v.conventions_vision_checked = False
+                pdf_profile.save_book_profile(prof_v)
+                mock_conv_vlm = AsyncMock(return_value={1: "Tip", 2: "Warning"})
+                with patch.object(pdf_profile, "llm_classify_conventions_page_async", mock_conv_vlm):
+                    updated_prof = asyncio.run(
+                        pdf_profile.maybe_verify_conventions_with_vision_async(
+                            prof_v,
+                            conv_bytes,
+                            llm_url="http://localhost:8080",
+                            llm_model="test-vlm",
+                        )
+                    )
+                    self.assertTrue(updated_prof.conventions_vision_checked)
+                    self.assertGreaterEqual(mock_conv_vlm.await_count, 1)
+                    first_calls = mock_conv_vlm.await_count
+                    # User-pinned tip_icon (overridden to "Note" above) must NOT be clobbered by Vision
+                    pinned = next(ic for ic in updated_prof.icons if ic.icon_id == tip_icon.icon_id)
+                    self.assertEqual(pinned.role, "Note")
+                    self.assertEqual(pinned.source, "user")
+                    # Calling a second time must be a zero-cost no-op (never hits Vision twice!)
+                    asyncio.run(
+                        pdf_profile.maybe_verify_conventions_with_vision_async(
+                            updated_prof,
+                            conv_bytes,
+                            llm_url="http://localhost:8080",
+                            llm_model="test-vlm",
+                        )
+                    )
+                    self.assertEqual(mock_conv_vlm.await_count, first_calls)
+                storage.delete_cached_book(conv_book.book_id)
+
+                # Vision callout reconciliation:
+                # 1. Plain + trailing duplicate blockquote (exact Page 90 O'Reilly bug) must promote blockquotes
+                #    back into reading order and eliminate all duplicated text.
+                dup_vision_md = (
+                    "### Costs for Using Non-Linux Systems\n\n"
+                    "If you are using the macOS or Windows Servers GitHub-provided environments and are on a "
+                    "GitHub plan that you pay for, remember that they cost more to use per minute than the "
+                    "corresponding Ubuntu systems. The multiplier is 2x for Windows and 10x for macOS.\n\n"
+                    "While we've used the `ubuntu-latest` label in the jobs so far in the book, note that there are "
+                    "similar *latest* options available for Windows and macOS.\n\n"
+                    "### Support for Latest and Beta Images\n\n"
+                    "In the context here, *latest* does not necessarily mean the most recent version from the "
+                    "vendor. Rather, it is the most recent stable version supported by GitHub.\n\n"
+                    "Also, beta images may not be supported by GitHub. They are as is.\n\n"
+                    "> **Warning**\n>\n"
+                    "> Costs for Using Non-Linux Systems\n>\n"
+                    "> If you are using the macOS or Windows Servers GitHub-provided environments and are on a "
+                    "GitHub plan that you pay for, remember that they cost more to use per minute than the "
+                    "corresponding Ubuntu systems. The multiplier is 2x for Windows and 10x for macOS.\n\n"
+                    "> **Note**\n>\n"
+                    "> Support for Latest and Beta Images\n>\n"
+                    "> In the context here, *latest* does not necessarily mean the most recent version from the "
+                    "vendor. Rather, it is the most recent stable version supported by GitHub.\n>\n"
+                    "> Also, beta images may not be supported by GitHub. They are as is."
+                )
+                reconciled_dup = pdf_layout.reconcile_vision_callouts(dup_vision_md)
+                self.assertEqual(reconciled_dup.count("Costs for Using Non-Linux Systems"), 1)
+                self.assertEqual(reconciled_dup.count("Support for Latest and Beta Images"), 1)
+                self.assertLess(reconciled_dup.index("> **Warning**"), reconciled_dup.index("ubuntu-latest"))
+                self.assertLess(reconciled_dup.index("ubuntu-latest"), reconciled_dup.index("> **Note**"))
+
+                # 2. If Vision omits '>' completely for PDF-detected margin icons, wrap them in place with proper labels.
+                plain_only_md = (
+                    "### Costs for Using Non-Linux Systems\n\n"
+                    "If you are using macOS or Windows runners on a paid plan, remember they cost more per minute "
+                    "than Ubuntu runners.\n\n"
+                    "While we've used `ubuntu-latest` so far, Windows and macOS have similar labels."
+                )
+                reconciled_wrap = pdf_layout.reconcile_vision_callouts(
+                    plain_only_md,
+                    [
+                        (
+                            "Warning",
+                            "Costs for Using Non-Linux Systems",
+                            "Costs for Using Non-Linux Systems If you are using macOS or Windows runners on a paid "
+                            "plan, remember they cost more per minute than Ubuntu runners.",
+                        )
+                    ],
+                )
+                self.assertIn("> **Warning: Costs for Using Non-Linux Systems**", reconciled_wrap)
+                self.assertEqual(reconciled_wrap.count("Costs for Using Non-Linux Systems"), 1)
+                self.assertLess(reconciled_wrap.index("> **Warning:"), reconciled_wrap.index("ubuntu-latest"))
+
+                # 3. If Vision mislabels a blue bird Note as "Warning:", enforce the PDF's ground-truth "Note" label!
+                mislabeled_md = (
+                    "> **Warning: Support for Latest and Beta Images**\n>\n"
+                    "> In the context here, *latest* does not necessarily mean the most recent version from the vendor.\n>\n"
+                    "> Also, beta images may not be supported by GitHub. They are as is."
+                )
+                reconciled_lbl = pdf_layout.reconcile_vision_callouts(
+                    mislabeled_md,
+                    [
+                        (
+                            "Note",
+                            "Support for Latest and Beta Images",
+                            "Support for Latest and Beta Images In the context here, latest does not necessarily "
+                            "mean the most recent version from the vendor. Also, beta images may not be supported "
+                            "by GitHub. They are as is.",
+                        )
+                    ],
+                )
+                self.assertIn("> **Note: Support for Latest and Beta Images**", reconciled_lbl)
+                self.assertNotIn("Warning:", reconciled_lbl)
+
+                # 4. Full Page 90 O'Reilly end-to-end: dark-header booktabs Table 5-1 + orange scorpion Warning + prose +
+                # blue bird Note + "68 | Chapter 5: Runners" footer -> MUST route as hybrid-tables (sending ONLY the
+                # cropped Table 5-1 JPEG to Vision, keeping Warning/Prose/Note 100% deterministic with exact labels!).
+                doc_col = pymupdf.open()
+                p_c0 = doc_col.new_page(width=504, height=666)
+                p_c0.insert_text((60, 70), "Conventions Used in This Book", fontsize=15.0, fontname="hebo")
+                p_c0.draw_rect(pymupdf.Rect(72, 130, 114, 172), color=(0.91, 0.43, 0.24), width=1.0)
+                p_c0.draw_line((82, 140), (104, 162), color=(0.91, 0.43, 0.24), width=1.5)
+                p_c0.insert_text((130, 148), "This element indicates a warning or caution.", fontsize=10.0, fontname="helv")
+
+                # Add 8 body pages with recurring footer at y=570 so BookProfile statistically learns bottom_cutoff_frac!
+                for _bp in range(8):
+                    pb_m = doc_col.new_page(width=504, height=666)
+                    pb_m.insert_text((60, 80), "Body prose explaining GitHub Actions workflow jobs and runners.", fontsize=10.0, fontname="helv")
+                    pb_m.insert_text((72, 110), "name: CI", fontsize=9.0, fontname="cour")
+                    pb_m.insert_text((72, 124), "runs-on: ubuntu-latest", fontsize=9.0, fontname="cour")
+                    pb_m.draw_line((60, 556), (444, 556), color=(0.6, 0.6, 0.6), width=0.6)
+                    pb_m.insert_text((60, 570), f"{60 + _bp}  |  Chapter 5: Runners", fontsize=8.5, fontname="helv")
+
+                # Page 9 (index 9): Exact Page 90 layout (Table 5-1 + scorpion Warning + prose + blue bird Note + footer)
+                p_c1 = doc_col.new_page(width=504, height=666)
+                p_c1.insert_text((60, 48), "Table 5-1. Mapping of runner labels to OS environments", fontsize=9.0, fontname="heit")
+                p_c1.draw_rect(pymupdf.Rect(60, 58, 444, 74), fill=(0.12, 0.12, 0.12))
+                p_c1.insert_text((64, 70), "Environment", fontsize=8.5, fontname="hebo", color=(1, 1, 1))
+                p_c1.insert_text((180, 70), "YAML label", fontsize=8.5, fontname="hebo", color=(1, 1, 1))
+                p_c1.insert_text((320, 70), "Included software", fontsize=8.5, fontname="hebo", color=(1, 1, 1))
+                for t_ri, (tc1, tc2, tc3) in enumerate((
+                    ("Ubuntu 22.04", "ubuntu-latest", "ubuntu-22.04"),
+                    ("macOS 12", "macos-12", "macOS-12"),
+                    ("Windows Server 2022", "windows-latest", "Windows-2022"),
+                )):
+                    ty = 88 + t_ri * 16
+                    p_c1.insert_text((64, ty), tc1, fontsize=8.5, fontname="helv")
+                    p_c1.insert_text((180, ty), tc2, fontsize=8.5, fontname="cour")
+                    p_c1.insert_text((320, ty), tc3, fontsize=8.5, fontname="helv")
+                    p_c1.draw_line((60, ty + 4), (444, ty + 4), color=(0.75, 0.75, 0.75), width=0.5)
+                p_c1.draw_rect(pymupdf.Rect(72, 160, 114, 202), color=(0.91, 0.43, 0.24), width=1.0)
+                p_c1.draw_line((82, 170), (104, 192), color=(0.91, 0.43, 0.24), width=1.5)
+                p_c1.insert_text((130, 172), "Costs for Using Non-Linux Systems", fontsize=10.0, fontname="hebo")
+                p_c1.insert_text((130, 186), "If you are using macOS or Windows runners on a paid plan, costs are higher.", fontsize=9.5, fontname="helv")
+                p_c1.insert_text((60, 236), "While we used ubuntu-latest so far, similar latest options exist for Windows.", fontsize=10.0, fontname="helv")
+                p_c1.draw_rect(pymupdf.Rect(72, 272, 114, 314), color=(0.26, 0.34, 0.56), width=1.0)
+                p_c1.draw_line((82, 282), (104, 304), color=(0.26, 0.34, 0.56), width=1.5)
+                p_c1.insert_text((130, 284), "Support for Latest and Beta Images", fontsize=10.0, fontname="hebo")
+                p_c1.insert_text((130, 298), "In the context here, latest means the most recent stable version supported.", fontsize=9.5, fontname="helv")
+                p_c1.draw_line((60, 556), (444, 556), color=(0.6, 0.6, 0.6), width=0.6)
+                p_c1.insert_text((60, 570), "68  |  Chapter 5: Runners", fontsize=8.5, fontname="helv")
+                col_bytes = doc_col.tobytes()
+                doc_col.close()
+                col_book, _ = reader_parser.parse_book_bytes(col_bytes, "Learning GitHub Actions.pdf")
+                col_prof = pdf_profile.load_book_profile(col_book.book_id)
+                self.assertIsNotNone(col_prof)
+                assert col_prof is not None
+                self.assertIn("yaml", col_prof.primary_code_langs)
+                self.assertLess(col_prof.even_margins.bottom_cutoff_frac, 0.86)
+                self.assertLess(col_prof.odd_margins.bottom_cutoff_frac, 0.86)
+
+                plan_p90 = pdf_layout.prepare_pdf_page_plan(col_book, 9, "Page 10", "", "Original", use_text_layer=True)
+                self.assertEqual(plan_p90.mode, "hybrid-tables")
+                self.assertEqual(len(plan_p90.table_crops), 1)
+                self.assertEqual(plan_p90.img_items, [])
+                self.assertTrue(any("Chapter 5: Runners" in m for m in plan_p90.margin_lines))
+                self.assertIsNotNone(plan_p90.clip_rect)
+                assert plan_p90.clip_rect is not None
+                self.assertLess(plan_p90.clip_rect.y1, 556.0)
+
+                table_md = "| Environment | YAML label | Included software |\n| --- | --- | --- |\n| Ubuntu 22.04 | `ubuntu-latest` | ubuntu-22.04 |"
+                with patch.object(
+                    reader_parser, "llm_parse_table_region_async", new_callable=AsyncMock, return_value=table_md
+                ) as mock_tbl, patch.object(
+                    reader_parser, "llm_parse_page_async", new_callable=AsyncMock
+                ) as mock_full_vlm:
+                    ch_p90 = asyncio.run(reader_parser.parse_pdf_page_async(col_book, 9, use_text_layer=True))
+                    mock_tbl.assert_awaited_once()
+                    mock_full_vlm.assert_not_called()
+                    self.assertTrue(ch_p90.parse_source.startswith("hybrid-table"))
+                    self.assertIn("<table>", ch_p90.rendered_html)
+                    self.assertIn("callout-warning", ch_p90.rendered_html)
+                    self.assertIn("callout-note", ch_p90.rendered_html)
+                    self.assertNotIn("Chapter 5: Runners", ch_p90.rendered_html)
+                    # Warning stays on Costs, Note stays on Support (never cross-mislabeled!)
+                    self.assertLess(ch_p90.rendered_html.index("callout-warning"), ch_p90.rendered_html.index("Costs"))
+                    self.assertLess(ch_p90.rendered_html.index("callout-note"), ch_p90.rendered_html.index("Support"))
+
+                stripped_v = pdf_layout.strip_vision_margin_lines(
+                    "Chapter 5: Runners | 69\n\n---\n\nBody paragraph.\n\n---\n\n68 | Chapter 5: Runners",
+                    plan_p90.margin_lines,
+                )
+                self.assertEqual(stripped_v, "Body paragraph.")
+                storage.delete_cached_book(col_book.book_id)
+
+                # 4b. Packt-style protruding-badge Note/Tip callout cards must NEVER be misdetected as tables
+                # and must extract directly as styled callout blockquotes; GitHub [!TIP]/[!WARNING] alerts must normalize cleanly.
+                doc_pk = pymupdf.open()
+                p_pk = doc_pk.new_page(width=540, height=666)
+                p_pk.insert_text((72, 50), "xvii", fontsize=9.5, fontname="helv")
+                p_pk.insert_text((442, 50), "Preface", fontsize=9.5, fontname="heit")
+                p_pk.draw_line((72, 57), (468, 57), color=(0, 0, 0), width=0.5)
+                # Yellow Note card + accent border + protruding top badge
+                p_pk.draw_rect(pymupdf.Rect(72, 74, 454, 115), fill=(1.0, 0.97, 0.88))
+                p_pk.draw_rect(pymupdf.Rect(72, 74, 454, 115), color=(0.98, 0.75, 0.18), width=0.5)
+                p_pk.draw_rect(pymupdf.Rect(88, 67, 118, 84), fill=(0.98, 0.75, 0.18))
+                p_pk.insert_text((94, 78), "Note", fontsize=9.0, fontname="hebo", color=(1, 1, 1))
+                p_pk.insert_text((91, 96), "Warnings or important notes appear like this.", fontsize=10.0, fontname="helv")
+                # Green Tip card + accent border + protruding top badge
+                p_pk.draw_rect(pymupdf.Rect(72, 127, 454, 168), fill=(0.91, 0.96, 0.91))
+                p_pk.draw_rect(pymupdf.Rect(72, 127, 454, 168), color=(0.26, 0.63, 0.28), width=0.5)
+                p_pk.draw_rect(pymupdf.Rect(88, 119, 113, 137), fill=(0.26, 0.63, 0.28))
+                p_pk.insert_text((94, 131), "Tip", fontsize=9.0, fontname="hebo", color=(1, 1, 1))
+                p_pk.insert_text((91, 149), "Tips and tricks appear like this.", fontsize=10.0, fontname="helv")
+                p_pk.insert_text((72, 196), "Get in touch", fontsize=16.0, fontname="hebo")
+                p_pk.insert_text((72, 214), "Feedback from our readers is always welcome.", fontsize=10.5, fontname="helv")
+                pk_bytes = doc_pk.tobytes()
+                doc_pk.close()
+                pk_book, _ = reader_parser.parse_book_bytes(pk_bytes, "packt_conventions.pdf")
+                plan_pk = pdf_layout.prepare_pdf_page_plan(pk_book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan_pk.mode, "direct-regions")
+                self.assertEqual(plan_pk.table_crops, [])
+                self.assertEqual(plan_pk.img_items, [])
+                ch_pk = asyncio.run(reader_parser.parse_pdf_page_async(pk_book, 0, use_text_layer=True))
+                self.assertNotIn("<table", ch_pk.rendered_html)
+                self.assertIn('class="callout-note"', ch_pk.rendered_html)
+                self.assertIn('class="callout-tip"', ch_pk.rendered_html)
+                pk_texts = [s.text for s in ch_pk.sentences]
+                self.assertIn("Warnings or important notes appear like this.", pk_texts)
+                self.assertIn("Tips and tricks appear like this.", pk_texts)
+                storage.delete_cached_book(pk_book.book_id)
+
+                gh_ch = reader_parser._build_chapter_from_markdown(
+                    0,
+                    "Alerts",
+                    "> [!TIP]\n> Tips and tricks appear like this.\n\n> [!WARNING]\n>\n> Watch out!\n\n> **[!NOTE]** Keep this.",
+                    [],
+                )
+                self.assertNotIn("[!TIP]", gh_ch.rendered_html)
+                self.assertNotIn("[!WARNING]", gh_ch.rendered_html)
+                self.assertNotIn("[!NOTE]", gh_ch.rendered_html)
+                self.assertIn('class="callout-tip"', gh_ch.rendered_html)
+                self.assertIn('class="callout-warning"', gh_ch.rendered_html)
+                self.assertIn('class="callout-note"', gh_ch.rendered_html)
+                gh_texts = [s.text for s in gh_ch.sentences]
+                self.assertIn("Tip", gh_texts)
+                self.assertIn("Warning", gh_texts)
+                self.assertIn("Note", gh_texts)
+                self.assertIn("Tips and tricks appear like this.", gh_texts)
+
+                # 4c. Outlined vector section-opener title banner (e.g. cursive "Glossary" under a top horizontal rule)
+                # must NOT be extracted as a Tier 2 figure picture above body text.
+                doc_gl = pymupdf.open()
+                p_gl = doc_gl.new_page(width=504, height=720)
+                p_gl.draw_line((53.5, 76.5), (449.5, 76.5), color=(0.13, 0.12, 0.12), width=1.0)
+                sh_gl = p_gl.new_shape()
+                sh_gl.draw_rect(pymupdf.Rect(53.5, 89.0, 95.0, 125.0))
+                sh_gl.draw_rect(pymupdf.Rect(98.0, 95.0, 140.0, 125.0))
+                sh_gl.draw_rect(pymupdf.Rect(142.0, 95.0, 176.0, 125.0))
+                sh_gl.finish(fill=(0.0, 0.68, 0.94), color=None)
+                sh_gl.commit()
+                p_gl.insert_text((53.5, 168.0), "50-percent rule  A statistical finding that fragmentation may lose space.", fontsize=8.5, fontname="helv")
+                p_gl.insert_text((53.5, 184.0), "absolute code  Code with bindings to absolute memory addresses.", fontsize=8.5, fontname="helv")
+                p_gl.insert_text((434.5, 686.0), "G-1", fontsize=9.0, fontname="hebo")
+                # Page 2: Section-prefixed running header ("G-4  Glossary") must be stripped AND clipped out of clip_rect!
+                p_gl2 = doc_gl.new_page(width=504, height=720)
+                p_gl2.insert_text((53.5, 58.0), "G-4", fontsize=9.0, fontname="hebo")
+                p_gl2.insert_text((88.0, 58.0), "Glossary", fontsize=10.0, fontname="hebo")
+                p_gl2.insert_text((53.5, 82.0), "binder  In Android RPC, a framework for developing object-oriented OS services.", fontsize=8.5, fontname="helv")
+                p_gl2.insert_text((53.5, 96.0), "bind  Tie together a symbolic address to a relocatable address.", fontsize=8.5, fontname="helv")
+                gl_bytes = doc_gl.tobytes()
+                doc_gl.close()
+                gl_book, _ = reader_parser.parse_book_bytes(gl_bytes, "glossary_opener.pdf")
+                plan_gl = pdf_layout.prepare_pdf_page_plan(gl_book, 0, "Page 1", "Glossary", "Original", use_text_layer=True)
+                self.assertEqual(plan_gl.img_items, [])
+                self.assertIn("G-1", plan_gl.margin_lines)
+                plan_gl2 = pdf_layout.prepare_pdf_page_plan(gl_book, 1, "Page 2", "Glossary", "Original", use_text_layer=True)
+                self.assertTrue(any("G-4" in m and "Glossary" in m for m in plan_gl2.margin_lines))
+                self.assertIsNotNone(plan_gl2.clip_rect)
+                assert plan_gl2.clip_rect is not None
+                self.assertGreater(plan_gl2.clip_rect.y0, 60.0)
+                storage.delete_cached_book(gl_book.book_id)
+
+                # 5. Structural + book-prior code language detection (pdf_code + untagged/mis-tagged Vision fences)
+                gha_yaml = [
+                    "# Basic workflow",
+                    "name: CI",
+                    "on:",
+                    "  push:",
+                    "    branches: [ main ]",
+                    "jobs:",
+                    "  build:",
+                    "    runs-on: ubuntu-latest",
+                    "    steps:",
+                    "      - uses: actions/checkout@v4",
+                    "      - name: Run checks",
+                    "        run: |",
+                    '          echo "Ref is ${{ github.ref }}"; ls -la',
+                    "          pytest -q",
+                ]
+                self.assertEqual(pdf_code.detect_code_language(gha_yaml), "yaml")
+                self.assertEqual(pdf_code.detect_code_language(gha_yaml, hint="python"), "yaml")
+                self.assertEqual(pdf_code.detect_code_language(gha_yaml, hint="bash"), "yaml")
+                self.assertEqual(pdf_code.detect_code_language(gha_yaml, hint="yml"), "yaml")
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "FROM python:3.11-slim",
+                        "WORKDIR /app",
+                        "COPY . .",
+                        "RUN pip install -r requirements.txt",
+                        'CMD ["python", "app.py"]',
+                    ]),
+                    "dockerfile",
+                )
+                # JSON (complete and page-split continuation) vs Python dict literals vs prompt templates
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "{",
+                        '  "interface": "GigabitEthernet0/1",',
+                        '  "subnet_mask": null,',
+                        '  "mtu": 1500',
+                        "}",
+                    ]),
+                    "json",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        '  "subnet_mask": null,',
+                        '  "mac_address": "0000.0c07.ac01",',
+                        '  "mtu": 1500',
+                        "}",
+                    ]),
+                    "json",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "INTERFACE_SCHEMA = {",
+                        '    "type": "object",',
+                        '    "properties": {',
+                        '        "interface": {"type": "string"},',
+                        '        "mtu": {"type": ["integer", "null"]}',
+                        "    },",
+                    ]),
+                    "python",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language(
+                        [
+                            '        "ip_address",',
+                            '        "mtu"',
+                            "    ],",
+                            '    "additionalProperties": False',
+                            "}",
+                        ],
+                        book_langs=("python",),
+                    ),
+                    "python",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "ROLE:",
+                        "You are a Network Operations Center analyst triaging network alerts.",
+                        "",
+                        "CONTEXT:",
+                        "Use only the alert text and provided device context.",
+                    ]),
+                    "",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "RACE Prompt Engineering Workshop",
+                        "============================================================",
+                        "",
+                        "Framework:",
+                        "  R - Role",
+                        "  A - Anchors",
+                        "",
+                        "Goal:",
+                        "  Show why vague prompts fail for network automation use cases.",
+                    ]),
+                    "",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "schema_review:",
+                        '  object_name: "bgp_summary"',
+                        "  required_fields:",
+                        "    - device",
+                        "    - total_peers",
+                    ]),
+                    "yaml",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "import React from 'react';",
+                        "const App = () => console.log('hi');",
+                    ]),
+                    "javascript",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "interface User { id: number; name: string; }",
+                        "const load = (id: number): Promise<User> => fetch('/u/' + id);",
+                    ], hint="javascript"),
+                    "typescript",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "package main",
+                        'import "fmt"',
+                        "func main() {",
+                        "    x := 42",
+                        "    fmt.Println(x)",
+                        "}",
+                    ]),
+                    "go",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "fn main() {",
+                        "    let mut v = vec![1, 2, 3];",
+                        '    println!("{:?}", v);',
+                        "}",
+                    ]),
+                    "rust",
+                )
+                self.assertEqual(
+                    pdf_code.detect_code_language([
+                        "#include <iostream>",
+                        "int main() { std::cout << 1 << std::endl; }",
+                    ], hint="c"),
+                    "cpp",
+                )
+                self.assertEqual(pdf_code.detect_code_language(['{"name": "ci", "on": ["push"]}']), "json")
+                self.assertEqual(pdf_code.detect_code_language(["SELECT id, name FROM runners WHERE os = 'ubuntu' ORDER BY id;"]), "sql")
+                self.assertEqual(pdf_code.detect_code_language(["Get-ChildItem -Path C:\\Logs | Where-Object { $_.Length -gt 100 }"]), "powershell")
+                self.assertEqual(pdf_code.detect_code_language(['[tool.ruff]', 'line-length = 120', 'select = ["E", "F"]']), "toml")
+                self.assertEqual(pdf_code.detect_code_language(['resource "aws_s3_bucket" "logs" {', '  bucket = "demo"', '}']), "hcl")
+                self.assertEqual(pdf_code.detect_code_language(["diff --git a/a.py b/a.py", "--- a/a.py", "+++ b/a.py", "@@ -1,2 +1,2 @@"]), "diff")
+                self.assertEqual(pdf_code.detect_code_language(["--snip--"]), "")
+                # Untagged fenced block in Markdown gets auto-tagged cleanly without server-side Pygments bloat
+                ch_untagged = reader_parser._build_chapter_from_markdown(
+                    0, "Code", "```\n" + "\n".join(gha_yaml) + "\n```", []
+                )
+                self.assertIn('data-lang="yaml"', ch_untagged.rendered_html)
+                self.assertNotIn("codehilite", ch_untagged.rendered_html)
+
+                # Without a Conventions page, left-margin icons still fall back by accent color (blue=Note, orange=Warning)
+                doc_noconv = pymupdf.open()
+                pnc = doc_noconv.new_page(width=612, height=792)
+                pnc.insert_text((72, 80), "Body paragraph describing socket timeouts in network daemons.", fontsize=10.5, fontname="helv")
+                _draw_blue_bird(pnc, 116)
+                pnc.insert_text((138, 126), "Editing the Workflow File's Path", fontsize=10.0, fontname="hebo")
+                pnc.insert_text((138, 141), "Socket keepalive intervals default to two hours on most Linux kernels.", fontsize=10.0, fontname="helv")
+                pnc.insert_text((72, 185), "Configure explicit read deadlines before accepting untrusted peers.", fontsize=10.5, fontname="helv")
+                pnc.insert_image(pymupdf.Rect(72, 215, 118, 261), pixmap=scorp_pix)
+                pnc.insert_text((138, 229), "Leaving read timeouts unset allows slowloris clients to exhaust workers.", fontsize=10.0, fontname="helv")
+                noconv_bytes = doc_noconv.tobytes()
+                doc_noconv.close()
+                noconv_book, _ = reader_parser.parse_book_bytes(noconv_bytes, "noconv_book.pdf")
+                plan_nc = pdf_layout.prepare_pdf_page_plan(noconv_book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan_nc.img_items, [])
+                self.assertEqual(plan_nc.mode, "direct-regions")
+                h_nc = pdf_layout.assemble_regions_markdown(plan_nc.regions)
+                self.assertIn("> **Note: Editing the Workflow File's Path**\n>\n> Socket keepalive", h_nc)
+                self.assertIn("> **Warning**", h_nc)
+                storage.delete_cached_book(noconv_book.book_id)
 
                 storage.delete_cached_book(qr_book.book_id)
 
@@ -2065,9 +2921,12 @@ class TestCore(unittest.TestCase):
                 pgap.insert_text((166, 120), "self.tools_map:", fontsize=9.0, fontname="cour", color=(0.7, 0.4, 0.1))
                 pgap.insert_text((80, 136), "return", fontsize=9.0, fontname="cour", color=(0.5, 0.1, 0.6))
                 pgap.insert_text((118, 136), "None", fontsize=9.0, fontname="cour", color=(0.1, 0.5, 0.7))
-                hybrid_gap = reader_parser._extract_hybrid_markdown(pgap, [])
+                gap_prof = pdf_profile.BookProfile(book_id="gap", page_count=1)
+                gap_regs = pdf_layout._extract_page_regions(pgap, 0, gap_prof, [], pdf_profile.get_clean_text_dict(pgap), [], [], [], [])
                 doc_gap.close()
-                self.assertIsNotNone(hybrid_gap)
+                self.assertIsNotNone(gap_regs)
+                assert gap_regs is not None
+                hybrid_gap = pdf_layout.assemble_regions_markdown(gap_regs)
                 self.assertIn("if tool_name in self.tools_map:", hybrid_gap)
                 self.assertIn("return None", hybrid_gap)
                 self.assertNotIn("inself", hybrid_gap)
@@ -2084,9 +2943,14 @@ class TestCore(unittest.TestCase):
                 phid.insert_text((136, 90), "is only useful if the model can inspect it cleanly.", fontsize=10.5, fontname="helv")
                 phid.draw_rect(pymupdf.Rect(72, 120, 480, 140), fill=(0.15, 0.16, 0.22))
                 phid.insert_text((82, 134), "python3 examples/tool_loop.py", fontsize=9.0, fontname="cour", color=(1, 1, 1))
-                hybrid_hid = reader_parser._extract_hybrid_markdown(phid, phid.get_drawings())
+                hid_prof = pdf_profile.BookProfile(book_id="hid", page_count=1)
+                hid_regs = pdf_layout._extract_page_regions(
+                    phid, 0, hid_prof, phid.get_drawings(), pdf_profile.get_clean_text_dict(phid), [], [], [], []
+                )
                 doc_hid.close()
-                self.assertIsNotNone(hybrid_hid)
+                self.assertIsNotNone(hid_regs)
+                assert hid_regs is not None
+                hybrid_hid = pdf_layout.assemble_regions_markdown(hid_regs)
                 self.assertIn("A tool result is only useful", hybrid_hid)
                 self.assertNotIn("idx_8b961f99", hybrid_hid)
                 self.assertNotIn("idx_invis123", hybrid_hid)
@@ -2138,10 +3002,20 @@ class TestCore(unittest.TestCase):
         """Verify Chapter.parse_source round-trips, records parser/model, and renders cleanly without polluting rendered_html."""
         import routes
 
-        # Legacy cache dict without parse_source loads cleanly
-        legacy = Chapter.from_dict({"chapter_id": 0, "title": "Page 1", "rendered_html": '<h1 class="reader-chapter-title">Page 1</h1><p>Hi</p>'})
-        self.assertEqual(legacy.parse_source, "")
-        self.assertNotIn("parse-source-badge", routes.render_chapter_html(legacy))
+        # Chapter with empty parse_source omits badge cleanly
+        untagged = Chapter.from_dict({"chapter_id": 0, "title": "Page 1", "rendered_html": '<h1 class="reader-chapter-title">Page 1</h1><p>Hi</p>'})
+        self.assertEqual(untagged.parse_source, "")
+        self.assertNotIn("parse-source-badge", routes.render_chapter_html(untagged))
+
+        # Vision region helpers pass max_tokens cleanly through post_vision_completion_async
+        with patch.object(llm, "post_chat_completion_async", new_callable=AsyncMock, return_value="| A | B |\n| --- | --- |\n| 1 | 2 |") as mock_post:
+            tbl_md = asyncio.run(llm.llm_parse_table_region_async(b"\xff\xd8\xff\xd9", llm_url="http://localhost:8080"))
+            self.assertIn("| A | B |", tbl_md)
+            self.assertEqual(mock_post.call_args.args[1]["max_tokens"], 2048)
+        with patch.object(llm, "post_chat_completion_async", new_callable=AsyncMock, return_value="1|Note\n2|Warning") as mock_post2:
+            roles = asyncio.run(llm.llm_classify_conventions_page_async(b"\xff\xd8\xff\xd9", ["Icon 1", "Icon 2"], llm_url="http://localhost:8080"))
+            self.assertEqual(roles, {1: "Note", 2: "Warning"})
+            self.assertEqual(mock_post2.call_args.args[1]["max_tokens"], 256)
 
         # Direct text + Vision model badges render inside h1.reader-chapter-title without mutating chapter.rendered_html
         ch_text = Chapter(chapter_id=0, title="Page 1", rendered_html='<h1 class="reader-chapter-title">Page 1</h1><p>Hello</p>', parse_source="text")
@@ -2303,19 +3177,15 @@ class TestCore(unittest.TestCase):
                 book, from_cache = reader_parser.parse_book_bytes(pdf_bytes, "toc_restore.pdf")
                 self.assertFalse(from_cache)
                 # Direct TOC when use_text_layer=True
-                mode_direct, ch_direct, jpg_direct, *_ = reader_parser._prepare_pdf_page(
-                    book, 0, "Page 1", "Contents", "Original", use_text_layer=True
-                )
-                self.assertEqual(mode_direct, "direct-toc")
-                self.assertIsNotNone(ch_direct)
-                self.assertIsNone(jpg_direct)
-                # Forced Vision when use_text_layer=False must route TOC to Vision ("toc" + page_jpg)
-                mode_vis, ch_vis, jpg_vis, *_ = reader_parser._prepare_pdf_page(
-                    book, 0, "Page 1", "Contents", "Original", use_text_layer=False
-                )
-                self.assertEqual(mode_vis, "toc")
-                self.assertIsNone(ch_vis)
-                self.assertIsNotNone(jpg_vis)
+                plan_direct = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "Contents", "Original", use_text_layer=True)
+                self.assertEqual(plan_direct.mode, "direct-toc")
+                self.assertIsNotNone(plan_direct.direct_chapter)
+                self.assertIsNone(plan_direct.page_jpg)
+                # Forced Vision when use_text_layer=False must route TOC to Vision ("vision-toc" + page_jpg)
+                plan_vis = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "Contents", "Original", use_text_layer=False)
+                self.assertEqual(plan_vis.mode, "vision-toc")
+                self.assertIsNone(plan_vis.direct_chapter)
+                self.assertIsNotNone(plan_vis.page_jpg)
 
                 # Delete source.pdf, then re-upload same PDF -> must restore source.pdf on disk
                 src_pdf = storage.book_source_pdf_path(book.book_id)
