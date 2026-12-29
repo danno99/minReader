@@ -771,14 +771,27 @@ def _merge_spans_into_rows(
 
 
 def _extract_goto_links(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, int]]:
-    """Return internal LINK_GOTO (rect, 0-based dest page) annotations on `page`."""
+    """Return internal LINK_GOTO / LINK_NAMED (rect, 0-based dest page) annotations on `page`."""
     links: list[tuple[pymupdf.Rect, int]] = []
+    named_map: dict | None = None
     try:
         for lk in page.get_links() or ():
-            if lk.get("kind") == pymupdf.LINK_GOTO and isinstance(lk.get("page"), int):
-                rect = lk.get("from")
-                if rect is not None:
-                    links.append((pymupdf.Rect(rect), int(lk["page"])))
+            rect = lk.get("from")
+            if rect is None:
+                continue
+            kind = lk.get("kind")
+            if kind == pymupdf.LINK_GOTO and isinstance(lk.get("page"), int):
+                links.append((pymupdf.Rect(rect), int(lk["page"])))
+            elif kind == pymupdf.LINK_NAMED:
+                name = lk.get("name")
+                if not name:
+                    continue
+                if named_map is None:
+                    doc = getattr(page, "parent", None)
+                    named_map = doc.resolve_names() if doc is not None and hasattr(doc, "resolve_names") else {}
+                dest = named_map.get(name) if isinstance(named_map, dict) else None
+                if isinstance(dest, dict) and isinstance(dest.get("page"), int):
+                    links.append((pymupdf.Rect(rect), int(dest["page"])))
     except Exception:
         pass
     links.sort(key=lambda item: item[0].y0)
@@ -1169,6 +1182,24 @@ def classify_pdf_page(
         else:
             return "toc"
 
+    # Hyperlinked Markdown/HTML-to-PDF TOCs (no printed page numbers, but clickable LINK_GOTO entries)
+    if (gt_is_toc or top_heading_toc or allow_short_toc_continuation) and long_prose_rows == 0:
+        goto_links = _extract_goto_links(page)
+        if len(goto_links) >= 4:
+            linked_dests: list[int] = []
+            for r in full_rows:
+                if _TOC_HEADING_RE.match(r.text):
+                    continue
+                dest = _find_link_for_rect(pymupdf.Rect(r.x0, r.y0, r.x1, r.y1), goto_links)
+                if dest is not None:
+                    linked_dests.append(dest)
+            if (
+                len(linked_dests) >= 4
+                and len(set(linked_dests)) >= 3
+                and (len(linked_dests) / max(1, len(full_rows))) >= 0.45
+            ):
+                return "toc"
+
     return "prose"
 
 
@@ -1226,6 +1257,9 @@ def extract_toc_from_pdf_page(
     elif canon_hd is not None:
         page_heading = canon_hd
         start_idx = 1
+    elif len(rows) >= 2 and _TOC_HEADING_RE.match(rows[1].text):
+        page_heading = rows[1].text
+        start_idx = 2
 
     body_rows = rows[start_idx:]
     if not body_rows:
@@ -1412,11 +1446,12 @@ def extract_toc_from_pdf_page(
         # Safety belt: drop any self-referential running header like "Table of Contents  7" on page 7 itself.
         if _TOC_HEADING_RE.match(title) and pdf_idx == page.number:
             continue
+        disp_lbl = page_lbl or (str(pdf_idx + 1) if pdf_idx is not None else "")
         items.append(
             TocItem(
                 level=lvl,
                 title=title,
-                page_label=page_lbl,
+                page_label=disp_lbl,
                 pdf_page_idx=pdf_idx,
                 is_heading=is_heading,
                 is_bold=r.is_bold and not is_heading,

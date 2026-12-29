@@ -2602,25 +2602,29 @@ class TestCore(unittest.TestCase):
                 self.assertLess(col_prof.odd_margins.bottom_cutoff_frac, 0.86)
 
                 plan_p90 = pdf_layout.prepare_pdf_page_plan(col_book, 9, "Page 10", "", "Original", use_text_layer=True)
-                self.assertEqual(plan_p90.mode, "hybrid-tables")
-                self.assertEqual(len(plan_p90.table_crops), 1)
+                self.assertEqual(plan_p90.mode, "direct-regions")
+                self.assertEqual(plan_p90.table_crops, [])
                 self.assertEqual(plan_p90.img_items, [])
                 self.assertTrue(any("Chapter 5: Runners" in m for m in plan_p90.margin_lines))
                 self.assertIsNotNone(plan_p90.clip_rect)
                 assert plan_p90.clip_rect is not None
                 self.assertLess(plan_p90.clip_rect.y1, 556.0)
 
-                table_md = "| Environment | YAML label | Included software |\n| --- | --- | --- |\n| Ubuntu 22.04 | `ubuntu-latest` | ubuntu-22.04 |"
                 with patch.object(
-                    reader_parser, "llm_parse_table_region_async", new_callable=AsyncMock, return_value=table_md
+                    reader_parser, "llm_parse_table_region_async", new_callable=AsyncMock
                 ) as mock_tbl, patch.object(
                     reader_parser, "llm_parse_page_async", new_callable=AsyncMock
                 ) as mock_full_vlm:
                     ch_p90 = asyncio.run(reader_parser.parse_pdf_page_async(col_book, 9, use_text_layer=True))
-                    mock_tbl.assert_awaited_once()
+                    mock_tbl.assert_not_called()
                     mock_full_vlm.assert_not_called()
-                    self.assertTrue(ch_p90.parse_source.startswith("hybrid-table"))
+                    self.assertEqual(ch_p90.parse_source, "text")
                     self.assertIn("<table>", ch_p90.rendered_html)
+                    self.assertIn("Environment", ch_p90.rendered_html)
+                    self.assertIn("YAML label", ch_p90.rendered_html)
+                    self.assertIn("Ubuntu 22.04", ch_p90.rendered_html)
+                    self.assertIn("ubuntu-latest", ch_p90.rendered_html)
+                    self.assertIn("Windows Server 2022", ch_p90.rendered_html)
                     self.assertIn("callout-warning", ch_p90.rendered_html)
                     self.assertIn("callout-note", ch_p90.rendered_html)
                     self.assertNotIn("Chapter 5: Runners", ch_p90.rendered_html)

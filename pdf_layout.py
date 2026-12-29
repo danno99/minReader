@@ -117,6 +117,12 @@ class ExtractedFigure:
 
 
 @dataclass(slots=True)
+class ExtractedTable:
+    rect: pymupdf.Rect
+    markdown: str = ""  # Non-empty when cleanly extracted directly; empty falls back to Vision
+
+
+@dataclass(slots=True)
 class PageRegion:
     kind: str  # "heading" | "prose" | "list" | "code" | "callout" | "figure" | "table"
     y0: float
@@ -540,7 +546,7 @@ def _extract_figures_and_icons(
     pymupdf.Rect,
     list[dict],
     list[tuple[float, float, float, float, str, float, bool]],
-    list[pymupdf.Rect],
+    list[ExtractedTable],
     list[tuple[pymupdf.Rect, str]],
     list[pymupdf.Rect],
     list[str],
@@ -597,6 +603,16 @@ def _extract_figures_and_icons(
         drawings = []
         body_drawings = []
 
+    def _is_vector_bullet_dot(dr: pymupdf.Rect) -> bool:
+        """Return True for tiny glyph-sized vector bullet dots/squares (e.g. Chrome/HTML-to-PDF lists)."""
+        if dr.width > 7.5 or dr.height > 7.5:
+            return False
+        cy = (dr.y0 + dr.y1) * 0.5
+        return any(
+            s[1] - 3.0 <= cy <= s[3] + 3.0 and (dr.x1 - 1.0) <= s[0] <= (dr.x1 + 22.0) and s[4].strip()
+            for s in spans
+        )
+
     drawing_rects = [dr for d in drawings if (dr := d.get("rect")) is not None]
     non_rule_drawings = [
         dr
@@ -605,6 +621,7 @@ def _extract_figures_and_icons(
         and not (dr.width >= pw * 0.45 and dr.height <= 3.0)
         and not (dr.width > pw * 0.90 and dr.height > ph * 0.85)
         and (dr.width >= 2.0 or dr.height >= 2.0)
+        and not _is_vector_bullet_dot(dr)
     ]
     body_h_rule_rects = [
         dr for d in body_drawings if (dr := d.get("rect")) is not None and dr.width >= pw * 0.45 and dr.height <= 3.0
@@ -985,7 +1002,7 @@ def _extract_figures_and_icons(
         return False
 
     # Detect genuine tables once via pure geometric line detection (use_layout=False avoids 300ms ONNX CPU inference!).
-    table_rects: list[pymupdf.Rect] = []
+    extracted_tables: list[ExtractedTable] = []
     if body_drawings:
         table_paths = [
             d
@@ -1011,14 +1028,31 @@ def _extract_figures_and_icons(
             for d in table_paths
             if (dr := d.get("rect")) is not None and dr.width >= 24.0 and dr.height >= 10.0
         )
+        h_seg_lines = sum(
+            1
+            for d in table_paths
+            if (dr := d.get("rect")) is not None and dr.width >= 24.0 and dr.height <= 3.0
+        )
+        v_seg_lines = sum(
+            1
+            for d in table_paths
+            if (dr := d.get("rect")) is not None and dr.height >= 12.0 and dr.width <= 3.0
+        )
         total_items = sum(len(d.get("items") or ()) for d in table_paths)
-        if table_paths and total_items <= 350 and (len(body_h_rule_rects) >= 2 or wide_bars >= 2 or grid_paths or cell_rects >= 4):
-            def _is_genuine_table(tbl: object) -> bool:
+        if table_paths and total_items <= 600 and (
+            len(body_h_rule_rects) >= 2
+            or wide_bars >= 2
+            or grid_paths
+            or cell_rects >= 4
+            or (cell_rects >= 2 and v_seg_lines >= 1)
+            or (h_seg_lines >= 3 and v_seg_lines >= 2)
+        ):
+            def _extract_genuine_rows(tbl: object) -> list[list[str | None]] | None:
                 if tbl.row_count < 2 or tbl.col_count < 2:  # type: ignore[attr-defined]
-                    return False
+                    return None
                 rows = tbl.extract() or ()  # type: ignore[attr-defined]
                 if not rows:
-                    return False
+                    return None
                 good_rows = 0
                 for row in rows:
                     raw_cells = [c.strip() for c in row if c and c.strip()]
@@ -1033,11 +1067,124 @@ def _extract_figures_and_icons(
                     ]
                     if len(distinct) >= 2:
                         good_rows += 1
-                return good_rows >= 2 and (good_rows / len(rows)) >= 0.45
+                if good_rows >= 2 and (good_rows / len(rows)) >= 0.45:
+                    return rows
+                return None
+
+            def _format_table_markdown(
+                tbl: object,
+                raw_rows: list[list[str | None]],
+                raw_bbox: pymupdf.Rect,
+                snapped_rect: pymupdf.Rect,
+            ) -> str:
+                """Format a clean PyMuPDF Table directly into a GitHub-Flavored Markdown pipe table (zero LLM)."""
+                def _clean_cell(val: str | None) -> str:
+                    if not val:
+                        return ""
+                    lines = [ln.strip() for ln in val.splitlines() if ln.strip()]
+                    if not lines:
+                        return ""
+                    merged = lines[0]
+                    for nxt in lines[1:]:
+                        merged = join_prose_lines(merged, nxt)
+                    return _WS_RE.sub(" ", merged).strip().replace("|", "\\|")
+
+                # Split unruled multi-row blocks (e.g. a 2-row table where Row 1 holds N parallel lines per column).
+                expanded_rows: list[list[str | None]] = []
+                for row in raw_rows:
+                    cell_lines = [[ln.strip() for ln in (c or "").splitlines() if ln.strip()] for c in row]
+                    non_empty_counts = [len(lines) for lines in cell_lines if lines]
+                    if len(non_empty_counts) >= 2 and non_empty_counts[0] >= 3 and len(set(non_empty_counts)) == 1:
+                        for sub_i in range(non_empty_counts[0]):
+                            expanded_rows.append([lines[sub_i] if lines else "" for lines in cell_lines])
+                    elif any(cnt >= 6 for cnt in non_empty_counts):
+                        # Unruled multi-row block with mismatched wrapping across columns -> fall back to Vision.
+                        return ""
+                    else:
+                        expanded_rows.append(list(row))
+
+                grid: list[list[str]] = [[_clean_cell(c) for c in row] for row in expanded_rows]
+                # If snapped_rect expanded upward to include a dark header bar above raw_bbox, recover header cells from spans.
+                if snapped_rect.y0 < raw_bbox.y0 - 6.0 and grid:
+                    col_bounds: list[tuple[float, float]] = []
+                    tbl_rows = getattr(tbl, "rows", None) or ()
+                    if tbl_rows:
+                        for cell_box in getattr(tbl_rows[0], "cells", ()) or ():
+                            if cell_box is not None:
+                                col_bounds.append((float(cell_box[0]), float(cell_box[2])))
+                            else:
+                                col_bounds.append((snapped_rect.x0, snapped_rect.x1))
+                    if len(col_bounds) == len(grid[0]):
+                        hdr_cells = [""] * len(col_bounds)
+                        hdr_spans = [
+                            s
+                            for s in spans
+                            if snapped_rect.x0 - 2.0 <= (s[0] + s[2]) * 0.5 <= snapped_rect.x1 + 2.0
+                            and snapped_rect.y0 - 2.0 <= (s[1] + s[3]) * 0.5 <= raw_bbox.y0 + 2.0
+                            and s[4].strip()
+                        ]
+                        hdr_spans.sort(key=lambda s: (round(s[1], 1), s[0]))
+                        for s in hdr_spans:
+                            scx = (s[0] + s[2]) * 0.5
+                            best_ci = min(
+                                range(len(col_bounds)),
+                                key=lambda ci: 0.0
+                                if col_bounds[ci][0] - 4.0 <= scx <= col_bounds[ci][1] + 4.0
+                                else min(abs(scx - col_bounds[ci][0]), abs(scx - col_bounds[ci][1])),
+                            )
+                            tok = _WS_RE.sub(" ", s[4]).strip().replace("|", "\\|")
+                            if tok:
+                                hdr_cells[best_ci] = f"{hdr_cells[best_ci]} {tok}".strip() if hdr_cells[best_ci] else tok
+                        if sum(1 for c in hdr_cells if c) >= 2:
+                            grid.insert(0, hdr_cells)
+
+                # Prune completely empty rows and completely empty columns
+                grid = [r for r in grid if any(r)]
+                if len(grid) < 2:
+                    return ""
+                n_cols = max(len(r) for r in grid)
+                grid = [r + [""] * (n_cols - len(r)) for r in grid]
+                keep_cols = [ci for ci in range(n_cols) if any(r[ci] for r in grid)]
+                if len(keep_cols) < 2:
+                    return ""
+                grid = [[r[ci] for ci in keep_cols] for r in grid]
+
+                # Collapse phantom whitespace-split columns (empty header + sparse body spillover into col ci from ci-1).
+                body_rows = grid[1:]
+                ci = 1
+                while ci < len(grid[0]) and len(grid[0]) > 2:
+                    if not grid[0][ci]:
+                        non_empty_body = [ri for ri, r in enumerate(body_rows) if r[ci]]
+                        if non_empty_body and len(non_empty_body) <= max(1, len(body_rows) // 2) and all(
+                            body_rows[ri][ci - 1] for ri in non_empty_body
+                        ):
+                            for r in grid:
+                                if r[ci]:
+                                    r[ci - 1] = f"{r[ci - 1]} {r[ci]}".strip() if r[ci - 1] else r[ci]
+                                del r[ci]
+                            continue
+                    ci += 1
+
+                # Fall back to Vision if cells contain math symbols or replacement glyphs
+                joined_all = " ".join(c for r in grid for c in r if c)
+                if "\ufffd" in joined_all or _MATH_CHAR_RE.search(joined_all):
+                    return ""
+
+                md_lines = [
+                    "| " + " | ".join(grid[0]) + " |",
+                    "| " + " | ".join("---" for _ in grid[0]) + " |",
+                ]
+                for row in grid[1:]:
+                    md_lines.append("| " + " | ".join(row) + " |")
+                return "\n".join(md_lines)
 
             try:
                 tables = page.find_tables(paths=table_paths, use_layout=False)
-                found_tables = [t for t in (tables.tables if tables and tables.tables else ()) if _is_genuine_table(t)]
+                found_tables: list[tuple[object, list[list[str | None]]]] = []
+                for t in tables.tables if tables and tables.tables else ():
+                    rows_ok = _extract_genuine_rows(t)
+                    if rows_ok is not None:
+                        found_tables.append((t, rows_ok))
                 if not found_tables and len(body_h_rule_rects) >= 2:
                     # Booktabs / O'Reilly tables use thin horizontal rules + aligned columns without vertical dividers.
                     rule_paths = [
@@ -1056,9 +1203,12 @@ def _extract_figures_and_icons(
                         else None
                     )
                     if h_tables and h_tables.tables:
-                        found_tables = [t for t in h_tables.tables if _is_genuine_table(t)]
-                for t in found_tables:
-                    tr = pymupdf.Rect(t.bbox) & page.rect
+                        for t in h_tables.tables:
+                            rows_ok = _extract_genuine_rows(t)
+                            if rows_ok is not None:
+                                found_tables.append((t, rows_ok))
+                for t, rows_ok in found_tables:
+                    tr = pymupdf.Rect(t.bbox) & page.rect  # type: ignore[attr-defined]
                     if not tr.is_empty and tr.width >= pw * 0.25 and tr.height >= 24.0:
                         # Snap table rect to enclose its dark header fill bar & full-width row rules.
                         tx0, ty0, tx1, ty1 = tr.x0, tr.y0, tr.x1, tr.y1
@@ -1071,18 +1221,25 @@ def _extract_figures_and_icons(
                                 ty0 = min(ty0, dr.y0)
                                 tx1 = max(tx1, dr.x1)
                                 ty1 = max(ty1, dr.y1)
-                        table_rects.append(pymupdf.Rect(tx0, ty0, tx1, ty1) & page.rect)
+                        snapped = pymupdf.Rect(tx0, ty0, tx1, ty1) & page.rect
+                        direct_md = _format_table_markdown(t, rows_ok, tr, snapped)
+                        extracted_tables.append(ExtractedTable(rect=snapped, markdown=direct_md))
             except Exception:
                 pass
+
+    table_rects = [t.rect for t in extracted_tables]
 
     for rect in merged_t2:
         if rect.width < 48 or rect.height < 14 or rect.get_area() < 1800:
             continue
-        sub_count = sum(
-            1
+        inner_drs = [
+            dr
             for dr in non_rule_drawings
             if not (rect & dr).is_empty and (rect & dr).get_area() / max(1.0, dr.get_area()) > 0.5
-        )
+        ]
+        sub_count = len(inner_drs)
+        if inner_drs and all(dr.width <= 8.0 and dr.height <= 8.0 for dr in inner_drs):
+            continue
         is_short_strip = rect.width >= 96 and rect.height >= 14 and rect.get_area() >= 1800 and sub_count >= 2
         if not is_short_strip and (rect.height < 36 or rect.get_area() < 3600):
             continue
@@ -1179,6 +1336,15 @@ def _extract_figures_and_icons(
         else:
             ink_rect = band_rect
         _store_image("vec", png_bytes, ink_rect, band_rect)
+
+    if extracted_tables:
+        for y0, x0, y1, x1, mid, _band_r in positioned:
+            f_rect = pymupdf.Rect(x0, y0, x1, y1)
+            for tbl in extracted_tables:
+                inter = f_rect & tbl.rect
+                if not inter.is_empty and inter.get_area() / max(1.0, min(f_rect.get_area(), tbl.rect.get_area())) > 0.40:
+                    superseded_ids.add(mid)
+                    break
 
     if superseded_ids:
         positioned = [p for p in positioned if p[4] not in superseded_ids]
@@ -1285,7 +1451,7 @@ def _extract_figures_and_icons(
         clip_rect,
         drawings,
         page_rows,
-        table_rects,
+        extracted_tables,
         detected_admonitions,
         all_icon_rects,
         margin_lines,
@@ -1300,14 +1466,14 @@ def _extract_page_regions(
     drawings: list[dict],
     raw_dict: dict,
     figures: list[ExtractedFigure],
-    table_rects: list[pymupdf.Rect],
+    tables: list[ExtractedTable],
     admonitions: list[tuple[pymupdf.Rect, str]],
     all_icon_rects: list[pymupdf.Rect],
     *,
     has_raw_images: bool = True,
     out_callout: list[bool] | None = None,
 ) -> list[PageRegion] | None:
-    """Build ordered typed PageRegions deterministically (supporting figures, callouts, code, and delegated tables).
+    """Build ordered typed PageRegions deterministically (supporting figures, callouts, code, and direct/fallback tables).
 
     Returns None when the page genuinely requires full-page Vision (scanned, math-heavy, multi-column, shaded
     custom callouts, side-by-side figure grids, or unaccounted complex graphics).
@@ -1315,6 +1481,7 @@ def _extract_page_regions(
     pw, ph = page.rect.width, page.rect.height
     if pw <= 0 or ph <= 0:
         return None
+    table_rects = [t.rect for t in tables]
     if len(table_rects) > 3 or any(tr.height > ph * 0.72 for tr in table_rects):
         return None
     # Side-by-side multi-figure grids route to Vision so left/right captions pair cleanly.
@@ -1750,6 +1917,24 @@ def _extract_page_regions(
     def _has_intervening_slot(y_top: float, y_bot: float) -> bool:
         return any(sy1 > y_top + 2.0 and sy0 < y_bot - 2.0 for sy0, sy1 in slot_ys)
 
+    # Collect tiny vector bullet dots (e.g. Chrome/HTML-to-PDF lists where bullets are drawn as 3-6pt circles/squares).
+    vec_bullet_rects = [
+        dr
+        for d in drawings
+        if (dr := d.get("rect")) is not None
+        and is_visible_drawing(d, pw, ph)
+        and (dr.width >= 1.5 or dr.height >= 1.5)
+        and dr.width <= 7.5
+        and dr.height <= 7.5
+    ]
+    vec_bullet_min_x0: float | None = None
+
+    def _has_vec_bullet(lx0: float, ly0: float, ly1: float) -> bool:
+        return bool(vec_bullet_rects) and any(
+            (ly0 - 3.0) <= (br.y0 + br.y1) * 0.5 <= (ly1 + 3.0) and (br.x1 - 1.0) <= lx0 <= (br.x1 + 22.0)
+            for br in vec_bullet_rects
+        )
+
     regions: list[PageRegion] = []
     idx = 0
     prev_y1: float | None = None
@@ -1945,10 +2130,16 @@ def _extract_page_regions(
         )
         bm = _BULLET_PREFIX_RE.match(plain)
         om = None if (bm or in_mid_sentence) else _ORDERED_PREFIX_RE.match(plain)
-        if bm or om:
+        has_vec_b = not bm and not om and _has_vec_bullet(x0, y0, y1)
+        if bm or om or has_vec_b:
             if bm:
                 prefix_len = len(plain) - len(bm.group(2))
                 item_md = f"- {_format_prose_line(_strip_span_prefix(sp_list, prefix_len))}"
+            elif has_vec_b:
+                if vec_bullet_min_x0 is None or x0 < vec_bullet_min_x0:
+                    vec_bullet_min_x0 = x0
+                nest_lvl = min(3, max(0, round((x0 - vec_bullet_min_x0) / 16.0)))
+                item_md = f"{'  ' * nest_lvl}- {_format_prose_line(sp_list)}"
             else:
                 assert om is not None
                 num = om.group(1) or om.group(2)
@@ -2073,11 +2264,11 @@ def _extract_page_regions(
         prev_y1, prev_x0, prev_x1, prev_plain, prev_h = y1, x0, x1, plain, line_h
         idx += 1
 
-    # Interleave extracted Figures & delegated Tables into strict top-to-bottom reading order!
+    # Interleave extracted Figures & Tables into strict top-to-bottom reading order!
     for f_idx, fig in enumerate(figures, start=1):
         regions.append(PageRegion(kind="figure", y0=fig.ink_rect.y0, y1=fig.ink_rect.y1, markdown=f"[[FIGURE_{f_idx}]]"))
-    for tr in table_rects:
-        regions.append(PageRegion(kind="table", y0=tr.y0, y1=tr.y1, markdown="", table_rect=tr))
+    for tbl in tables:
+        regions.append(PageRegion(kind="table", y0=tbl.rect.y0, y1=tbl.rect.y1, markdown=tbl.markdown, table_rect=tbl.rect))
     regions.sort(key=lambda r: r.y0)
 
     if not regions:
@@ -2089,13 +2280,17 @@ def _extract_page_regions(
 
 
 def assemble_regions_markdown(regions: list[PageRegion], table_markdowns: dict[int, str] | None = None) -> str:
-    """Stitch ordered PageRegions (plus optional Vision-rendered table blocks) into clean Markdown."""
+    """Stitch ordered PageRegions (plus optional Vision-rendered fallback table blocks) into clean Markdown."""
     out_parts: list[str] = []
     prev_kind: str | None = None
     for idx, reg in enumerate(regions):
-        md = (table_markdowns.get(idx, "") if table_markdowns is not None else reg.markdown) if reg.kind == "table" else reg.markdown
-        md = md.strip()
-        if not md:
+        md = (
+            (table_markdowns.get(idx) or reg.markdown)
+            if (reg.kind == "table" and table_markdowns is not None)
+            else reg.markdown
+        )
+        md = md.rstrip() if reg.kind == "list" else md.strip()
+        if not md.strip():
             continue
         if out_parts:
             out_parts.append("\n" if (reg.kind == "list" and prev_kind == "list") else "\n\n")
@@ -2196,7 +2391,7 @@ def prepare_pdf_page_plan(
                 clip_rect,
                 drawings,
                 page_rows,
-                table_rects,
+                extracted_tables,
                 admonitions,
                 all_icon_rects,
                 margin_lines,
@@ -2266,14 +2461,18 @@ def prepare_pdf_page_plan(
                     drawings,
                     clean_text_dict,
                     figures,
-                    table_rects,
+                    extracted_tables,
                     admonitions,
                     all_icon_rects,
                     has_raw_images=bool(raw_images),
                     out_callout=vision_callout_probe,
                 )
                 if regions is not None:
-                    table_indices = [ri for ri, reg in enumerate(regions) if reg.kind == "table" and reg.table_rect is not None]
+                    table_indices = [
+                        ri
+                        for ri, reg in enumerate(regions)
+                        if reg.kind == "table" and reg.table_rect is not None and not reg.markdown.strip()
+                    ]
                     if table_indices:
                         # Crop ONLY each Table region (tightly clamped away from outside prose/captions) for focused Vision!
                         table_crops: list[tuple[int, bytes]] = []

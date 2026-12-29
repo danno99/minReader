@@ -331,6 +331,183 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(kind, "toc")
         doc.close()
 
+    def test_math_table_falls_back_to_hybrid_vision(self) -> None:
+        """Tables containing math symbols fall back to hybrid-tables Vision while clean tables stay direct."""
+        doc = pymupdf.open()
+        page = doc.new_page(width=504, height=666)
+        page.insert_text((60, 50), "Summary of complexity bounds for the algorithm:", fontsize=10.5)
+        # Grid table with a math symbol (≤) in a cell
+        for y in (70, 92, 114, 136):
+            page.draw_line((60, y), (420, y), color=(0.3, 0.3, 0.3), width=0.6)
+        for x in (60, 200, 420):
+            page.draw_line((x, 70), (x, 136), color=(0.3, 0.3, 0.3), width=0.6)
+        page.insert_text((68, 85), "Method", fontsize=9.5)
+        page.insert_text((208, 85), "Bound", fontsize=9.5)
+        page.insert_text((68, 107), "Fast", fontsize=9.5)
+        page.insert_text((208, 107), "x \u00b1 2 \u00d7 n log n", fontsize=9.5)
+        page.insert_text((68, 129), "Exact", fontsize=9.5)
+        page.insert_text((208, 129), "O(n^2)", fontsize=9.5)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "math_table.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "hybrid-tables")
+                self.assertEqual(len(plan.table_crops), 1)
+                storage.delete_cached_book(book.book_id)
+
+    def test_segmented_line_grid_table_extracts_directly(self) -> None:
+        """Packt/InDesign grid tables drawn with individual per-cell line segments extract directly as Markdown."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        xs = [54, 174, 314, 450]
+        ys = [90, 114, 152, 190, 236, 286]
+        for y in ys:
+            for i in range(len(xs) - 1):
+                p.draw_line((xs[i], y), (xs[i + 1], y), color=(0, 0, 0), width=0.5)
+        for x in xs:
+            for j in range(len(ys) - 1):
+                p.draw_line((x, ys[j]), (x, ys[j + 1]), color=(0, 0, 0), width=0.5)
+        rows = [
+            ("System type", "What it does well", "Where it needs care"),
+            ("Chatbot", "Explains concepts and\nsummarizes provided text", "Does not know live state\nunless you provide it"),
+            ("Copilot", "Helps a human write code,\nprompts, or documentation", "Still depends on the user to\ndrive the workflow"),
+            ("Automation script", "Runs fixed logic with\npredictable inputs", "Struggles when the next step\ndepends on changing\ncontext"),
+            ("AI agent", "Uses tools and context to\nsupport investigation", "Needs validation, logging,\npermissions, and human\noversight"),
+        ]
+        for r_i, row in enumerate(rows):
+            for c_i, txt in enumerate(row):
+                for l_i, ln in enumerate(txt.splitlines()):
+                    p.insert_text((xs[c_i] + 6, ys[r_i] + 14 + l_i * 11), ln, fontsize=8.5, fontname="hebo" if r_i == 0 else "helv")
+        p.insert_text((54, 304), "Table 1.1: Comparing chatbots, copilots, automation scripts, and AI agents", fontsize=8.5, fontname="heit")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "packt_table.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                self.assertEqual(plan.table_crops, [])
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("| System type | What it does well | Where it needs care |", md)
+                self.assertIn("| Chatbot | Explains concepts and summarizes provided text | Does not know live state unless you provide it |", md)
+                self.assertIn("| AI agent | Uses tools and context to support investigation | Needs validation, logging, permissions, and human oversight |", md)
+                storage.delete_cached_book(book.book_id)
+
+    def test_unruled_multirow_table_splits_rows_and_suppresses_duplicate_figure(self) -> None:
+        """Tables with only header/footer rules split parallel multi-line cells into rows and suppress duplicate Figure images."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        # Shaded 2-column table with header box + single body box (no row dividers) and a "Figure 1.5" caption
+        p.draw_rect(pymupdf.Rect(72, 60, 432, 82), color=(0.3, 0.3, 0.3), fill=(0.85, 0.85, 0.85), width=0.6)
+        p.draw_rect(pymupdf.Rect(72, 82, 432, 230), color=(0.3, 0.3, 0.3), fill=(0.82, 0.93, 0.99), width=0.6)
+        p.draw_line((190, 60), (190, 230), color=(0.3, 0.3, 0.3), width=0.6)
+        p.insert_text((100, 74), "vector number", fontsize=8.5, fontname="helv")
+        p.insert_text((260, 74), "description", fontsize=8.5, fontname="helv")
+        entries = [
+            ("0", "divide error"),
+            ("1", "debug exception"),
+            ("2", "null interrupt"),
+            ("3", "breakpoint"),
+            ("14", "page fault"),
+            ("32-255", "maskable interrupts"),
+        ]
+        for idx, (num, desc) in enumerate(entries):
+            y = 100 + idx * 18
+            p.insert_text((120, y), num, fontsize=8.5, fontname="helv")
+            p.insert_text((205, y), desc, fontsize=8.5, fontname="helv")
+        p.insert_text((120, 250), "Figure 1.5  Intel processor event-vector table.", fontsize=8.5, fontname="hebo")
+        p.insert_text((72, 280), "In summary, interrupts are used throughout modern operating systems to handle asynchronous events.", fontsize=9.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "osc_fig15.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                self.assertEqual(plan.img_items, [])
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("| vector number | description |", md)
+                self.assertIn("| 0 | divide error |", md)
+                self.assertIn("| 14 | page fault |", md)
+                self.assertIn("| 32-255 | maskable interrupts |", md)
+                storage.delete_cached_book(book.book_id)
+
+    def test_vector_bullet_list_not_cropped_as_figure(self) -> None:
+        """Chrome/Markdown-to-PDF nested lists with vector bullet squares/circles must extract as text, never a figure."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((50, 70), "Build a Large Language Model (From Scratch)", fontsize=16, fontname="hebo")
+        items = [
+            (0, "5 Pretraining on Unlabeled Data"),
+            (1, "5.1.1 Using GPT to generate text"),
+            (1, "5.1.2 Calculating the text generation loss"),
+            (2, "Backpropagation"),
+            (1, "Cross entropy loss"),
+            (1, "Perplexity"),
+            (1, "5.1.3 Calculating the training and validation set losses"),
+            (2, "The cost of pretraining LLMs"),
+            (2, "Training with variable lengths"),
+        ]
+        for idx, (lvl, text) in enumerate(items):
+            y = 110 + idx * 18
+            bx = 70 + lvl * 20
+            p.draw_rect(pymupdf.Rect(bx, y - 5, bx + 3.5, y - 1.5), fill=(0, 0, 0))
+            p.insert_text((bx + 10, y), text, fontsize=10, fontname="helv", color=(0.05, 0.2, 0.8))
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "md_bullets.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                self.assertEqual(plan.img_items, [])
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("- 5 Pretraining on Unlabeled Data", md)
+                self.assertIn("  - 5.1.1 Using GPT to generate text", md)
+                self.assertIn("    - Backpropagation", md)
+                self.assertIn("  - Cross entropy loss", md)
+                self.assertNotIn("[[FIGURE_", md)
+                storage.delete_cached_book(book.book_id)
+
+    def test_hyperlinked_markdown_toc_populates_sidebar_without_page_numbers(self) -> None:
+        """Browser/Markdown-to-PDF TOCs with LINK_GOTO hyperlinks and no printed page numbers populate sidebar TOC."""
+        doc = pymupdf.open()
+        doc.new_page(width=595, height=842)
+        for i in range(1, 30):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((50, 70), f"Body page {i + 1}", fontsize=11)
+        p0 = doc[0]
+        p0.insert_text((50, 60), "Build a Large Language Model (From Scratch)", fontsize=15, fontname="hebo")
+        p0.insert_text((50, 88), "Table of Contents", fontsize=13, fontname="hebo")
+        entries = [
+            (0, "1. Understanding LLM", 3),
+            (0, "2. Working with Text Data", 8),
+            (1, "2.1 Understanding word embeddings", 9),
+            (1, "2.2 Tokenizing text", 12),
+            (0, "3. Coding Attention Mechanisms", 18),
+            (0, "4. Implementing a GPT model", 25),
+        ]
+        for idx, (lvl, title, target_page) in enumerate(entries):
+            y = 115 + idx * 20
+            x = 70 + lvl * 20
+            p0.insert_text((x, y), title, fontsize=10, fontname="helv", color=(0.05, 0.2, 0.8))
+            p0.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(x, y - 10, x + 220, y + 3), "page": target_page})
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        book = parser.open_pdf_lazy(pdf_bytes, "build_llm_md.pdf")
+        titles = [t for _lvl, t, _p in book.toc]
+        self.assertIn("1. Understanding LLM", titles)
+        self.assertIn("2. Working with Text Data", titles)
+        self.assertIn("3. Coding Attention Mechanisms", titles)
+        self.assertIn("4. Implementing a GPT model", titles)
+
 
 if __name__ == "__main__":
     unittest.main()
