@@ -12,23 +12,22 @@ import os
 import posixpath
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import ebooklib
-import markdown2
 import pymupdf
 from bs4 import BeautifulSoup, NavigableString
 from ebooklib import epub
 
 from config import (
     DEFAULT_LANGUAGE,
-    DEFAULT_LLM_API_KEY,
-    DEFAULT_LLM_MODEL,
-    DEFAULT_LLM_URL,
+    LLMConfig,
     chapter_divider_label,
     is_original_language,
 )
 from llm import (
+    PlainMarkdown,
     llm_parse_page_async,
     llm_parse_structured_page_async,
     llm_parse_table_region_async,
@@ -51,6 +50,7 @@ from pdf_profile import get_or_build_book_profile, maybe_verify_conventions_with
 from storage import (
     atomic_write_bytes,
     book_source_pdf_path,
+    get_book_generation,
     get_page_lock,
     load_cached_book,
     save_cached_book,
@@ -106,11 +106,13 @@ _EPUB_DROP_TAGS = ("script", "style", "nav", "noscript", "iframe", "object", "em
 _MD_EXTRAS = ["fenced-code-blocks", "tables", "strike", "footnotes", "task_list", "code-friendly"]
 
 
-class _PlainMarkdown(markdown2.Markdown):
-    """markdown2 without server-side Pygments (client reader.js applies themed .hl-* highlighting; 6x faster & 4x smaller HTML)."""
+@dataclass
+class _InflightPageParse:
+    task: asyncio.Task[tuple[Chapter, list[tuple[str, MediaItem]]]]
+    waiters: int = 0
 
-    def _get_pygments_lexer(self, lexer_name: str):
-        return None
+
+_inflight_page_parses: dict[tuple[str, int, str, bool, str, str], _InflightPageParse] = {}
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -509,7 +511,7 @@ def _build_chapter_from_markdown(
     *,
     book_langs: tuple[str, ...] = (),
 ) -> Chapter:
-    """Convert Markdown to HTML via markdown2 + Pygments, classify code fences, inject figures & math, and wrap TTS words."""
+    """Convert Markdown to HTML via PlainMarkdown (client-side highlighting), classify code fences, inject figures & math, and wrap TTS words."""
     cleaned_md = (md_text or "").strip()
     outer_fence = _OUTER_FENCE_RE.match(cleaned_md)
     if outer_fence:
@@ -659,7 +661,7 @@ def _build_chapter_from_markdown(
     leftovers = "".join(_figure_html(mid) for i, (_k, mid) in enumerate(img_items) if i not in used_img_indices)
 
     protected_md, math_slots = _protect_markdown_math(md_with_figs + leftovers)
-    raw_html = _PlainMarkdown(extras=_MD_EXTRAS).convert(protected_md)
+    raw_html = PlainMarkdown(extras=_MD_EXTRAS).convert(protected_md)
     for key, math_html in math_slots.items():
         raw_html = raw_html.replace(f"<p>{key}</p>", math_html).replace(key, math_html)
 
@@ -756,58 +758,68 @@ def open_pdf_lazy(
         doc.close()
 
 
-async def parse_pdf_page_async(
+async def _prepare_page_plan_async(
     book: Book,
     page_idx: int,
-    llm_url: str = DEFAULT_LLM_URL,
-    target_language: str = DEFAULT_LANGUAGE,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    existing: Chapter,
+    target_language: str,
     *,
-    use_text_layer: bool = True,
-) -> Chapter:
-    """Parse a single PDF page via the BookProfile + PageLayout framework (direct, hybrid-table, or Vision) and cache it."""
-    if not (0 <= page_idx < len(book.chapters)):
-        raise IndexError(f"Page index {page_idx} out of range")
+    use_text_layer: bool,
+):
+    """Prepare a PDF PageLayout plan on a worker thread."""
+    return await asyncio.to_thread(
+        prepare_pdf_page_plan,
+        book,
+        page_idx,
+        existing.title,
+        existing.group_title,
+        target_language,
+        use_text_layer=use_text_layer,
+    )
 
+
+async def _parse_pdf_page_impl(
+    book: Book,
+    page_idx: int,
+    cfg: LLMConfig,
+    target_language: str,
+    *,
+    use_text_layer: bool,
+) -> tuple[Chapter, list[tuple[str, MediaItem]]]:
+    """Execute the actual PDF page parse once under the per-page lock and persist with generation guard."""
     async with get_page_lock(book.book_id, page_idx):
         existing = book.chapters[page_idx]
         if existing.is_parsed:
-            return existing
+            return existing, book.get_page_media(page_idx)
 
+        book_gen = get_book_generation(book.book_id)
         t0 = time.perf_counter()
-        plan = await asyncio.to_thread(
-            prepare_pdf_page_plan,
+        plan = await _prepare_page_plan_async(
             book,
             page_idx,
-            existing.title,
-            existing.group_title,
+            existing,
             target_language,
             use_text_layer=use_text_layer,
         )
-        if plan.profile is not None and plan.profile.needs_conventions_vision() and llm_url:
+        if plan.profile is not None and plan.profile.needs_conventions_vision() and cfg.url:
             prev_roles = [(ic.icon_id, ic.role) for ic in plan.profile.icons]
             updated_prof = await maybe_verify_conventions_with_vision_async(
                 plan.profile,
                 book.pdf_bytes,
-                llm_url=llm_url,
-                llm_model=llm_model,
-                llm_api_key=llm_api_key,
+                llm_config=cfg,
             )
             if [(ic.icon_id, ic.role) for ic in updated_prof.icons] != prev_roles:
-                plan = await asyncio.to_thread(
-                    prepare_pdf_page_plan,
+                plan = await _prepare_page_plan_async(
                     book,
                     page_idx,
-                    existing.title,
-                    existing.group_title,
+                    existing,
                     target_language,
                     use_text_layer=use_text_layer,
                 )
 
         parse_kind = plan.mode
         parse_source = ""
-        model_tag = llm_model.strip().rsplit("/", 1)[-1] if llm_model and llm_model.strip() else ""
+        model_tag = cfg.model.strip().rsplit("/", 1)[-1] if cfg.model and cfg.model.strip() else ""
         book_langs = tuple(plan.profile.primary_code_langs) if plan.profile else ()
         chapter: Chapter | None = plan.direct_chapter if plan.mode in ("direct-toc", "direct-index") else None
         if chapter is not None:
@@ -819,10 +831,8 @@ async def parse_pdf_page_async(
             raw_structured = await llm_parse_structured_page_async(
                 plan.page_jpg,
                 kind_tok,
-                llm_url=llm_url,
                 target_language=target_language,
-                llm_model=llm_model,
-                llm_api_key=llm_api_key,
+                llm_config=cfg,
             )
             if kind_tok == "toc":
                 heading, items = parse_toc_llm_output(raw_structured, plan.toc_resolver)
@@ -846,10 +856,8 @@ async def parse_pdf_page_async(
                 parse_source = f"llm-text:{model_tag}" if model_tag else "llm-text"
                 md_text = await llm_parse_text_page_async(
                     assemble_regions_markdown(plan.regions),
-                    llm_url=llm_url,
                     target_language=target_language,
-                    llm_model=llm_model,
-                    llm_api_key=llm_api_key,
+                    llm_config=cfg,
                 )
             elif plan.mode == "hybrid-tables":
                 parse_kind = "hybrid-tables"
@@ -858,10 +866,8 @@ async def parse_pdf_page_async(
                     *(
                         llm_parse_table_region_async(
                             crop_jpg,
-                            llm_url=llm_url,
                             target_language=target_language,
-                            llm_model=llm_model,
-                            llm_api_key=llm_api_key,
+                            llm_config=cfg,
                         )
                         for _ri, crop_jpg in plan.table_crops
                     )
@@ -871,22 +877,18 @@ async def parse_pdf_page_async(
                 if not is_original_language(target_language):
                     md_text = await llm_parse_text_page_async(
                         md_text,
-                        llm_url=llm_url,
                         target_language=target_language,
-                        llm_model=llm_model,
-                        llm_api_key=llm_api_key,
+                        llm_config=cfg,
                     )
             elif plan.page_jpg is not None:
                 parse_kind = "llm-prose"
                 parse_source = f"vision:{model_tag}" if model_tag else "vision"
                 md_text = await llm_parse_page_async(
                     plan.page_jpg,
-                    llm_url=llm_url,
                     target_language=target_language,
                     num_images=len(img_items),
                     img_hints=plan.img_hints,
-                    llm_model=llm_model,
-                    llm_api_key=llm_api_key,
+                    llm_config=cfg,
                     has_callout=plan.has_callout,
                     admonition_labels=plan.admonition_hints or None,
                 )
@@ -913,7 +915,7 @@ async def parse_pdf_page_async(
 
             header_title = chapter_divider_label(existing)
 
-            def _build_and_save() -> Chapter:
+            def _build_and_save() -> tuple[Chapter, list[tuple[str, MediaItem]]]:
                 built = _build_chapter_from_markdown(
                     page_idx,
                     header_title,
@@ -924,15 +926,25 @@ async def parse_pdf_page_async(
                 built.title = existing.title
                 built.group_title = existing.group_title
                 built.parse_source = parse_source
+                if get_book_generation(book.book_id) != book_gen:
+                    return built, []
                 book.chapters[page_idx] = built
-                save_cached_chapter(book, page_idx, target_language)
-                return built
+                save_cached_chapter(book, page_idx, target_language, expected_generation=book_gen)
+                return built, book.get_page_media(page_idx)
 
-            chapter = await asyncio.to_thread(_build_and_save)
+            chapter, page_media = await asyncio.to_thread(_build_and_save)
         else:
             chapter.parse_source = parse_source
-            book.chapters[page_idx] = chapter
-            await asyncio.to_thread(save_cached_chapter, book, page_idx, target_language)
+            if get_book_generation(book.book_id) == book_gen:
+                book.chapters[page_idx] = chapter
+                await asyncio.to_thread(
+                    save_cached_chapter,
+                    book,
+                    page_idx,
+                    target_language,
+                    expected_generation=book_gen,
+                )
+            page_media = book.get_page_media(page_idx)
         logger.info(
             "Parsed %r p.%d/%d (%s, %.2fs)",
             book.title,
@@ -941,7 +953,65 @@ async def parse_pdf_page_async(
             parse_kind,
             time.perf_counter() - t0,
         )
+        return chapter, page_media
+
+
+async def parse_pdf_page_async(
+    book: Book,
+    page_idx: int,
+    target_language: str = DEFAULT_LANGUAGE,
+    *,
+    llm_config: LLMConfig | None = None,
+    use_text_layer: bool = True,
+) -> Chapter:
+    """Parse a single PDF page via the BookProfile + PageLayout framework, deduplicated across tabs."""
+    if not (0 <= page_idx < len(book.chapters)):
+        raise IndexError(f"Page index {page_idx} out of range")
+    if book.chapters[page_idx].is_parsed:
+        return book.chapters[page_idx]
+
+    cfg = llm_config or LLMConfig()
+    dedup_key = (
+        book.book_id,
+        page_idx,
+        (target_language or DEFAULT_LANGUAGE).strip().lower(),
+        bool(use_text_layer),
+        cfg.url.strip(),
+        cfg.model.strip(),
+    )
+    entry = _inflight_page_parses.get(dedup_key)
+    if entry is None or entry.task.done():
+        entry = _InflightPageParse(
+            task=asyncio.create_task(
+                _parse_pdf_page_impl(
+                    book,
+                    page_idx,
+                    cfg,
+                    target_language,
+                    use_text_layer=use_text_layer,
+                )
+            )
+        )
+        _inflight_page_parses[dedup_key] = entry
+    entry.waiters += 1
+    try:
+        chapter, page_media = await asyncio.shield(entry.task)
+    except asyncio.CancelledError:
+        entry.waiters -= 1
+        if entry.waiters <= 0 and not entry.task.done():
+            entry.task.cancel()
+        raise
+    else:
+        entry.waiters -= 1
+        if book.chapters[page_idx] is not chapter:
+            book.chapters[page_idx] = chapter
+        if page_media:
+            for _mid, item in page_media:
+                book.add_page_media(page_idx, item)
         return chapter
+    finally:
+        if entry.waiters <= 0 and _inflight_page_parses.get(dedup_key) is entry:
+            _inflight_page_parses.pop(dedup_key, None)
 
 
 def _prepare_epub_soup(

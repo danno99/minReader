@@ -137,6 +137,15 @@ LIGHT_THEMES: frozenset[str] = frozenset(k for k, _lbl, is_dark, *_rest in THEME
 _THEME_KEYS: frozenset[str] = frozenset(t[0] for t in THEME_OPTIONS)
 
 
+@dataclass(frozen=True, slots=True)
+class LLMConfig:
+    """Shared OpenAI-compatible LLM endpoint connection settings."""
+
+    url: str = DEFAULT_LLM_URL
+    model: str = DEFAULT_LLM_MODEL
+    api_key: str = DEFAULT_LLM_API_KEY
+
+
 @dataclass(slots=True)
 class ReaderState:
     """Per-client reading and playback state."""
@@ -178,6 +187,10 @@ class ReaderState:
         if 0 <= self.chapter_idx < len(self.book.chapters):
             return self.book.chapters[self.chapter_idx]
         return None
+
+    @property
+    def llm_config(self) -> LLMConfig:
+        return LLMConfig(url=self.llm_url, model=self.llm_model, api_key=self.llm_api_key)
 
 
 def is_original_language(lang: str | None) -> bool:

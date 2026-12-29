@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+_PAGE_MEDIA_RE = re.compile(r"-p(\d+)-")
 
 CACHE_ROOT = Path(
     os.environ.get("MINREADER_DATA_DIR", str(Path.home() / ".cache" / "minreader"))
@@ -208,6 +211,26 @@ class Book:
     media: dict[str, MediaItem] = field(default_factory=dict)
     toc: list[tuple[int, str, int]] = field(default_factory=list)  # (level 1..2, title, 0-based page_idx)
     pdf_bytes: bytes | None = None  # In-memory only; never written to cache
+    _page_media_index: dict[int, set[str]] = field(default_factory=dict, repr=False, compare=False)
+
+    def add_page_media(self, page_idx: int, item: MediaItem) -> None:
+        """Register a media item for a 0-based PDF page and keep the page-media index in sync."""
+        self.media[item.media_id] = item
+        self._page_media_index.setdefault(page_idx, set()).add(item.media_id)
+
+    def clear_page_media(self, page_idx: int) -> None:
+        """Remove all media items belonging to a 0-based PDF page in O(page_media) time."""
+        mids = self._page_media_index.pop(page_idx, None)
+        if mids:
+            for mid in mids:
+                self.media.pop(mid, None)
+
+    def get_page_media(self, page_idx: int) -> list[tuple[str, MediaItem]]:
+        """Return (media_id, MediaItem) pairs belonging to a 0-based PDF page in O(page_media) time."""
+        mids = self._page_media_index.get(page_idx)
+        if not mids:
+            return []
+        return [(mid, self.media[mid]) for mid in mids if mid in self.media]
 
     def unparsed_skeleton(self, *, pdf_bytes: bytes | None = None) -> Book:
         """Return a fresh Book copy with identical metadata/TOC and all chapters reset to unparsed."""
@@ -248,17 +271,30 @@ class Book:
             for item in raw_toc
             if isinstance(item, (list, tuple)) and len(item) == 3
         ]
+        book_id = str(d["book_id"])
+        media = {
+            k: MediaItem.from_dict(v, media_dir)
+            for k, v in d.get("media", {}).items()
+        }
+        page_media_index: dict[int, set[str]] = {}
+        prefix_head = f"{book_id[:12]}-p" if book_id else ""
+        for mid in media:
+            if prefix_head and not mid.startswith(prefix_head):
+                continue
+            m = _PAGE_MEDIA_RE.search(mid)
+            if m:
+                p_idx = int(m.group(1)) - 1
+                if p_idx >= 0:
+                    page_media_index.setdefault(p_idx, set()).add(mid)
         return cls(
-            book_id=str(d["book_id"]),
+            book_id=book_id,
             title=str(d["title"]),
             source_format=str(d["source_format"]),
             chapters=[Chapter.from_dict(c) for c in d.get("chapters", [])],
-            media={
-                k: MediaItem.from_dict(v, media_dir)
-                for k, v in d.get("media", {}).items()
-            },
+            media=media,
             toc=toc,
             pdf_bytes=None,
+            _page_media_index=page_media_index,
         )
 
 

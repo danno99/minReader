@@ -13,7 +13,7 @@ from config import LLM_PARALLEL
 from models import Book
 from parser import parse_pdf_page_async
 from routes import register_media_items
-from storage import cache_write_lock, has_pdf_source, page_media_prefix
+from storage import get_page_media_snapshot, has_pdf_source
 
 logger = logging.getLogger(__name__)
 
@@ -174,15 +174,11 @@ class ParseQueueMixin:
             await parse_pdf_page_async(
                 book,
                 page_idx,
-                llm_url=self.state.llm_url,
                 target_language=self.state.target_language,
-                llm_model=self.state.llm_model,
-                llm_api_key=self.state.llm_api_key,
+                llm_config=self.state.llm_config,
                 use_text_layer=self.state.smart_hybrid and not force_vision,
             )
-            prefix = page_media_prefix(book.book_id, page_idx)
-            with cache_write_lock:
-                new_media = [(mid, item) for mid, item in book.media.items() if mid.startswith(prefix)]
+            new_media = await asyncio.to_thread(get_page_media_snapshot, book, page_idx)
             if new_media:
                 register_media_items(new_media)
             if self.state.book is book:
@@ -230,21 +226,25 @@ class ParseQueueMixin:
             if not fut.done():
                 fut.cancel()
 
-    async def reparse_current_page(self) -> None:
+    async def _reparse_current_page(self, *, force_vision: bool) -> bool:
+        """Re-parse the current PDF page (smart or forced Vision) and restore prior state if it fails."""
         if self.in_library or self.state.book.source_format != "pdf":
-            return
+            return False
         idx = self.state.chapter_idx
         if not (0 <= idx < len(self.state.book.chapters)):
-            return
+            return False
         if idx in self.active_workers and not self.active_workers[idx].done():
-            return
+            return False
         if not has_pdf_source(self.state.book):
             ui.notify("Original PDF not found for re-parsing.", type="warning")
-            return
+            return False
         book = self.state.book
         prev_chapter = book.chapters[idx]
         was_parsed = prev_chapter.is_parsed
-        self.force_vision_pages.add(idx)
+        if force_vision:
+            self.force_vision_pages.add(idx)
+        else:
+            self.force_vision_pages.discard(idx)
         prev_chapter.is_parsed = False
         try:
             await self.render_chapter(idx, preserve_scroll_dom=True)
@@ -257,8 +257,17 @@ class ParseQueueMixin:
                 and was_parsed
             ):
                 prev_chapter.is_parsed = True
-        if self.state.book is book and 0 <= idx < len(book.chapters) and book.chapters[idx].is_parsed and book.chapters[idx] is not prev_chapter:
-            ui.notify(f"Re-parsed {book.chapters[idx].title} (Vision)", type="positive")
+        return (
+            self.state.book is book
+            and 0 <= idx < len(book.chapters)
+            and book.chapters[idx].is_parsed
+            and book.chapters[idx] is not prev_chapter
+        )
+
+    async def reparse_current_page(self) -> None:
+        if await self._reparse_current_page(force_vision=True):
+            idx = self.state.chapter_idx
+            ui.notify(f"Re-parsed {self.state.book.chapters[idx].title} (Vision)", type="positive")
 
     def _update_header_status(self, suffix: str = "", *, force: bool = False) -> None:
         now = time.monotonic()

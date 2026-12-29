@@ -134,7 +134,7 @@
     const toEvict = collectEvictions(centerIdx);
     if (toEvict.length) {
       applyEvictions(toEvict);
-      stitchCrossPageBlocks();
+      stitchCrossPageBlocks(toEvict.map((e) => e.idx));
     }
   }
 
@@ -157,6 +157,16 @@
   function findViewportAnchor() {
     const idx = findFirstSectionAtY(80);
     return idx >= 0 ? state.sections[idx] : null;
+  }
+
+  async function fetchChaptersJson(sessionId, indices, expectedGen) {
+    const idxParam = Array.isArray(indices) ? indices.join(',') : String(indices);
+    const url = '/api/chapters/' + encodeURIComponent(sessionId) + '?indices=' + idxParam;
+    const resp = await fetch(url, { cache: 'no-store' });
+    if (!resp.ok || expectedGen !== state.mountGen) return null;
+    const data = await resp.json();
+    if (expectedGen !== state.mountGen || !data || typeof data !== 'object') return null;
+    return data;
   }
 
   function fetchAndHydrate(indices, centerIdx, force, pinnedAnchorIdx) {
@@ -185,11 +195,8 @@
     }
     const fetchPromise = (async () => {
       try {
-        const url = '/api/chapters/' + encodeURIComponent(state.sessionId) + '?indices=' + toFetch.join(',');
-        const resp = await fetch(url, { cache: 'no-store' });
-        if (!resp.ok || gen !== state.mountGen) return;
-        const data = await resp.json();
-        if (gen !== state.mountGen) return;
+        const data = await fetchChaptersJson(state.sessionId, toFetch, gen);
+        if (!data) return;
         const keys = Object.keys(data);
         const skipDrift = pinnedAnchorIdx === -1;
         const anchorEl = skipDrift
@@ -204,6 +211,7 @@
         const anchorTopBefore = anchorEl ? anchorEl.getBoundingClientRect().top : null;
         // Read eviction heights BEFORE mutating innerHTML to avoid an extra forced full-document reflow.
         const toEvict = typeof centerIdx === 'number' ? collectEvictions(centerIdx) : [];
+        const affectedIndices = [];
         for (let i = 0; i < keys.length; i++) {
           const idx = parseInt(keys[i], 10);
           // Ignore stale responses if a newer force-refresh for this chapter superseded us.
@@ -222,10 +230,14 @@
             el.style.minHeight = '';
             state.hydratedSet.add(idx);
             enhanceContent(el, idx);
+            affectedIndices.push(idx);
           }
         }
-        if (toEvict.length) applyEvictions(toEvict);
-        stitchCrossPageBlocks();
+        if (toEvict.length) {
+          applyEvictions(toEvict);
+          for (let i = 0; i < toEvict.length; i++) affectedIndices.push(toEvict[i].idx);
+        }
+        if (affectedIndices.length) stitchCrossPageBlocks(affectedIndices);
         // Compensate ONLY the actual residual drift of the anchored section (never double-scroll with Chromium overflow-anchor).
         if (anchorEl && anchorEl.isConnected && anchorTopBefore !== null) {
           const drift = anchorEl.getBoundingClientRect().top - anchorTopBefore;
@@ -563,11 +575,8 @@
 
       const p = (async () => {
         try {
-          const url = '/api/chapters/' + encodeURIComponent(sessionId) + '?indices=' + chapterIdx;
-          const resp = await fetch(url, { cache: 'no-store' });
-          if (!resp.ok || gen !== state.mountGen) return;
-          const data = await resp.json();
-          if (gen !== state.mountGen) return;
+          const data = await fetchChaptersJson(sessionId, [chapterIdx], gen);
+          if (!data) return;
           const entry = data[String(chapterIdx)];
           if (entry && typeof entry.html === 'string') {
             const sec = document.createElement('section');
@@ -1503,18 +1512,60 @@
     return '';
   }
 
-  function stitchCrossPageBlocks() {
+  function collectAffectedStitchIndices(affectedIndices) {
+    if (!affectedIndices || !affectedIndices.length) {
+      return Array.from(state.hydratedSet).sort((a, b) => a - b);
+    }
+    const target = new Set();
+    const queue = [];
+    const enqueue = (idx) => {
+      if (state.hydratedSet.has(idx) && !target.has(idx)) {
+        target.add(idx);
+        queue.push(idx);
+      }
+    };
+    for (let i = 0; i < affectedIndices.length; i++) {
+      const idx = affectedIndices[i];
+      enqueue(idx - 1);
+      enqueue(idx);
+      enqueue(idx + 1);
+    }
+    // Expand along any existing continuation links so multi-page chains stay completely consistent.
+    while (queue.length) {
+      const idx = queue.pop();
+      const sec = document.getElementById('chapter-' + idx);
+      if (!sec) continue;
+      if (
+        sec.classList.contains('has-cont-prev-code') ||
+        sec.classList.contains('has-cont-prev-quote') ||
+        sec.classList.contains('has-cont-prev-prose')
+      ) {
+        enqueue(idx - 1);
+      }
+      if (
+        sec.classList.contains('has-cont-next-code') ||
+        sec.classList.contains('has-cont-next-quote') ||
+        sec.classList.contains('has-cont-next-prose')
+      ) {
+        enqueue(idx + 1);
+      }
+    }
+    return Array.from(target).sort((a, b) => a - b);
+  }
+
+  function stitchCrossPageBlocks(affectedIndices) {
     const canvas = getCanvas();
     if (!canvas || state.mode !== 'continuous' || !canvas.classList.contains('is-pdf')) return;
     if (!state.hydratedSet.size) return;
 
-    const indices = Array.from(state.hydratedSet).sort((a, b) => a - b);
+    const indices = collectAffectedStitchIndices(affectedIndices);
+    if (!indices.length) return;
     const secMap = new Map();
     const edgeMap = new Map();
     const touchedPres = new Set();
     const touchedQuotes = new Set();
 
-    // 1. Reset transient continuation markers on all currently hydrated sections.
+    // 1. Reset transient continuation markers on affected hydrated sections and their connected neighbours.
     for (let i = 0; i < indices.length; i++) {
       const idx = indices[i];
       const sec = document.getElementById('chapter-' + idx);

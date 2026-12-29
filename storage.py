@@ -35,9 +35,12 @@ _preview_cache_lock = threading.Lock()
 _preview_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
 _PREVIEW_CACHE_MAX = 32
 _meta_debouncer_cond = threading.Condition()
-_pending_meta_saves: dict[str, tuple[Book, float]] = {}  # book_id -> (book, monotonic deadline)
+_pending_meta_saves: dict[str, tuple[Book, str, int, float]] = {}  # book_id -> (book, lang, gen, deadline)
+_pending_compactions: dict[tuple[str, str], tuple[Book, int]] = {}  # (book_id, lang) -> (book, gen)
 _meta_debouncer_thread: threading.Thread | None = None
 _delta_counts: dict[tuple[str, str], int] = {}
+_parsed_page_sets: dict[tuple[str, str], set[int]] = {}
+_book_generations: dict[str, int] = {}
 _DELTA_COMPACT_THRESHOLD = 48
 
 _LANG_SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -47,6 +50,23 @@ logger = logging.getLogger(__name__)
 def _lang_slug(target_language: str) -> str:
     slug = _LANG_SLUG_RE.sub("_", (target_language or DEFAULT_LANGUAGE).strip().lower()).strip("_")
     return slug or "original"
+
+
+def _compact_threshold(total_chapters: int) -> int:
+    """Scale compaction threshold with book size so large books don't rewrite full snapshots every 48 pages."""
+    return max(_DELTA_COMPACT_THRESHOLD, min(256, total_chapters // 4))
+
+
+def get_book_generation(book_id: str) -> int:
+    """Return the current deletion-generation token for book_id (incremented whenever deleted)."""
+    with cache_write_lock:
+        return _book_generations.get(book_id, 0)
+
+
+def get_page_media_snapshot(book: Book, page_idx: int) -> list[tuple[str, object]]:
+    """Thread-safe O(page_media) snapshot of media items for page_idx (intended for asyncio.to_thread)."""
+    with cache_write_lock:
+        return book.get_page_media(page_idx)
 
 
 def get_page_lock(book_id: str, page_idx: int) -> asyncio.Lock:
@@ -246,15 +266,40 @@ def load_cached_book_or_default(
     return default_book.unparsed_skeleton()
 
 
-def _write_book_meta(book: Book, *, parsed_chapters: int | None = None) -> None:
+def _ensure_parsed_page_set_unlocked(
+    book: Book,
+    target_language: str = DEFAULT_LANGUAGE,
+) -> set[int]:
+    """Return the merged set of parsed 0-based page indices for (book_id, lang), initializing from disk once."""
+    lang_key = (book.book_id, _lang_slug(target_language))
+    pset = _parsed_page_sets.get(lang_key)
+    if pset is not None:
+        return pset
+    pset = {i for i, c in enumerate(book.chapters) if c.is_parsed}
+    merged = _load_merged_book_dict_unlocked(book.book_id, target_language=target_language)
+    if isinstance(merged, dict) and isinstance(merged.get("chapters"), list):
+        for i, c in enumerate(merged["chapters"]):
+            if isinstance(c, dict) and c.get("is_parsed", True):
+                pset.add(i)
+    _parsed_page_sets[lang_key] = pset
+    return pset
+
+
+def _write_book_meta(
+    book: Book,
+    *,
+    parsed_chapters: int | None = None,
+    target_language: str = DEFAULT_LANGUAGE,
+) -> None:
     """Write a tiny meta.json sidecar (preserving saved reading position) for instant Library loading."""
     meta_path = book_cache_dir(book.book_id) / "meta.json"
     existing = read_json_dict(meta_path) or {}
-    parsed_count = (
-        parsed_chapters
-        if parsed_chapters is not None
-        else sum(1 for c in book.chapters if c.is_parsed)
-    )
+    if parsed_chapters is not None:
+        parsed_count = parsed_chapters
+    else:
+        lang_key = (book.book_id, _lang_slug(target_language))
+        pset = _parsed_page_sets.get(lang_key)
+        parsed_count = len(pset) if pset is not None else sum(1 for c in book.chapters if c.is_parsed)
     payload = {
         "book_id": book.book_id,
         "title": book.title,
@@ -269,6 +314,40 @@ def _write_book_meta(book: Book, *, parsed_chapters: int | None = None) -> None:
     atomic_write_json(meta_path, payload)
 
 
+def _compact_book_deltas_unlocked(
+    book: Book,
+    target_language: str = DEFAULT_LANGUAGE,
+    *,
+    expected_generation: int | None = None,
+) -> None:
+    """Merge pending delta files into {lang}.json and update meta.json (caller holds cache_write_lock)."""
+    if expected_generation is not None and _book_generations.get(book.book_id, 0) != expected_generation:
+        return
+    if not book_cache_dir(book.book_id).is_dir():
+        return
+    media_dir = book_media_dir(book.book_id)
+    base_path = book_cache_path(book.book_id, target_language=target_language)
+    pages_dir = book_pages_dir(book.book_id, target_language=target_language)
+    lang_key = (book.book_id, _lang_slug(target_language))
+    if not pages_dir.is_dir():
+        _delta_counts[lang_key] = 0
+        return
+    merged = _load_merged_book_dict_unlocked(book.book_id, target_language=target_language)
+    if merged is None:
+        merged = book.to_dict(media_dir=media_dir)
+    atomic_write_json(base_path, merged)
+    shutil.rmtree(pages_dir, ignore_errors=True)
+    _delta_counts[lang_key] = 0
+    raw_chs = merged.get("chapters") if isinstance(merged, dict) else None
+    if isinstance(raw_chs, list):
+        pset = {i for i, c in enumerate(raw_chs) if isinstance(c, dict) and c.get("is_parsed", True)}
+        _parsed_page_sets[lang_key] = pset
+        merged_parsed: int | None = len(pset)
+    else:
+        merged_parsed = None
+    _write_book_meta(book, parsed_chapters=merged_parsed, target_language=target_language)
+
+
 def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Path:
     """Persist a full Book snapshot to {lang}.json and prune superseded per-page delta files."""
     lang_key = (book.book_id, _lang_slug(target_language))
@@ -279,7 +358,8 @@ def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Pat
         if pages_dir.is_dir():
             shutil.rmtree(pages_dir, ignore_errors=True)
         _delta_counts.pop(lang_key, None)
-        _write_book_meta(book)
+        _parsed_page_sets[lang_key] = {i for i, c in enumerate(book.chapters) if c.is_parsed}
+        _write_book_meta(book, target_language=target_language)
         return dest
 
 
@@ -287,25 +367,33 @@ def save_cached_chapter(
     book: Book,
     page_idx: int,
     target_language: str = DEFAULT_LANGUAGE,
-) -> Path:
-    """Persist a single parsed page as a tiny O(1) delta file (~15 KB), safely merging on compaction."""
+    *,
+    expected_generation: int | None = None,
+) -> Path | None:
+    """Persist a single parsed page as a tiny O(1) delta file (~15 KB), compacting adaptively in the background."""
     media_dir = book_media_dir(book.book_id)
     base_path = book_cache_path(book.book_id, target_language=target_language)
     pages_dir = book_pages_dir(book.book_id, target_language=target_language)
-    prefix = page_media_prefix(book.book_id, page_idx)
     ch = book.chapters[page_idx]
     dest = pages_dir / f"{page_idx}.json"
     lang_key = (book.book_id, _lang_slug(target_language))
     should_compact = False
 
     with cache_write_lock:
+        current_gen = _book_generations.get(book.book_id, 0)
+        if expected_generation is not None and current_gen != expected_generation:
+            return None
         if not base_path.exists():
             atomic_write_json(base_path, book.unparsed_skeleton().to_dict(media_dir=media_dir))
             _delta_counts[lang_key] = 0
+        pset = _ensure_parsed_page_set_unlocked(book, target_language=target_language)
+        if ch.is_parsed:
+            pset.add(page_idx)
+        else:
+            pset.discard(page_idx)
         page_media = {
             mid: item.to_dict(media_dir=media_dir)
-            for mid, item in book.media.items()
-            if mid.startswith(prefix)
+            for mid, item in book.get_page_media(page_idx)
         }
         existed = dest.exists()
         atomic_write_json(dest, {"chapter": ch.to_dict(), "media": page_media})
@@ -316,64 +404,85 @@ def save_cached_chapter(
                 _delta_counts[lang_key] = 1
         elif not existed:
             _delta_counts[lang_key] += 1
-        should_compact = _delta_counts[lang_key] >= _DELTA_COMPACT_THRESHOLD
-        if should_compact:
-            # Merge the on-disk snapshot + ALL pending delta files (including from other tabs/sessions)
-            # so concurrent tabs never discard each other's parsed pages.
-            merged = _load_merged_book_dict_unlocked(book.book_id, target_language=target_language)
-            if merged is None:
-                merged = book.to_dict(media_dir=media_dir)
-            atomic_write_json(base_path, merged)
-            shutil.rmtree(pages_dir, ignore_errors=True)
-            _delta_counts[lang_key] = 0
-            raw_chs = merged.get("chapters") if isinstance(merged, dict) else None
-            merged_parsed = (
-                sum(1 for c in raw_chs if isinstance(c, dict) and c.get("is_parsed", True))
-                if isinstance(raw_chs, list)
-                else None
-            )
-            _write_book_meta(book, parsed_chapters=merged_parsed)
+        should_compact = _delta_counts[lang_key] >= _compact_threshold(len(book.chapters))
+        gen_for_bg = current_gen
 
-    if not should_compact:
-        schedule_meta_update(book)
+    if should_compact:
+        _schedule_background_compaction(book, target_language, gen_for_bg)
+    else:
+        schedule_meta_update(book, target_language=target_language, expected_generation=gen_for_bg)
     return dest
 
 
+def _ensure_debouncer_thread_locked() -> None:
+    """Start the shared background writer/compactor thread if not running (caller holds _meta_debouncer_cond)."""
+    global _meta_debouncer_thread
+    if _meta_debouncer_thread is None or not _meta_debouncer_thread.is_alive():
+        _meta_debouncer_thread = threading.Thread(
+            target=_meta_debouncer_loop, name="minreader-meta-writer", daemon=True
+        )
+        _meta_debouncer_thread.start()
+
+
+def _schedule_background_compaction(book: Book, target_language: str, gen: int) -> None:
+    """Queue a full-book delta compaction on the shared background worker thread."""
+    with _meta_debouncer_cond:
+        _pending_compactions[(book.book_id, target_language)] = (book, gen)
+        _pending_meta_saves.pop(book.book_id, None)
+        _ensure_debouncer_thread_locked()
+        _meta_debouncer_cond.notify()
+
+
 def _meta_debouncer_loop() -> None:
-    """Single shared daemon thread flushing debounced meta.json progress updates (zero per-page threads)."""
+    """Single shared daemon thread flushing debounced meta.json updates and background delta compactions."""
     while True:
-        due: list[Book] = []
+        due_compactions: list[tuple[Book, str, int]] = []
+        due_meta: list[tuple[Book, str, int]] = []
         with _meta_debouncer_cond:
-            while not _pending_meta_saves:
+            while not _pending_meta_saves and not _pending_compactions:
                 _meta_debouncer_cond.wait()
-            now = time.monotonic()
-            next_deadline = min(dl for _b, dl in _pending_meta_saves.values())
-            wait_sec = next_deadline - now
-            if wait_sec > 0.0:
-                _meta_debouncer_cond.wait(timeout=wait_sec)
-                continue
-            for key in [k for k, (_b, dl) in _pending_meta_saves.items() if dl <= now]:
-                due.append(_pending_meta_saves.pop(key)[0])
-        for b in due:
+            if _pending_compactions:
+                for (_bid, lang), (b, gen) in list(_pending_compactions.items()):
+                    due_compactions.append((b, lang, gen))
+                _pending_compactions.clear()
+            else:
+                now = time.monotonic()
+                next_deadline = min(dl for _b, _lang, _gen, dl in _pending_meta_saves.values())
+                wait_sec = next_deadline - now
+                if wait_sec > 0.0:
+                    _meta_debouncer_cond.wait(timeout=wait_sec)
+                    continue
+                for key in [k for k, (_b, _lang, _gen, dl) in _pending_meta_saves.items() if dl <= now]:
+                    b, lang, gen, _dl = _pending_meta_saves.pop(key)
+                    due_meta.append((b, lang, gen))
+        for b, lang, gen in due_compactions:
             try:
                 with cache_write_lock:
-                    if book_cache_dir(b.book_id).is_dir():
-                        _write_book_meta(b)
+                    _compact_book_deltas_unlocked(b, target_language=lang, expected_generation=gen)
+            except Exception:
+                pass
+        for b, lang, gen in due_meta:
+            try:
+                with cache_write_lock:
+                    if _book_generations.get(b.book_id, 0) == gen and book_cache_dir(b.book_id).is_dir():
+                        _write_book_meta(b, target_language=lang)
             except Exception:
                 pass
 
 
-def schedule_meta_update(book: Book, delay: float = 1.5) -> None:
+def schedule_meta_update(
+    book: Book,
+    delay: float = 1.5,
+    *,
+    target_language: str = DEFAULT_LANGUAGE,
+    expected_generation: int | None = None,
+) -> None:
     """Debounce tiny meta.json progress updates via one shared background writer thread."""
-    global _meta_debouncer_thread
+    gen = get_book_generation(book.book_id) if expected_generation is None else expected_generation
     deadline = time.monotonic() + max(0.0, float(delay))
     with _meta_debouncer_cond:
-        _pending_meta_saves[book.book_id] = (book, deadline)
-        if _meta_debouncer_thread is None or not _meta_debouncer_thread.is_alive():
-            _meta_debouncer_thread = threading.Thread(
-                target=_meta_debouncer_loop, name="minreader-meta-writer", daemon=True
-            )
-            _meta_debouncer_thread.start()
+        _pending_meta_saves[book.book_id] = (book, target_language, gen, deadline)
+        _ensure_debouncer_thread_locked()
         _meta_debouncer_cond.notify()
 
 
@@ -422,11 +531,18 @@ def load_annotations(sha256_hex: str) -> dict:
     }
 
 
-def save_annotations(sha256_hex: str, data: dict) -> None:
+def save_annotations(
+    sha256_hex: str,
+    data: dict,
+    *,
+    expected_generation: int | None = None,
+) -> None:
     """Persist a book's bookmarks and highlights atomically."""
     if not is_safe_book_id(sha256_hex):
         return
     with cache_write_lock:
+        if expected_generation is not None and _book_generations.get(sha256_hex, 0) != expected_generation:
+            return
         atomic_write_json(
             book_annotations_path(sha256_hex),
             {
@@ -485,20 +601,31 @@ def list_cached_books() -> list[dict]:
 
 
 def delete_cached_book(sha256_hex: str) -> None:
-    """Cancel any pending debounced saves and remove a cached book directory completely."""
+    """Cancel any pending debounced saves, invalidate caches/generations, and remove a cached book directory."""
     if not is_safe_book_id(sha256_hex):
         return
     with _meta_debouncer_cond:
         _pending_meta_saves.pop(sha256_hex, None)
+        for key in [k for k in _pending_compactions if k[0] == sha256_hex]:
+            _pending_compactions.pop(key, None)
     close_cached_pdf_doc(sha256_hex)
+    try:
+        from pdf_profile import invalidate_book_profile
+
+        invalidate_book_profile(sha256_hex)
+    except Exception:
+        pass
     with _preview_cache_lock:
         for key in [k for k in _preview_cache if k[0] == sha256_hex]:
             _preview_cache.pop(key, None)
     for key in [k for k in _page_locks if k[0] == sha256_hex]:
         _page_locks.pop(key, None)
     with cache_write_lock:
+        _book_generations[sha256_hex] = _book_generations.get(sha256_hex, 0) + 1
         for key in [k for k in _delta_counts if k[0] == sha256_hex]:
             _delta_counts.pop(key, None)
+        for key in [k for k in _parsed_page_sets if k[0] == sha256_hex]:
+            _parsed_page_sets.pop(key, None)
         target = book_cache_dir(sha256_hex)
         if target.exists() and target.is_dir():
             shutil.rmtree(target, ignore_errors=True)
@@ -506,15 +633,23 @@ def delete_cached_book(sha256_hex: str) -> None:
 
 
 def flush_pending_saves() -> None:
-    """Flush any debounced meta.json writes synchronously (called on clean shutdown or export)."""
+    """Flush any debounced meta.json writes and pending compactions synchronously."""
     with _meta_debouncer_cond:
-        books = [b for b, _dl in _pending_meta_saves.values()]
+        compactions = [(b, lang, gen) for (_bid, lang), (b, gen) in _pending_compactions.items()]
+        _pending_compactions.clear()
+        metas = [(b, lang, gen) for b, lang, gen, _dl in _pending_meta_saves.values()]
         _pending_meta_saves.clear()
-    for b in books:
+    for b, lang, gen in compactions:
         try:
             with cache_write_lock:
-                if book_cache_dir(b.book_id).is_dir():
-                    _write_book_meta(b)
+                _compact_book_deltas_unlocked(b, target_language=lang, expected_generation=gen)
+        except Exception:
+            pass
+    for b, lang, gen in metas:
+        try:
+            with cache_write_lock:
+                if _book_generations.get(b.book_id, 0) == gen and book_cache_dir(b.book_id).is_dir():
+                    _write_book_meta(b, target_language=lang)
         except Exception:
             pass
 

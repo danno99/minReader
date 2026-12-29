@@ -98,6 +98,10 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self._bookmarked_chapters: set[int] = set()
         self._last_bookmark_active: bool | None = None
         self._notes_panel_dirty = False
+        self._pending_annotations_save: tuple[str, dict, int] | None = None
+        self._annotations_save_task: asyncio.Task | None = None
+        self._search_cache_book_id: str | None = None
+        self._search_text_cache: dict[tuple[int, int], tuple[str, list[tuple[object, str]]]] = {}
         self.editing_note_key: tuple[str, str | int] | None = None
         self.sidebar_tab = "contents"
         self.lookup_generation = 0
@@ -121,12 +125,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
 
     # --- TTS Voices & Playback ---
     async def _load_voices_async(self) -> None:
-        did_set_busy = not tts_engine.is_loaded
-        if did_set_busy:
-            self.last_queue_sig = None
-            self.header_status_label.set_text("Loading TTS model...")
-            self.header_status_label.set_visibility(True)
-            self._set_llm_busy(1)
         try:
             loaded_voices = await asyncio.to_thread(tts_engine.get_voices)
             if loaded_voices:
@@ -135,16 +133,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
                 self.voice_select.set_options(loaded_voices, value=self.state.voice)
         except Exception as exc:
             logger.error("Failed to load Pocket TTS voices: %s", exc)
-            ui.notify(f"TTS model warning: {exc}", type="warning", timeout=8000)
-        finally:
-            if did_set_busy:
-                self._set_llm_busy(-1)
-            self.last_queue_sig = None
-            if self.in_library:
-                self.header_status_label.set_text("")
-                self.header_status_label.set_visibility(False)
-            else:
-                self._update_header_status(force=True)
+            ui.notify(f"TTS voice warning: {exc}", type="warning", timeout=8000)
 
     def update_play_button(self) -> None:
         self.play_btn.props(f'icon={"pause" if self.state.is_playing else "play_arrow"}')
@@ -606,7 +595,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
                 self.state.book = cached
             else:
                 self.state.book = self.state.book.unparsed_skeleton(pdf_bytes=self.state.book.pdf_bytes)
-            set_session_book(self.client.id, self.state.book)
             self.refresh_chapter_list()
             await self.render_book_view(self.state.chapter_idx)
             return

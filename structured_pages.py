@@ -1003,6 +1003,52 @@ def _split_toc_row_parts(row: _VisualRow) -> tuple[str, str]:
     return _clean_title(row.text), ""
 
 
+@dataclass(slots=True)
+class PageGeometry:
+    """Pre-computed layout geometry shared between page classification and TOC/Index extraction."""
+
+    spans: list[PageSpan]
+    pw: float
+    ph: float
+    median_size: float
+    all_rows: list[_VisualRow]
+    top_rule_y: float | None
+    bot_rule_y: float | None
+    filtered_rows: list[_VisualRow]
+
+
+def analyze_page_geometry(
+    page: pymupdf.Page,
+    *,
+    spans: list[PageSpan] | None = None,
+    drawings: list[dict] | None = None,
+) -> PageGeometry | None:
+    """Compute rows, median font size, and margin rules once for classification and extraction."""
+    page_spans = collect_page_spans(page) if spans is None else spans
+    if not page_spans:
+        return None
+    pw, ph = max(1.0, page.rect.width), max(1.0, page.rect.height)
+    sizes = sorted(s[5] for s in page_spans)
+    median_size = sizes[len(sizes) // 2]
+    all_rows = _merge_spans_into_rows(page_spans)
+    top_rule_y, bot_rule_y = _detect_margin_rules(page, all_rows, pw, ph, median_size, drawings=drawings)
+    filtered_rows = [
+        r
+        for r in all_rows
+        if not _is_margin_artifact(r, ph, median_size, top_rule_y=top_rule_y, bottom_rule_y=bot_rule_y)
+    ]
+    return PageGeometry(
+        spans=page_spans,
+        pw=pw,
+        ph=ph,
+        median_size=median_size,
+        all_rows=all_rows,
+        top_rule_y=top_rule_y,
+        bot_rule_y=bot_rule_y,
+        filtered_rows=filtered_rows,
+    )
+
+
 def classify_pdf_page(
     page: pymupdf.Page,
     group_title: str = "",
@@ -1010,14 +1056,15 @@ def classify_pdf_page(
     allow_short_toc_continuation: bool = False,
     spans: list[PageSpan] | None = None,
     drawings: list[dict] | None = None,
+    geometry: PageGeometry | None = None,
 ) -> str:
     """Classify a PDF page as 'toc', 'index', or 'prose' using outline + native layout geometry."""
     gt = _norm_ws(group_title)
     gt_is_toc = bool(_TOC_HEADING_RE.match(gt))
     gt_is_index = bool(_INDEX_HEADING_RE.match(gt))
 
-    page_spans = collect_page_spans(page) if spans is None else spans
-    if not page_spans:
+    geom = geometry if geometry is not None else analyze_page_geometry(page, spans=spans, drawings=drawings)
+    if geom is None:
         # Only route a textless page to scanned TOC/Index LLM prompts if it actually contains a scan image (not a blank page).
         if not page.get_images(full=True):
             return "prose"
@@ -1026,11 +1073,10 @@ def classify_pdf_page(
         if gt_is_index:
             return "index"
         return "prose"
-    pw, ph = max(1.0, page.rect.width), max(1.0, page.rect.height)
-    sizes = sorted(s[5] for s in page_spans)
-    median_size = sizes[len(sizes) // 2]
-    all_full_rows = _merge_spans_into_rows(page_spans)
-    top_rule_y, bot_rule_y = _detect_margin_rules(page, all_full_rows, pw, ph, median_size, drawings=drawings)
+    page_spans = geom.spans
+    pw, ph = geom.pw, geom.ph
+    median_size = geom.median_size
+    top_rule_y, bot_rule_y = geom.top_rule_y, geom.bot_rule_y
 
     # Check column splits first (strong signal for 2- and 3-column indexes)
     split_spans = [
@@ -1052,11 +1098,7 @@ def classify_pdf_page(
     else:
         col_rows = []
 
-    full_rows = [
-        r
-        for r in all_full_rows
-        if not _is_margin_artifact(r, ph, median_size, top_rule_y=top_rule_y, bottom_rule_y=bot_rule_y)
-    ]
+    full_rows = geom.filtered_rows
     if not full_rows:
         return "prose"
 
@@ -1163,23 +1205,17 @@ def extract_toc_from_pdf_page(
     *,
     spans: list[PageSpan] | None = None,
     drawings: list[dict] | None = None,
+    geometry: PageGeometry | None = None,
 ) -> tuple[str | None, list[TocItem]]:
     """Extract hierarchical TOC items + resolved PDF link destinations directly from PDF geometry."""
-    page_spans = collect_page_spans(page) if spans is None else spans
-    if not page_spans:
+    geom = geometry if geometry is not None else analyze_page_geometry(page, spans=spans, drawings=drawings)
+    if geom is None or not geom.filtered_rows:
         return None, []
-    pw, ph = max(1.0, page.rect.width), max(1.0, page.rect.height)
-    sizes = sorted(s[5] for s in page_spans)
-    median_size = sizes[len(sizes) // 2]
-    all_rows = _merge_spans_into_rows(page_spans)
-    top_rule_y, bot_rule_y = _detect_margin_rules(page, all_rows, pw, ph, median_size, drawings=drawings)
-    rows = [
-        r
-        for r in all_rows
-        if not _is_margin_artifact(r, ph, median_size, top_rule_y=top_rule_y, bottom_rule_y=bot_rule_y)
-    ]
-    if not rows:
-        return None, []
+    page_spans = geom.spans
+    pw, ph = geom.pw, geom.ph
+    median_size = geom.median_size
+    top_rule_y, bot_rule_y = geom.top_rule_y, geom.bot_rule_y
+    rows = geom.filtered_rows
 
     page_heading: str | None = None
     start_idx = 0
@@ -1448,16 +1484,17 @@ def extract_index_from_pdf_page(
     *,
     spans: list[PageSpan] | None = None,
     drawings: list[dict] | None = None,
+    geometry: PageGeometry | None = None,
 ) -> tuple[str | None, list[IndexEntry]]:
     """Extract column-ordered alphabetical Index entries with adaptive indents, wrap merging & clickable page refs."""
-    page_spans = collect_page_spans(page) if spans is None else spans
-    if not page_spans:
+    geom = geometry if geometry is not None else analyze_page_geometry(page, spans=spans, drawings=drawings)
+    if geom is None:
         return None, []
-    pw, ph = max(1.0, page.rect.width), max(1.0, page.rect.height)
-    sizes = sorted(s[5] for s in page_spans)
-    median_size = sizes[len(sizes) // 2]
-    all_rows = _merge_spans_into_rows(page_spans)
-    top_rule_y, bot_rule_y = _detect_margin_rules(page, all_rows, pw, ph, median_size, drawings=drawings)
+    page_spans = geom.spans
+    pw, ph = geom.pw, geom.ph
+    median_size = geom.median_size
+    all_rows = geom.all_rows
+    top_rule_y, bot_rule_y = geom.top_rule_y, geom.bot_rule_y
 
     # Check for a full-width top "Index" heading before column splitting (allows chapter-opener drop margins)
     top_rows = [r for r in all_rows if (r.y0 + r.y1) / 2.0 < 0.30 * ph]

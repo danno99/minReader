@@ -183,10 +183,8 @@ class PanelsMixin:
             explain_selection_async(
                 sel,
                 context=ctx,
-                llm_url=self.state.llm_url,
                 target_language=self.state.target_language,
-                llm_model=self.state.llm_model,
-                llm_api_key=self.state.llm_api_key,
+                llm_config=self.state.llm_config,
             ),
             append=False,
         )
@@ -206,9 +204,7 @@ class PanelsMixin:
                 self.lookup_history,
                 q,
                 page_context=page_ctx,
-                llm_url=self.state.llm_url,
-                llm_model=self.state.llm_model,
-                llm_api_key=self.state.llm_api_key,
+                llm_config=self.state.llm_config,
             ),
             append=True,
         )
@@ -254,10 +250,8 @@ class PanelsMixin:
             summarize_chapter_async(
                 chap_name,
                 chapter_text,
-                llm_url=self.state.llm_url,
                 target_language=self.state.target_language,
-                llm_model=self.state.llm_model,
-                llm_api_key=self.state.llm_api_key,
+                llm_config=self.state.llm_config,
             ),
             append=False,
         )
@@ -902,19 +896,8 @@ class PanelsMixin:
 
     async def _reparse_current_smart(self) -> None:
         """Re-parse the current PDF page using the BookProfile + smart hybrid layout engine."""
-        if self.in_library or self.state.book.source_format != "pdf":
-            return
-        idx = self.state.chapter_idx
-        if not (0 <= idx < len(self.state.book.chapters)):
-            return
-        if idx in self.active_workers and not self.active_workers[idx].done():
-            return
-        book = self.state.book
-        self.force_vision_pages.discard(idx)
-        prev_chapter = book.chapters[idx]
-        prev_chapter.is_parsed = False
-        await self.render_chapter(idx, preserve_scroll_dom=True)
-        self._refresh_book_profile_panel()
+        if await self._reparse_current_page(force_vision=False):
+            self._refresh_book_profile_panel()
 
     async def _rebuild_book_profile_and_reparse(self) -> None:
         """Re-scan the current PDF's layout profile from scratch and re-parse the current page."""

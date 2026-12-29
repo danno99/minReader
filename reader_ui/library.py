@@ -12,7 +12,7 @@ from nicegui import ui
 from hardcover import load_hardcover_link, map_hc_page_to_chapter_idx
 from models import Book
 from parser import parse_book_bytes
-from routes import clear_session_book, register_media_items, set_session_book
+from routes import clear_session_book, register_media_items
 from storage import (
     delete_cached_book,
     list_cached_books,
@@ -153,20 +153,18 @@ class LibraryMixin:
         self.lib_filter = val
         for key, btn in self.lib_filter_btns.items():
             self._set_toggle_cls(btn, key == val)
-        self.refresh_library_grid(reload_disk=False)
+        self.refresh_library_grid()
 
     def _on_lib_query_change(self, e) -> None:
         self.lib_query = str(e.value or "").strip().lower()
-        self.refresh_library_grid(reload_disk=False)
+        self.refresh_library_grid()
 
     def _on_lib_sort_change(self, e) -> None:
         if e.value:
             self.lib_sort = str(e.value)
-            self.refresh_library_grid(reload_disk=False)
+            self.refresh_library_grid()
 
-    def refresh_library_grid(self, reload_disk: bool = True) -> None:
-        if reload_disk:
-            self.library_books_cache = list_cached_books()
+    def refresh_library_grid(self) -> None:
         books = self.library_books_cache
         self.library_toolbar.set_visibility(bool(books))
         self.library_grid.clear()
@@ -273,7 +271,7 @@ class LibraryMixin:
     async def _refresh_library_grid_async(self) -> None:
         self.library_books_cache = await asyncio.to_thread(list_cached_books)
         if self.in_library:
-            self.refresh_library_grid(reload_disk=False)
+            self.refresh_library_grid()
 
     def _confirm_remove_cached_book(self, book_id: str, title: str) -> None:
         with ui.dialog() as dlg, ui.card().classes("p-5 max-w-sm"):
@@ -304,7 +302,6 @@ class LibraryMixin:
         self.nav_forward.clear()
         self._cancel_hc_sync_debounce()
         register_media_items(book.media)
-        set_session_book(self.client.id, book)
         self.state.book = book
         self.state.hardcover_book = load_hardcover_link(book.book_id)
         resume_sent = 0

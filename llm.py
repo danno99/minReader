@@ -7,16 +7,44 @@ import base64
 import logging
 import re
 import time
+import weakref
 
 import httpx
 import markdown2
 
-from config import DEFAULT_LANGUAGE, DEFAULT_LLM_API_KEY, DEFAULT_LLM_MODEL, DEFAULT_LLM_URL, is_original_language
+import config as _config
+from config import (
+    DEFAULT_LANGUAGE,
+    LLMConfig,
+    is_original_language,
+)
 from structured_pages import INDEX_LLM_SYSTEM_PROMPT, TOC_LLM_SYSTEM_PROMPT
 
 _http_client: httpx.AsyncClient | None = None
 _NO_THINKING_KWARGS_ENDPOINTS: set[str] = set()
+_llm_semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]] = (
+    weakref.WeakKeyDictionary()
+)
 logger = logging.getLogger(__name__)
+
+
+def _get_llm_semaphore() -> asyncio.Semaphore:
+    """Return a per-event-loop global semaphore enforcing MINREADER_LLM_PARALLEL across all LLM requests."""
+    loop = asyncio.get_running_loop()
+    limit = max(1, int(_config.LLM_PARALLEL))
+    entry = _llm_semaphores.get(loop)
+    if entry is None or entry[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        _llm_semaphores[loop] = (limit, sem)
+        return sem
+    return entry[1]
+
+
+class PlainMarkdown(markdown2.Markdown):
+    """markdown2 without server-side Pygments (client reader.js applies themed .hl-* highlighting)."""
+
+    def _get_pygments_lexer(self, lexer_name: str):
+        return None
 
 _THINK_BLOCK_RE = re.compile(
     r"<(?:think|thought)>.*?</(?:think|thought)>\s*|<\|channel>thought.*?<channel\|>\s*",
@@ -69,21 +97,20 @@ def strip_thinking(content: str) -> str:
 
 
 async def post_chat_completion_async(
-    llm_url: str,
     payload: dict,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
-    error_prefix: str = "LLM API request failed",
     *,
+    llm_config: LLMConfig | None = None,
+    error_prefix: str = "LLM API request failed",
     allow_empty: bool = False,
     max_retries: int = 2,
 ) -> str:
-    """POST to /chat/completions with thinking disabled, response validation, and bounded exponential backoff."""
-    endpoint = _chat_completions_url(llm_url)
+    """POST to /chat/completions with thinking disabled, global concurrency limit, and bounded backoff."""
+    cfg = llm_config or LLMConfig()
+    endpoint = _chat_completions_url(cfg.url)
     body = dict(payload)
-    if llm_model and llm_model.strip():
-        body["model"] = llm_model.strip()
-    headers = {"Authorization": f"Bearer {llm_api_key.strip()}"} if llm_api_key and llm_api_key.strip() else {}
+    if cfg.model and cfg.model.strip():
+        body["model"] = cfg.model.strip()
+    headers = {"Authorization": f"Bearer {cfg.api_key.strip()}"} if cfg.api_key and cfg.api_key.strip() else {}
     client = _get_http_client()
     attempts = max(1, int(max_retries) + 1)
     last_exc: Exception | None = None
@@ -92,20 +119,21 @@ async def post_chat_completion_async(
         t0 = time.perf_counter()
         retryable = False
         try:
-            if endpoint in _NO_THINKING_KWARGS_ENDPOINTS:
-                resp = await client.post(endpoint, json=body, headers=headers)
-            else:
-                req_payload = {
-                    **body,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                    "thinking_budget_tokens": 0,
-                }
-                resp = await client.post(endpoint, json=req_payload, headers=headers)
-                if resp.status_code in (400, 422):
+            async with _get_llm_semaphore():
+                if endpoint in _NO_THINKING_KWARGS_ENDPOINTS:
                     resp = await client.post(endpoint, json=body, headers=headers)
-                    if resp.is_success:
-                        _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
-                        logger.info("Endpoint %s rejected thinking kwargs; caching plain request mode", endpoint)
+                else:
+                    req_payload = {
+                        **body,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "thinking_budget_tokens": 0,
+                    }
+                    resp = await client.post(endpoint, json=req_payload, headers=headers)
+                    if resp.status_code in (400, 422):
+                        resp = await client.post(endpoint, json=body, headers=headers)
+                        if resp.is_success:
+                            _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
+                            logger.info("Endpoint %s rejected thinking kwargs; caching plain request mode", endpoint)
             if resp.is_error:
                 retryable = resp.status_code in (408, 429) or resp.status_code >= 500
                 body_preview = (resp.text or "").strip()[:300]
@@ -175,14 +203,13 @@ async def post_vision_completion_async(
     system_prompt: str,
     user_text: str,
     *,
-    llm_url: str = DEFAULT_LLM_URL,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    llm_config: LLMConfig | None = None,
     temperature: float = 0.1,
     max_tokens: int = 4096,
     frequency_penalty: float | None = None,
 ) -> str:
     """Send a base64 JPEG page image with system/user prompts to an OpenAI-compatible vision API."""
+    cfg = llm_config or LLMConfig()
     b64_img = base64.b64encode(page_jpg).decode("ascii")
     payload: dict = {
         "messages": [
@@ -200,18 +227,16 @@ async def post_vision_completion_async(
     }
     if frequency_penalty is not None:
         payload["frequency_penalty"] = frequency_penalty
-    return await post_chat_completion_async(llm_url, payload, llm_model=llm_model, llm_api_key=llm_api_key)
+    return await post_chat_completion_async(payload, llm_config=cfg)
 
 
 async def llm_parse_page_async(
     page_jpg: bytes,
-    llm_url: str = DEFAULT_LLM_URL,
     target_language: str = DEFAULT_LANGUAGE,
     num_images: int = 0,
     img_hints: list[str] | None = None,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
     *,
+    llm_config: LLMConfig | None = None,
     has_callout: bool = False,
     admonition_labels: list[str] | None = None,
 ) -> str:
@@ -283,9 +308,7 @@ async def llm_parse_page_async(
         page_jpg,
         system_prompt,
         user_text,
-        llm_url=llm_url,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
+        llm_config=llm_config,
         temperature=0.1,
         frequency_penalty=0.2,
     )
@@ -293,10 +316,9 @@ async def llm_parse_page_async(
 
 async def llm_parse_text_page_async(
     markdown_text: str,
-    llm_url: str = DEFAULT_LLM_URL,
     target_language: str = DEFAULT_LANGUAGE,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    *,
+    llm_config: LLMConfig | None = None,
 ) -> str:
     """Translate or polish pre-extracted digital PDF Markdown via a fast text-only LLM call."""
     translate_clause = (
@@ -320,10 +342,8 @@ async def llm_parse_text_page_async(
         "frequency_penalty": 0.15,
     }
     return await post_chat_completion_async(
-        llm_url,
         payload,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
+        llm_config=llm_config,
         error_prefix="Text-layer page parse failed",
     )
 
@@ -331,10 +351,9 @@ async def llm_parse_text_page_async(
 async def llm_parse_structured_page_async(
     page_jpg: bytes,
     page_kind: str,
-    llm_url: str = DEFAULT_LLM_URL,
     target_language: str = DEFAULT_LANGUAGE,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    *,
+    llm_config: LLMConfig | None = None,
 ) -> str:
     """Extract a scanned or translated TOC/Index page using dedicated strict pipe-delimited prompts."""
     base_prompt = TOC_LLM_SYSTEM_PROMPT if page_kind == "toc" else INDEX_LLM_SYSTEM_PROMPT
@@ -354,19 +373,16 @@ async def llm_parse_structured_page_async(
         page_jpg,
         system_prompt,
         user_text,
-        llm_url=llm_url,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
+        llm_config=llm_config,
         temperature=0.0,
     )
 
 
 async def llm_parse_table_region_async(
     table_jpg: bytes,
-    llm_url: str = DEFAULT_LLM_URL,
     target_language: str = DEFAULT_LANGUAGE,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    *,
+    llm_config: LLMConfig | None = None,
 ) -> str:
     """Convert a cropped PDF table image into clean GitHub-Flavored Markdown table(s) only."""
     translate_clause = (
@@ -386,9 +402,7 @@ async def llm_parse_table_region_async(
         table_jpg,
         system_prompt,
         "Convert this cropped table into clean Markdown.",
-        llm_url=llm_url,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
+        llm_config=llm_config,
         temperature=0.05,
         max_tokens=2048,
     )
@@ -397,9 +411,8 @@ async def llm_parse_table_region_async(
 async def llm_classify_conventions_page_async(
     page_jpg: bytes,
     icon_descriptions: list[str],
-    llm_url: str = DEFAULT_LLM_URL,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    *,
+    llm_config: LLMConfig | None = None,
 ) -> dict[int, str]:
     """One-shot Vision classifier for a book's 'Conventions Used in This Book' page mapping icon index -> role."""
     if not icon_descriptions:
@@ -417,9 +430,7 @@ async def llm_classify_conventions_page_async(
         page_jpg,
         system_prompt,
         user_text,
-        llm_url=llm_url,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
+        llm_config=llm_config,
         temperature=0.0,
         max_tokens=256,
     )
@@ -439,31 +450,22 @@ async def llm_classify_conventions_page_async(
     return out
 
 
-class _PlainMarkdown(markdown2.Markdown):
-    def _get_pygments_lexer(self, lexer_name: str):
-        return None
-
-
 async def _complete_markdown_chat(
     messages: list[dict[str, str]],
     *,
-    llm_url: str,
-    llm_model: str,
-    llm_api_key: str,
+    llm_config: LLMConfig | None,
     temperature: float,
     max_tokens: int,
     error_prefix: str,
 ) -> tuple[str, str, list[dict[str, str]]]:
     """Run a chat completion and return (rendered_html, raw_markdown, updated_history)."""
     raw_md = await post_chat_completion_async(
-        llm_url,
         {"messages": messages, "temperature": temperature, "max_tokens": max_tokens},
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
+        llm_config=llm_config,
         error_prefix=error_prefix,
     )
     history = [*messages, {"role": "assistant", "content": raw_md}]
-    rendered = _PlainMarkdown(
+    rendered = PlainMarkdown(
         extras=["fenced-code-blocks", "tables", "strike", "task_list", "cuddled-lists", "code-friendly"],
     ).convert(raw_md)
     return rendered, raw_md, history
@@ -476,10 +478,9 @@ def _lang_clause(target_language: str) -> str:
 async def explain_selection_async(
     selection: str,
     context: str = "",
-    llm_url: str = DEFAULT_LLM_URL,
     target_language: str = DEFAULT_LANGUAGE,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    *,
+    llm_config: LLMConfig | None = None,
 ) -> tuple[str, str, list[dict[str, str]]]:
     """Ask the LLM to define a word or explain a passage. Returns (html, raw_md, conversation_messages)."""
     sel = selection.strip()[:1200]
@@ -502,9 +503,7 @@ async def explain_selection_async(
     ]
     return await _complete_markdown_chat(
         messages,
-        llm_url=llm_url,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
+        llm_config=llm_config,
         temperature=0.2,
         max_tokens=2048,
         error_prefix="Lookup failed",
@@ -516,9 +515,7 @@ async def ask_lookup_followup_async(
     question: str,
     *,
     page_context: str = "",
-    llm_url: str = DEFAULT_LLM_URL,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    llm_config: LLMConfig | None = None,
 ) -> tuple[str, str, list[dict[str, str]]]:
     """Continue a lookup conversation with a user follow-up question."""
     q = question.strip()[:1000]
@@ -531,9 +528,7 @@ async def ask_lookup_followup_async(
     msgs.append({"role": "user", "content": user_content})
     return await _complete_markdown_chat(
         msgs,
-        llm_url=llm_url,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
+        llm_config=llm_config,
         temperature=0.25,
         max_tokens=2048,
         error_prefix="Follow-up failed",
@@ -544,10 +539,8 @@ async def summarize_chapter_async(
     chapter_title: str,
     chapter_text: str,
     *,
-    llm_url: str = DEFAULT_LLM_URL,
     target_language: str = DEFAULT_LANGUAGE,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    llm_config: LLMConfig | None = None,
 ) -> tuple[str, str, list[dict[str, str]]]:
     """Summarize the current chapter's parsed text into a crisp bullet recap with follow-up history."""
     raw = chapter_text.strip()
@@ -570,9 +563,7 @@ async def summarize_chapter_async(
     ]
     return await _complete_markdown_chat(
         messages,
-        llm_url=llm_url,
-        llm_model=llm_model,
-        llm_api_key=llm_api_key,
+        llm_config=llm_config,
         temperature=0.2,
         max_tokens=1536,
         error_prefix="Chapter recap failed",

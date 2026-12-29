@@ -8,13 +8,14 @@ import hashlib
 import json
 import logging
 import re
+import weakref
 from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
 import pymupdf
 
-from config import DEFAULT_LLM_API_KEY, DEFAULT_LLM_MODEL, DEFAULT_LLM_URL, PDF_RENDER_DPI
+from config import PDF_RENDER_DPI, LLMConfig
 from llm import llm_classify_conventions_page_async
 from pdf_code import infer_book_code_languages
 from storage import atomic_write_bytes, book_profile_path, cache_write_lock, get_cached_pdf_doc, pdf_doc_lock
@@ -25,6 +26,17 @@ logger = logging.getLogger(__name__)
 PROFILE_VERSION = 1
 _PROFILE_CACHE_MAX = 32
 _profile_cache: dict[str, BookProfile] = {}
+_conventions_locks: weakref.WeakValueDictionary[tuple[int, str], asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def _get_conventions_lock(book_id: str) -> asyncio.Lock:
+    """Return a per-(event-loop, book_id) lock to serialize one-shot conventions Vision verification."""
+    key = (id(asyncio.get_running_loop()), book_id)
+    lock = _conventions_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _conventions_locks[key] = lock
+    return lock
 
 TEXT_ONLY_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 
@@ -406,7 +418,7 @@ def icon_visual_fingerprint(
 ) -> tuple[bytes, tuple[float, float, float] | None, str, float, str]:
     """Compute (64B ink-density sig, mean chromatic RGB, color_hint, aspect, optional tiny PNG b64)."""
     pix = page.get_pixmap(dpi=72, clip=rect, alpha=False)
-    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3]
+    arr = np.frombuffer(pix.samples_mv, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3]
     ink_mask = np.any(arr < 225, axis=2)
     color_hint = "Note"
     rgb_mean: tuple[float, float, float] | None = None
@@ -842,6 +854,50 @@ def _fit_margin_band(
     )
 
 
+def _find_matching_icon(
+    icons: list[IconEntry],
+    xref: int,
+    sig: bytes,
+    rgb_mean: tuple[float, float, float] | None,
+    aspect: float,
+) -> IconEntry | None:
+    """Find the first IconEntry in `icons` matching by PDF xref or visual fingerprint."""
+    for ex in icons:
+        if (xref > 0 and xref in ex.xrefs) or _icons_match_score(
+            sig, rgb_mean, aspect, ex.sig_bytes(), ex.rgb_tuple(), ex.aspect
+        ) >= 0.0:
+            return ex
+    return None
+
+
+def _make_icon_entry(
+    *,
+    role: str,
+    source: str,
+    xref: int,
+    sig: bytes,
+    rgb_mean: tuple[float, float, float] | None,
+    color_hint: str,
+    aspect: float,
+    thumb_b64: str,
+) -> IconEntry:
+    """Construct a canonical IconEntry with a deterministic content-based icon_id."""
+    icon_id = "ic_" + hashlib.sha1(sig + (f"{rgb_mean}" if rgb_mean else "").encode()).hexdigest()[:8]
+    return IconEntry(
+        icon_id=icon_id,
+        role=role,
+        source=source,
+        xrefs=[xref] if xref > 0 else [],
+        sig_b64=base64.b64encode(sig).decode("ascii"),
+        rgb=list(rgb_mean) if rgb_mean is not None else None,
+        color_hint=color_hint,
+        aspect=aspect,
+        occurrences=1,
+        thumb_b64=thumb_b64,
+        _sig_cache=sig,
+    )
+
+
 def _scan_conventions_icons(doc: pymupdf.Document) -> tuple[list[IconEntry], list[int]]:
     """Scan front-matter Conventions pages and assign each explanation row strictly to its nearest icon."""
     learned: list[IconEntry] = []
@@ -904,31 +960,21 @@ def _scan_conventions_icons(doc: pymupdf.Document) -> tuple[list[IconEntry], lis
             except Exception:
                 continue
             # Merge with any existing identical icon entry
-            matched_existing = None
-            for ex in learned:
-                if (xref > 0 and xref in ex.xrefs) or _icons_match_score(
-                    sig, rgb_mean, aspect, ex.sig_bytes(), ex.rgb_tuple(), ex.aspect
-                ) >= 0.0:
-                    matched_existing = ex
-                    break
+            matched_existing = _find_matching_icon(learned, xref, sig, rgb_mean, aspect)
             if matched_existing is not None:
                 if xref > 0 and xref not in matched_existing.xrefs:
                     matched_existing.xrefs.append(xref)
                 continue
-            icon_id = "ic_" + hashlib.sha1(sig + (f"{rgb_mean}" if rgb_mean else "").encode()).hexdigest()[:8]
             learned.append(
-                IconEntry(
-                    icon_id=icon_id,
+                _make_icon_entry(
                     role=label,
                     source="conventions",
-                    xrefs=[xref] if xref > 0 else [],
-                    sig_b64=base64.b64encode(sig).decode("ascii"),
-                    rgb=list(rgb_mean) if rgb_mean is not None else None,
+                    xref=xref,
+                    sig=sig,
+                    rgb_mean=rgb_mean,
                     color_hint=color_hint,
                     aspect=aspect,
-                    occurrences=1,
                     thumb_b64=thumb_b64,
-                    _sig_cache=sig,
                 )
             )
             last_hit = p_idx
@@ -1051,39 +1097,24 @@ def build_book_profile(
                 sig, rgb_mean, color_hint, aspect, thumb_b64 = icon_visual_fingerprint(p, g_rect, include_thumb=True)
             except Exception:
                 continue
-            matched = None
-            for ex in learned_icons:
-                if _icons_match_score(sig, rgb_mean, aspect, ex.sig_bytes(), ex.rgb_tuple(), ex.aspect) >= 0.0:
-                    matched = ex
-                    break
-            if matched is not None:
-                matched.occurrences += 1
-                if xref > 0 and xref not in matched.xrefs:
-                    matched.xrefs.append(xref)
-                continue
-            for ex in recurring_unseen:
-                if _icons_match_score(sig, rgb_mean, aspect, ex.sig_bytes(), ex.rgb_tuple(), ex.aspect) >= 0.0:
-                    matched = ex
-                    break
+            matched = _find_matching_icon(learned_icons, xref, sig, rgb_mean, aspect) or _find_matching_icon(
+                recurring_unseen, xref, sig, rgb_mean, aspect
+            )
             if matched is not None:
                 matched.occurrences += 1
                 if xref > 0 and xref not in matched.xrefs:
                     matched.xrefs.append(xref)
             else:
-                icon_id = "ic_" + hashlib.sha1(sig + (f"{rgb_mean}" if rgb_mean else "").encode()).hexdigest()[:8]
                 recurring_unseen.append(
-                    IconEntry(
-                        icon_id=icon_id,
+                    _make_icon_entry(
                         role=color_hint,
                         source="recurring",
-                        xrefs=[xref] if xref > 0 else [],
-                        sig_b64=base64.b64encode(sig).decode("ascii"),
-                        rgb=list(rgb_mean) if rgb_mean is not None else None,
+                        xref=xref,
+                        sig=sig,
+                        rgb_mean=rgb_mean,
                         color_hint=color_hint,
                         aspect=aspect,
-                        occurrences=1,
                         thumb_b64=thumb_b64,
-                        _sig_cache=sig,
                     )
                 )
 
@@ -1169,90 +1200,81 @@ async def maybe_verify_conventions_with_vision_async(
     profile: BookProfile,
     pdf_bytes: bytes | None,
     *,
-    llm_url: str = DEFAULT_LLM_URL,
-    llm_model: str = DEFAULT_LLM_MODEL,
-    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    llm_config: LLMConfig | None = None,
 ) -> BookProfile:
     """One-shot Vision verification on the Conventions page if icons remain ambiguous (cached permanently per book)."""
     if not profile.needs_conventions_vision():
         return profile
 
-    def _prepare_conv_pages() -> list[tuple[bytes, list[tuple[int, pymupdf.Rect, int, bytes, tuple[float, float, float] | None, str, float, str]], list[str]]]:
-        jobs = []
-        with pdf_doc_lock:
-            doc = get_cached_pdf_doc(profile.book_id, pdf_bytes=pdf_bytes)
-            if doc is None:
-                return jobs
-            for p_idx in profile.conventions_pages[:2]:
-                if not (0 <= p_idx < len(doc)):
-                    continue
-                p = doc[p_idx]
-                cands = extract_small_icon_candidates(p, max_x1_frac=0.48)
-                if not cands:
-                    continue
-                ph = max(1.0, p.rect.height)
-                items = []
-                descs = []
-                for idx, (g_rect, xr) in enumerate(cands, start=1):
-                    try:
-                        sig, rgb_mean, chint, aspect, thumb_b64 = icon_visual_fingerprint(p, g_rect, include_thumb=True)
-                    except Exception:
+    cfg = llm_config or LLMConfig()
+    async with _get_conventions_lock(profile.book_id):
+        if not profile.needs_conventions_vision():
+            return profile
+
+        def _prepare_conv_pages() -> list[tuple[bytes, list[tuple[int, pymupdf.Rect, int, bytes, tuple[float, float, float] | None, str, float, str]], list[str]]]:
+            jobs = []
+            with pdf_doc_lock:
+                doc = get_cached_pdf_doc(profile.book_id, pdf_bytes=pdf_bytes)
+                if doc is None:
+                    return jobs
+                for p_idx in profile.conventions_pages[:2]:
+                    if not (0 <= p_idx < len(doc)):
                         continue
-                    pct = max(0, min(100, round(((g_rect.y0 + g_rect.y1) * 0.5) / ph * 100)))
-                    items.append((idx, g_rect, xr, sig, rgb_mean, chint, aspect, thumb_b64))
-                    descs.append(f"Icon {idx}: left margin, ~{pct}% down page")
-                if items:
-                    jpg = p.get_pixmap(dpi=PDF_RENDER_DPI, alpha=False).tobytes("jpeg", jpg_quality=85)
-                    jobs.append((jpg, items, descs))
-        return jobs
+                    p = doc[p_idx]
+                    cands = extract_small_icon_candidates(p, max_x1_frac=0.48)
+                    if not cands:
+                        continue
+                    ph = max(1.0, p.rect.height)
+                    items = []
+                    descs = []
+                    for idx, (g_rect, xr) in enumerate(cands, start=1):
+                        try:
+                            sig, rgb_mean, chint, aspect, thumb_b64 = icon_visual_fingerprint(p, g_rect, include_thumb=True)
+                        except Exception:
+                            continue
+                        pct = max(0, min(100, round(((g_rect.y0 + g_rect.y1) * 0.5) / ph * 100)))
+                        items.append((idx, g_rect, xr, sig, rgb_mean, chint, aspect, thumb_b64))
+                        descs.append(f"Icon {idx}: left margin, ~{pct}% down page")
+                    if items:
+                        jpg = p.get_pixmap(dpi=PDF_RENDER_DPI, alpha=False).tobytes("jpeg", jpg_quality=85)
+                        jobs.append((jpg, items, descs))
+            return jobs
 
-    jobs = await asyncio.to_thread(_prepare_conv_pages)
-    if not jobs:
-        profile.conventions_vision_checked = True
-        save_book_profile(profile)
-        return profile
+        jobs = await asyncio.to_thread(_prepare_conv_pages)
+        if not jobs:
+            profile.conventions_vision_checked = True
+            save_book_profile(profile)
+            return profile
 
-    try:
-        for jpg, items, descs in jobs:
-            roles = await llm_classify_conventions_page_async(
-                jpg, descs, llm_url=llm_url, llm_model=llm_model, llm_api_key=llm_api_key
-            )
-            for idx, _g_rect, xr, sig, rgb_mean, chint, aspect, thumb_b64 in items:
-                role = roles.get(idx)
-                if not role:
-                    continue
-                matched = None
-                for ex in profile.icons:
-                    if (xr > 0 and xr in ex.xrefs) or _icons_match_score(
-                        sig, rgb_mean, aspect, ex.sig_bytes(), ex.rgb_tuple(), ex.aspect
-                    ) >= 0.0:
-                        matched = ex
-                        break
-                if matched is not None:
-                    if matched.source != "user":
-                        matched.role = role
-                        matched.source = "conventions-vision"
-                    if xr > 0 and xr not in matched.xrefs:
-                        matched.xrefs.append(xr)
-                else:
-                    icon_id = "ic_" + hashlib.sha1(sig + (f"{rgb_mean}" if rgb_mean else "").encode()).hexdigest()[:8]
-                    profile.icons.append(
-                        IconEntry(
-                            icon_id=icon_id,
-                            role=role,
-                            source="conventions-vision",
-                            xrefs=[xr] if xr > 0 else [],
-                            sig_b64=base64.b64encode(sig).decode("ascii"),
-                            rgb=list(rgb_mean) if rgb_mean is not None else None,
-                            color_hint=chint,
-                            aspect=aspect,
-                            occurrences=1,
-                            thumb_b64=thumb_b64,
-                            _sig_cache=sig,
+        try:
+            for jpg, items, descs in jobs:
+                roles = await llm_classify_conventions_page_async(jpg, descs, llm_config=cfg)
+                for idx, _g_rect, xr, sig, rgb_mean, chint, aspect, thumb_b64 in items:
+                    role = roles.get(idx)
+                    if not role:
+                        continue
+                    matched = _find_matching_icon(profile.icons, xr, sig, rgb_mean, aspect)
+                    if matched is not None:
+                        if matched.source != "user":
+                            matched.role = role
+                            matched.source = "conventions-vision"
+                        if xr > 0 and xr not in matched.xrefs:
+                            matched.xrefs.append(xr)
+                    else:
+                        profile.icons.append(
+                            _make_icon_entry(
+                                role=role,
+                                source="conventions-vision",
+                                xref=xr,
+                                sig=sig,
+                                rgb_mean=rgb_mean,
+                                color_hint=chint,
+                                aspect=aspect,
+                                thumb_b64=thumb_b64,
+                            )
                         )
-                    )
-        profile.conventions_vision_checked = True
-        save_book_profile(profile)
-    except Exception as exc:
-        logger.debug("Optional Vision conventions check skipped for %s: %s", profile.book_id[:12], exc)
-    return profile
+            profile.conventions_vision_checked = True
+            save_book_profile(profile)
+        except Exception as exc:
+            logger.debug("Optional Vision conventions check skipped for %s: %s", profile.book_id[:12], exc)
+        return profile

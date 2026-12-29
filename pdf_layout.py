@@ -25,15 +25,18 @@ from pdf_profile import (
     is_visible_drawing,
     iter_page_image_rects,
 )
-from storage import cache_write_lock, get_cached_pdf_doc, page_media_prefix, pdf_doc_lock
+from storage import cache_write_lock, get_cached_pdf_doc, pdf_doc_lock
 from structured_pages import (
     PageResolver,
     PageSpan,
+    analyze_page_geometry,
     build_page_resolver,
     classify_pdf_page,
     collect_page_spans,
     extract_index_from_pdf_page,
     extract_toc_from_pdf_page,
+    is_bold_font,
+    is_italic_font,
     render_index_chapter,
     render_toc_chapter,
 )
@@ -141,12 +144,36 @@ class PagePlan:
     profile: BookProfile | None = None
 
 
+def register_page_media(
+    book: Book,
+    page_idx: int,
+    kind: str,
+    seq: int,
+    png_bytes: bytes,
+    *,
+    img_hash: str | None = None,
+) -> str:
+    """Register a PNG asset for a 0-based PDF page into book.media and its page-media index."""
+    digest = img_hash or hashlib.sha1(png_bytes).hexdigest()[:8]
+    media_id = f"{book.book_id[:12]}-p{page_idx + 1}-{kind}{seq}-{digest}"
+    item = MediaItem(media_id=media_id, mime_type="image/png", data=png_bytes)
+    with cache_write_lock:
+        book.add_page_media(page_idx, item)
+    return media_id
+
+
 def purge_page_media(book: Book, page_idx: int, keep_ids: set[str] | None = None) -> None:
     """Remove stale book.media entries for a PDF page before storing fresh ones (e.g. on re-parse)."""
-    prefix = page_media_prefix(book.book_id, page_idx)
     with cache_write_lock:
-        for mid in [k for k in book.media if k.startswith(prefix) and (keep_ids is None or k not in keep_ids)]:
-            del book.media[mid]
+        if keep_ids is None:
+            book.clear_page_media(page_idx)
+            return
+        for mid, _item in book.get_page_media(page_idx):
+            if mid not in keep_ids:
+                book.media.pop(mid, None)
+                mids = book._page_media_index.get(page_idx)
+                if mids is not None:
+                    mids.discard(mid)
 
 
 def join_prose_lines(prev_md: str, next_md: str) -> str:
@@ -261,7 +288,7 @@ def trim_pixmap_margins(
     if min_ink_pixels > 0 and (w < 16 or h < 16 or n < 3):
         return None
     if w >= 8 and h >= 8 and n >= 3:
-        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(h, w, n)
+        arr = np.frombuffer(pix.samples_mv, dtype=np.uint8).reshape(h, w, n)
         rgb = arr[:, :, :3]
         border = np.concatenate([rgb[0, :], rgb[-1, :], rgb[:, 0], rgb[:, -1]], axis=0)
         bg = np.median(border, axis=0)
@@ -347,7 +374,7 @@ def inspect_prose_page_pixels(
     w, h, n = pixmap.width, pixmap.height, pixmap.n
     if w < 16 or h < 16 or n < 3:
         return False, False
-    arr = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(h, w, n)
+    arr = np.frombuffer(pixmap.samples_mv, dtype=np.uint8).reshape(h, w, n)
     sx = w / span_w
     sy = h / span_h
 
@@ -414,14 +441,12 @@ def inspect_prose_page_pixels(
     return has_shaded, has_unextracted_ink
 
 
-def _clip_text_len(spans: list[PageSpan] | None, rect: pymupdf.Rect, page: pymupdf.Page) -> int:
-    if spans is not None:
-        return sum(
-            len(s[4].strip())
-            for s in spans
-            if rect.x0 <= (s[0] + s[2]) * 0.5 <= rect.x1 and rect.y0 <= (s[1] + s[3]) * 0.5 <= rect.y1
-        )
-    return len(page.get_text("text", clip=rect).strip())
+def _clip_text_len(spans: list[PageSpan], rect: pymupdf.Rect) -> int:
+    return sum(
+        len(s[4].strip())
+        for s in spans
+        if rect.x0 <= (s[0] + s[2]) * 0.5 <= rect.x1 and rect.y0 <= (s[1] + s[3]) * 0.5 <= rect.y1
+    )
 
 
 def classify_page_rows(
@@ -503,11 +528,11 @@ def _extract_figures_and_icons(
     page_idx: int,
     profile: BookProfile,
     *,
-    spans: list[PageSpan] | None = None,
-    page_text_len: int | None = None,
-    raw_images: list | None = None,
-    drawings: list[dict] | None = None,
-    raw_dict: dict | None = None,
+    spans: list[PageSpan],
+    page_text_len: int,
+    raw_images: list,
+    drawings: list[dict],
+    raw_dict: dict,
 ) -> tuple[
     list[ExtractedFigure],
     list[str],
@@ -530,25 +555,19 @@ def _extract_figures_and_icons(
     pic_counter = 0
     pw, ph = page.rect.width, page.rect.height
     page_area = max(1.0, pw * ph)
-    if page_text_len is None:
-        page_text_len = len(page.get_text("text").strip())
 
     def _store_image(kind: str, png_bytes: bytes, ink_rect: pymupdf.Rect, band_rect: pymupdf.Rect) -> str:
         nonlocal pic_counter
-        img_hash = hashlib.sha1(png_bytes).hexdigest()[:8]
-        media_id = f"{book.book_id[:12]}-p{page_idx + 1}-{kind}{pic_counter}-{img_hash}"
+        media_id = register_page_media(book, page_idx, kind, pic_counter, png_bytes)
         pic_counter += 1
-        with cache_write_lock:
-            book.media[media_id] = MediaItem(media_id=media_id, mime_type="image/png", data=png_bytes)
         positioned.append((ink_rect.y0, ink_rect.x0, ink_rect.y1, ink_rect.x1, media_id, band_rect))
         return media_id
 
-    raw_imgs = page.get_images(full=True) if raw_images is None else raw_images
     raster_clusters: list[dict] = []
-    if raw_imgs:
-        for vis_rect, xref, iw, ih in iter_page_image_rects(page, raw_images=raw_imgs, min_px=24):
+    if raw_images:
+        for vis_rect, xref, iw, ih in iter_page_image_rects(page, raw_images=raw_images, min_px=24):
             if (vis_rect.get_area() / page_area) > 0.72:
-                clip_len = _clip_text_len(spans, vis_rect, page)
+                clip_len = _clip_text_len(spans, vis_rect)
                 if clip_len >= 120 or (page_text_len >= 80 and clip_len >= page_text_len * 0.55):
                     continue
             raster_rects.append(vis_rect)
@@ -567,8 +586,6 @@ def _extract_figures_and_icons(
             raster_clusters.append({"rect": vis_rect, "max_w": iw, "max_h": ih, "xref": xref})
 
     try:
-        if drawings is None:
-            drawings = page.get_drawings()
         body_drawings = [
             d
             for d in drawings
@@ -902,9 +919,8 @@ def _extract_figures_and_icons(
     def _ensure_span_mono_boxes() -> list[tuple[float, float, float, float, int, bool]]:
         nonlocal span_mono_boxes
         if span_mono_boxes is None:
-            td = raw_dict if raw_dict is not None else page.get_text("dict")
             span_mono_boxes = []
-            for blk in td.get("blocks", ()):
+            for blk in raw_dict.get("blocks", ()):
                 if blk.get("type") != 0:
                     continue
                 for ln in blk.get("lines", ()):
@@ -1070,7 +1086,7 @@ def _extract_figures_and_icons(
         is_short_strip = rect.width >= 96 and rect.height >= 14 and rect.get_area() >= 1800 and sub_count >= 2
         if not is_short_strip and (rect.height < 36 or rect.get_area() < 3600):
             continue
-        if (rect.get_area() / page_area) > 0.72 and _clip_text_len(spans, rect, page) > 120:
+        if (rect.get_area() / page_area) > 0.72 and _clip_text_len(spans, rect) > 120:
             continue
         if any(not (rect & tr).is_empty and (rect & tr).get_area() / max(1.0, rect.get_area()) > 0.45 for tr in table_rects):
             continue
@@ -1122,7 +1138,7 @@ def _extract_figures_and_icons(
             )
             if prose_inside >= 2:
                 continue
-            if sub_count < 3 and _clip_text_len(spans, rect, page) >= 24:
+            if sub_count < 3 and _clip_text_len(spans, rect) >= 24:
                 continue
         above_y1 = max((by1 for _by0, by1 in boundary_ys if by1 <= rect.y0 + 4.0), default=page.rect.y0 + 4.0)
         below_y0 = min((by0 for by0, _by1 in boundary_ys if by0 >= rect.y1 - 4.0), default=page.rect.y1 - 4.0)
@@ -1334,8 +1350,8 @@ def _extract_page_regions(
                 sb = sp.get("bbox")
                 sx0, sy0, sx1, sy1 = (float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])) if sb else (0.0, 0.0, 0.0, 0.0)
                 is_mono = is_mono_font(font, flags)
-                is_bold = bool(flags & 16) or any(k in font.lower() for k in ("bold", "black", "heavy", "demi", "semibold"))
-                is_italic = bool(flags & 2) or any(k in font.lower() for k in ("italic", "oblique"))
+                is_bold = is_bold_font(font, flags)
+                is_italic = is_italic_font(font, flags)
                 sp_list.append((txt, sz, is_mono, is_bold, is_italic, sx0, sx1))
                 lx0, ly0, lx1, ly1 = min(lx0, sx0), min(ly0, sy0), max(lx1, sx1), max(ly1, sy1)
             plain = "".join(s[0] for s in sp_list).strip()
@@ -2135,13 +2151,20 @@ def prepare_pdf_page_plan(
             purge_page_media(book, page_idx)
             return PagePlan(mode="blank", profile=profile)
 
-        page_kind = classify_pdf_page(page, group_title, spans=spans, drawings=pre_drawings)
+        page_geom = analyze_page_geometry(page, spans=spans, drawings=pre_drawings)
+        page_kind = classify_pdf_page(page, group_title, spans=spans, drawings=pre_drawings, geometry=page_geom)
         if page_kind in ("toc", "index"):
             purge_page_media(book, page_idx)
             if use_text_layer and use_original and spans:
                 if page_kind == "toc":
                     heading, items = extract_toc_from_pdf_page(
-                        doc, page, book.book_id, outline_toc=book.toc, spans=spans, drawings=pre_drawings
+                        doc,
+                        page,
+                        book.book_id,
+                        outline_toc=book.toc,
+                        spans=spans,
+                        drawings=pre_drawings,
+                        geometry=page_geom,
                     )
                     if items:
                         render_toc_data = ("toc", heading, items)
@@ -2149,7 +2172,12 @@ def prepare_pdf_page_plan(
                         return PagePlan(mode="blank", profile=profile)
                 else:
                     heading, entries = extract_index_from_pdf_page(
-                        doc, page, book.book_id, spans=spans, drawings=pre_drawings
+                        doc,
+                        page,
+                        book.book_id,
+                        spans=spans,
+                        drawings=pre_drawings,
+                        geometry=page_geom,
                     )
                     if entries:
                         render_toc_data = ("index", heading, entries)
@@ -2520,9 +2548,7 @@ def crop_vlm_figure_boxes(
                 continue
             seen_hashes.add(img_hash)
             accepted_rects.append(base_rect)
-            media_id = f"{book.book_id[:12]}-p{page_idx + 1}-vlm{idx}-{img_hash}"
-            with cache_write_lock:
-                book.media[media_id] = MediaItem(media_id=media_id, mime_type="image/png", data=png_bytes)
+            media_id = register_page_media(book, page_idx, "vlm", idx, png_bytes, img_hash=img_hash)
             all_img_items.append(("image", media_id))
             added_any = True
             replacements.append((m.start(), m.end(), f"\n\n[[FIGURE_{len(all_img_items)}]]\n\n"))

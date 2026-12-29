@@ -15,7 +15,7 @@ from nicegui import ui
 from config import chapter_divider_label, safe_filename_slug
 from exporter import export_annotations_markdown
 from models import Book
-from storage import save_annotations
+from storage import get_book_generation, save_annotations
 
 _HL_COLORS = ("amber", "green", "blue", "pink")
 
@@ -252,6 +252,19 @@ class AnnotationsMixin:
         self.state.word_id = target_wid
         self.js(f"window.minReader.jumpToWord({ch_idx}, {target_wid});")
 
+    def _get_chapter_search_entry(self, book_id: str, ch_idx: int, ch) -> tuple[str, list[tuple[object, str]]]:
+        """Return cached (joined_lower, [(sent, sent_lower), ...]) for a parsed chapter."""
+        if getattr(self, "_search_cache_book_id", None) != book_id:
+            self._search_cache_book_id = book_id
+            self._search_text_cache: dict[tuple[int, int], tuple[str, list[tuple[object, str]]]] = {}
+        cache_key = (ch_idx, id(ch))
+        entry = self._search_text_cache.get(cache_key)
+        if entry is None:
+            pairs = [(sent, sent.text.lower()) for sent in ch.sentences]
+            entry = ("\n".join(s_lo for _, s_lo in pairs), pairs)
+            self._search_text_cache[cache_key] = entry
+        return entry
+
     def on_search_change(self, e) -> None:
         query = (e.value or "").strip()
         if not query:
@@ -268,23 +281,27 @@ class AnnotationsMixin:
             return
 
         q_lower = query.lower()
+        book_id = self.state.book.book_id
         hits: list[tuple[int, int, str, str]] = []
         has_more = False
         max_shown = 50
         for ch_idx, ch in enumerate(self.state.book.chapters):
             if not ch.is_parsed or not ch.sentences:
                 continue
+            ch_lower, sent_pairs = self._get_chapter_search_entry(book_id, ch_idx, ch)
+            if q_lower not in ch_lower:
+                continue
             label: str | None = None
-            for sent in ch.sentences:
-                if q_lower in sent.text.lower():
+            for sent, sent_lower in sent_pairs:
+                if q_lower in sent_lower:
                     if len(hits) >= max_shown:
                         has_more = True
                         break
                     if label is None:
                         label = chapter_divider_label(ch)
                     first_wid = sent.w0
-                    for i, tok in enumerate(sent.text.split()):
-                        if q_lower in tok.lower():
+                    for i, tok in enumerate(sent_lower.split()):
+                        if q_lower in tok:
                             first_wid = sent.w0 + i
                             break
                     hits.append((ch_idx, first_wid, label, sent.text))
@@ -359,14 +376,31 @@ class AnnotationsMixin:
             if self._notes_panel_dirty:
                 self._refresh_notes_panel(force=True)
 
+    async def _flush_annotations_saves(self) -> None:
+        """Persist queued annotation snapshots sequentially so concurrent edits never complete out of order."""
+        try:
+            while True:
+                pending = getattr(self, "_pending_annotations_save", None)
+                if pending is None:
+                    break
+                self._pending_annotations_save = None
+                book_id, snap, gen = pending
+                await asyncio.to_thread(save_annotations, book_id, snap, expected_generation=gen)
+        finally:
+            self._annotations_save_task = None
+
     def _save_and_refresh_notes(self, *, highlights_changed: bool = True) -> None:
         self._rebuild_bookmark_index()
-        if self.state.book.book_id:
+        book_id = self.state.book.book_id
+        if book_id:
             snap = {
-                "bookmarks": list(self.book_annotations["bookmarks"]),
-                "highlights": list(self.book_annotations["highlights"]),
+                "bookmarks": [dict(b) for b in self.book_annotations["bookmarks"]],
+                "highlights": [dict(h) for h in self.book_annotations["highlights"]],
             }
-            asyncio.create_task(asyncio.to_thread(save_annotations, self.state.book.book_id, snap))
+            self._pending_annotations_save = (book_id, snap, get_book_generation(book_id))
+            task = getattr(self, "_annotations_save_task", None)
+            if task is None or task.done():
+                self._annotations_save_task = asyncio.create_task(self._flush_annotations_saves())
         self._update_bookmark_btn()
         if highlights_changed:
             self._push_highlights_to_client()

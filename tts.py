@@ -13,14 +13,16 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import numpy as np
 import soundfile as sf
-from pocket_tts import TTSModel
 
 from models import CACHE_ROOT, Sentence, WordTiming
+
+if TYPE_CHECKING:
+    from pocket_tts import TTSModel
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +167,8 @@ class TTSEngine:
             return self._model
         with self._load_lock:
             if self._model is None:
+                from pocket_tts import TTSModel
+
                 logger.info("Loading Kyutai Pocket TTS model…")
                 self._model = TTSModel.load_model()
                 logger.info(

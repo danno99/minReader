@@ -1822,7 +1822,7 @@ class TestCore(unittest.TestCase):
 
                 # Parse page 12 and save ONLY that page delta (~O(1)) without rewriting original.json
                 mid = f"{book.book_id[:12]}-p13-img0-abcd1234"
-                book.media[mid] = MediaItem(media_id=mid, mime_type="image/png", data=b"\x89PNG\r\n\x1a\n1234")
+                book.add_page_media(12, MediaItem(media_id=mid, mime_type="image/png", data=b"\x89PNG\r\n\x1a\n1234"))
                 book.chapters[12] = Chapter(
                     chapter_id=12,
                     title="Page 13",
@@ -1911,7 +1911,7 @@ class TestCore(unittest.TestCase):
 
         with patch.object(reader_llm, "_get_http_client", return_value=_FakeClient()):
             with self.assertRaises(RuntimeError):
-                asyncio.run(reader_llm.post_chat_completion_async("http://localhost:8080", {"messages": []}))
+                asyncio.run(reader_llm.post_chat_completion_async({"messages": []}, llm_config=reader_config.LLMConfig(url="http://localhost:8080")))
 
         # 6. Malformed settings.json numeric/null fields don't crash apply_saved_settings
         st = reader_config.ReaderState()
@@ -2444,12 +2444,12 @@ class TestCore(unittest.TestCase):
                 pdf_profile.save_book_profile(prof_v)
                 mock_conv_vlm = AsyncMock(return_value={1: "Tip", 2: "Warning"})
                 with patch.object(pdf_profile, "llm_classify_conventions_page_async", mock_conv_vlm):
+                    conv_cfg = config.LLMConfig(url="http://localhost:8080", model="test-vlm")
                     updated_prof = asyncio.run(
                         pdf_profile.maybe_verify_conventions_with_vision_async(
                             prof_v,
                             conv_bytes,
-                            llm_url="http://localhost:8080",
-                            llm_model="test-vlm",
+                            llm_config=conv_cfg,
                         )
                     )
                     self.assertTrue(updated_prof.conventions_vision_checked)
@@ -2464,8 +2464,7 @@ class TestCore(unittest.TestCase):
                         pdf_profile.maybe_verify_conventions_with_vision_async(
                             updated_prof,
                             conv_bytes,
-                            llm_url="http://localhost:8080",
-                            llm_model="test-vlm",
+                            llm_config=conv_cfg,
                         )
                     )
                     self.assertEqual(mock_conv_vlm.await_count, first_calls)
@@ -3008,14 +3007,15 @@ class TestCore(unittest.TestCase):
         self.assertNotIn("parse-source-badge", routes.render_chapter_html(untagged))
 
         # Vision region helpers pass max_tokens cleanly through post_vision_completion_async
+        local_cfg = config.LLMConfig(url="http://localhost:8080")
         with patch.object(llm, "post_chat_completion_async", new_callable=AsyncMock, return_value="| A | B |\n| --- | --- |\n| 1 | 2 |") as mock_post:
-            tbl_md = asyncio.run(llm.llm_parse_table_region_async(b"\xff\xd8\xff\xd9", llm_url="http://localhost:8080"))
+            tbl_md = asyncio.run(llm.llm_parse_table_region_async(b"\xff\xd8\xff\xd9", llm_config=local_cfg))
             self.assertIn("| A | B |", tbl_md)
-            self.assertEqual(mock_post.call_args.args[1]["max_tokens"], 2048)
+            self.assertEqual(mock_post.call_args.args[0]["max_tokens"], 2048)
         with patch.object(llm, "post_chat_completion_async", new_callable=AsyncMock, return_value="1|Note\n2|Warning") as mock_post2:
-            roles = asyncio.run(llm.llm_classify_conventions_page_async(b"\xff\xd8\xff\xd9", ["Icon 1", "Icon 2"], llm_url="http://localhost:8080"))
+            roles = asyncio.run(llm.llm_classify_conventions_page_async(b"\xff\xd8\xff\xd9", ["Icon 1", "Icon 2"], llm_config=local_cfg))
             self.assertEqual(roles, {1: "Note", 2: "Warning"})
-            self.assertEqual(mock_post2.call_args.args[1]["max_tokens"], 256)
+            self.assertEqual(mock_post2.call_args.args[0]["max_tokens"], 256)
 
         # Direct text + Vision model badges render inside h1.reader-chapter-title without mutating chapter.rendered_html
         ch_text = Chapter(chapter_id=0, title="Page 1", rendered_html='<h1 class="reader-chapter-title">Page 1</h1><p>Hello</p>', parse_source="text")
@@ -3106,9 +3106,10 @@ class TestCore(unittest.TestCase):
                 _Resp(200, {"choices": [{"finish_reason": "length", "message": {"content": "Partial..."}}]})
                 for _ in range(3)
             ])
+            local_cfg = config.LLMConfig(url="http://localhost:8080")
             with patch.object(reader_llm, "_get_http_client", return_value=trunc_client):
                 with self.assertRaises(RuntimeError) as ctx:
-                    asyncio.run(reader_llm.post_chat_completion_async("http://localhost:8080", {"messages": []}, max_retries=1))
+                    asyncio.run(reader_llm.post_chat_completion_async({"messages": []}, llm_config=local_cfg, max_retries=1))
                 self.assertIn("truncated", str(ctx.exception).lower())
 
             # Empty response rejected
@@ -3118,7 +3119,7 @@ class TestCore(unittest.TestCase):
             ])
             with patch.object(reader_llm, "_get_http_client", return_value=empty_client):
                 with self.assertRaises(RuntimeError) as ctx2:
-                    asyncio.run(reader_llm.post_chat_completion_async("http://localhost:8080", {"messages": []}, max_retries=1))
+                    asyncio.run(reader_llm.post_chat_completion_async({"messages": []}, llm_config=local_cfg, max_retries=1))
                 self.assertIn("empty", str(ctx2.exception).lower())
 
             # Transient 503 retries and succeeds
@@ -3127,7 +3128,7 @@ class TestCore(unittest.TestCase):
                 _Resp(200, {"choices": [{"finish_reason": "stop", "message": {"content": "Recovered OK"}}]}),
             ])
             with patch.object(reader_llm, "_get_http_client", return_value=retry_client):
-                out = asyncio.run(reader_llm.post_chat_completion_async("http://localhost:8080", {"messages": []}, max_retries=2))
+                out = asyncio.run(reader_llm.post_chat_completion_async({"messages": []}, llm_config=local_cfg, max_retries=2))
                 self.assertEqual(out, "Recovered OK")
                 self.assertEqual(retry_client.calls, 2)
 
