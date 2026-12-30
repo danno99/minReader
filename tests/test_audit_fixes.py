@@ -20,7 +20,7 @@ import pdf_layout
 import pdf_profile
 import storage
 import structured_pages
-from models import Book, Chapter, MediaItem, Sentence
+from models import Book, Chapter, Sentence
 from reader_ui.annotations import AnnotationsMixin
 from reader_ui.parse_queue import ParseQueueMixin
 
