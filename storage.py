@@ -323,14 +323,6 @@ def _write_book_meta(
         if isinstance(raw_by_lang, dict)
         else {}
     )
-    if not parsed_by_lang:
-        folder = book_cache_dir(book.book_id)
-        if folder.is_dir():
-            for jf in folder.iterdir():
-                if jf.suffix != ".json" or jf.stem in ("meta", "annotations", "profile", "hardcover"):
-                    continue
-                if jf.stem != slug:
-                    parsed_by_lang[jf.stem] = _count_parsed_pages_on_disk(folder, jf.stem)
     parsed_by_lang[slug] = int(parsed_count)
     orig_slug = _lang_slug(DEFAULT_LANGUAGE)
     default_parsed = parsed_by_lang.get(orig_slug, 0)
@@ -715,34 +707,6 @@ def render_pdf_page_image(book_id: str, page_idx: int, dpi: int = 150) -> bytes 
     return jpg
 
 
-def _count_parsed_pages_on_disk(folder: Path, lang_slug: str) -> int:
-    """Count parsed chapters for one language from {lang}.json and its pending page deltas."""
-    data = read_json_dict(folder / f"{lang_slug}.json")
-    if data is None:
-        return 0
-    raw_chapters = data.get("chapters")
-    if not isinstance(raw_chapters, list):
-        return 0
-    parsed = {i for i, ch in enumerate(raw_chapters) if isinstance(ch, dict) and ch.get("is_parsed", True)}
-    pages_dir = folder / "pages" / lang_slug
-    if pages_dir.is_dir():
-        for p_file in pages_dir.iterdir():
-            if p_file.suffix != ".json":
-                continue
-            try:
-                p_idx = int(p_file.stem)
-            except ValueError:
-                continue
-            if 0 <= p_idx < len(raw_chapters):
-                delta = read_json_dict(p_file)
-                if isinstance(delta, dict) and isinstance(delta.get("chapter"), dict):
-                    if delta["chapter"].get("is_parsed", True):
-                        parsed.add(p_idx)
-                    else:
-                        parsed.discard(p_idx)
-    return len(parsed)
-
-
 def list_cached_books(target_language: str | None = None) -> list[dict]:
     """Return lightweight metadata for all cached books, sorted by most recently updated."""
     if not CACHE_BOOKS_DIR.exists():
@@ -757,26 +721,7 @@ def list_cached_books(target_language: str | None = None) -> list[dict]:
             continue
         by_lang = meta.get("parsed_by_lang")
         if lang_slug is not None and meta.get("source_format") == "pdf":
-            if isinstance(by_lang, dict) and lang_slug in by_lang:
-                meta["parsed_chapters"] = int(by_lang[lang_slug])
-            else:
-                reconstructed = _count_parsed_pages_on_disk(folder, lang_slug)
-                meta["parsed_chapters"] = reconstructed
-                # Persist reconstructed count once so subsequent library refreshes skip rescanning chapters.
-                meta_path = folder / "meta.json"
-                try:
-                    with cache_write_lock:
-                        disk_meta = read_json_dict(meta_path)
-                        if disk_meta is not None:
-                            disk_by_lang = disk_meta.get("parsed_by_lang")
-                            if not isinstance(disk_by_lang, dict):
-                                disk_by_lang = {}
-                            if lang_slug not in disk_by_lang:
-                                disk_by_lang[lang_slug] = reconstructed
-                                disk_meta["parsed_by_lang"] = disk_by_lang
-                                atomic_write_json(meta_path, disk_meta)
-                except Exception:
-                    pass
+            meta["parsed_chapters"] = int(by_lang.get(lang_slug, 0)) if isinstance(by_lang, dict) else 0
         hc = read_json_dict(folder / "hardcover.json")
         if hc is not None:
             meta["authors"] = str(hc.get("authors") or "")

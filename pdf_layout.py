@@ -1301,8 +1301,20 @@ def _extract_figures_and_icons(
                             ]
                             if not col_cuts or not inner_spans:
                                 continue
+                            def _slices_non_ws(sp_t: tuple, vx: float) -> bool:
+                                sx0, _sy0, sx1, _sy1, stxt = sp_t[0], sp_t[1], sp_t[2], sp_t[3], sp_t[4]
+                                if not (sx0 < vx - 2.0 and sx1 > vx + 2.0) or not stxt:
+                                    return False
+                                rel = (vx - sx0) / max(1e-3, sx1 - sx0)
+                                ci = max(0, min(len(stxt) - 1, int(rel * len(stxt))))
+                                # In fixed-width tables, a single span may contain multiple columns separated by spaces;
+                                # only count a cut as straddling when it lands on non-whitespace characters.
+                                lo_i = max(0, ci - 1)
+                                hi_i = min(len(stxt), ci + 2)
+                                return not any(ch.isspace() for ch in stxt[lo_i:hi_i])
+
                             straddling = sum(
-                                1 for s in inner_spans if any(s[0] < vx - 2.0 and s[2] > vx + 2.0 for vx in col_cuts)
+                                1 for s in inner_spans if any(_slices_non_ws(s, vx) for vx in col_cuts)
                             )
                             if (straddling / len(inner_spans)) >= 0.25:
                                 continue
@@ -1619,14 +1631,18 @@ def _extract_page_regions(
             sp_list: list[tuple[str, float, bool, bool, bool, float, float]] = []
             lx0, ly0, lx1, ly1 = 1e9, 1e9, -1e9, -1e9
             unmapped_dingbat_spans = 0
-            for sp in ln.get("spans", ()):
+            mapped_dingbat_indices: set[int] = set()
+            for sp_i, sp in enumerate(ln.get("spans", ())):
                 txt = sp.get("text") or ""
                 if not txt:
                     continue
                 font = str(sp.get("font") or "")
                 txt, is_dingbat, dingbat_ok = _remap_dingbat_span(font, txt)
-                if is_dingbat and not dingbat_ok:
-                    unmapped_dingbat_spans += 1
+                if is_dingbat:
+                    if dingbat_ok:
+                        mapped_dingbat_indices.add(sp_i)
+                    else:
+                        unmapped_dingbat_spans += 1
                 flags = int(sp.get("flags") or 0)
                 sz = float(sp.get("size") or 10.0)
                 sb = sp.get("bbox")
@@ -1663,11 +1679,13 @@ def _extract_page_regions(
                     rz = round(sz * 2) / 2
                     size_weights[rz] = size_weights.get(rz, 0) + len(s_strip)
             strict_math_font_spans += unmapped_dingbat_spans
-            for sp in ln.get("spans", ()):
+            for sp_i, sp in enumerate(ln.get("spans", ())):
                 st = str(sp.get("text") or "").strip()
                 if not st:
                     continue
                 total_spans += 1
+                if sp_i in mapped_dingbat_indices:
+                    continue
                 if len(st) >= 2 and any(ch.isalpha() for ch in st):
                     fl = str(sp.get("font") or "").lower()
                     if any(k in fl for k in _STRICT_MATH_FONT_KEYWORDS):

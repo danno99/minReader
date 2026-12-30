@@ -1930,8 +1930,8 @@ class TestAuditFixes(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_list_cached_books_counts_per_language_without_parsed_by_lang(self) -> None:
-        """Caches with multiple language files and no parsed_by_lang in meta.json report exact per-language progress."""
+    def test_list_cached_books_reads_per_language_counts_directly(self) -> None:
+        """Per-language parsed counts are stored in parsed_by_lang and read directly without legacy migration."""
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
                 book_id = "f" * 64
@@ -1949,51 +1949,9 @@ class TestAuditFixes(unittest.TestCase):
                 )
                 storage.save_cached_book(b_orig, target_language="Original")
                 storage.save_cached_book(b_es, target_language="Spanish")
-                # Strip parsed_by_lang from meta.json to simulate a pre-existing multi-language cache
-                # whose legacy parsed_chapters reflects Spanish (1) rather than Original (2).
-                meta_path = storage.book_cache_dir(book_id) / "meta.json"
-                meta = storage.read_json_dict(meta_path)
-                meta.pop("parsed_by_lang", None)
-                meta["parsed_chapters"] = 1
-                storage.atomic_write_json(meta_path, meta)
-
-                orig_list = storage.list_cached_books("Original")
-                es_list = storage.list_cached_books("Spanish")
-                fr_list = storage.list_cached_books("French")
-                self.assertEqual(orig_list[0]["parsed_chapters"], 2)
-                self.assertEqual(es_list[0]["parsed_chapters"], 1)
-                self.assertEqual(fr_list[0]["parsed_chapters"], 0)
-                # Subsequent refresh must use persisted parsed_by_lang without rescanning chapters
-                with mock.patch.object(storage, "_count_parsed_pages_on_disk", side_effect=AssertionError("should not rescan")):
-                    self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 2)
-                    self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 1)
-
-                # Saving a newly parsed Spanish page must reconstruct Original=2 (not overwrite it with legacy 1)
-                b_es.chapters[1].is_parsed = True
-                storage.save_cached_chapter(b_es, 1, target_language="Spanish")
-                storage.flush_pending_saves()
                 self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 2)
-                self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 2)
-
-                # Translation-only cache (no original.json) must report Original=0 after saving a Spanish page
-                book_id_tr = "1" * 64
-                b_tr = Book(
-                    book_id=book_id_tr,
-                    title="Spanish Only",
-                    source_format="pdf",
-                    chapters=[Chapter(chapter_id=0, title="P1", is_parsed=True), Chapter(chapter_id=1, title="P2", is_parsed=False)],
-                )
-                storage.save_cached_book(b_tr, target_language="Spanish")
-                tr_meta_path = storage.book_cache_dir(book_id_tr) / "meta.json"
-                tr_meta = storage.read_json_dict(tr_meta_path)
-                tr_meta.pop("parsed_by_lang", None)
-                tr_meta["parsed_chapters"] = 1
-                storage.atomic_write_json(tr_meta_path, tr_meta)
-                b_tr.chapters[1].is_parsed = True
-                storage.save_cached_chapter(b_tr, 1, target_language="Spanish")
-                storage.flush_pending_saves()
-                self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 0)
-                self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 2)
+                self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 1)
+                self.assertEqual(storage.list_cached_books("French")[0]["parsed_chapters"], 0)
 
     def test_pdf_exponents_and_italic_footnote_paragraph_break(self) -> None:
         """PDF extraction preserves (x+y)², (a-b)², 30m² in TTS and breaks paragraphs after italic sentence + footnote."""
@@ -2111,6 +2069,31 @@ class TestAuditFixes(unittest.TestCase):
         _txt3, is_db3, ok3 = pdf_layout._remap_dingbat_span("Webdings", "Z")
         self.assertTrue(is_db3)
         self.assertFalse(ok3)
+
+    def test_fixed_width_single_span_table_preserved(self) -> None:
+        """A genuine 3-column fixed-width table with spaces between columns inside one span stays a table."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 100), "Summary of supported runtime versions:", fontsize=10.5, fontname="helv")
+        p.draw_line((72, 118), (480, 118), color=(0.2, 0.2, 0.2), width=0.6)
+        p.insert_text((72, 132), "Runtime      Version      Status", fontsize=9.5, fontname="cour")
+        p.draw_line((72, 138), (480, 138), color=(0.2, 0.2, 0.2), width=0.6)
+        p.insert_text((72, 152), "Python       3.14         Active", fontsize=9.5, fontname="cour")
+        p.draw_line((72, 158), (480, 158), color=(0.2, 0.2, 0.2), width=0.6)
+        p.insert_text((72, 172), "Node         22.0         Active", fontsize=9.5, fontname="cour")
+        p.draw_line((72, 178), (480, 178), color=(0.2, 0.2, 0.2), width=0.6)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "fixed_tbl.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                self.assertTrue(any(r.kind == "table" for r in plan.regions))
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("| Runtime | Version | Status |", md)
+                storage.delete_cached_book(book.book_id)
 
     def test_short_bold_subheading_tight_above_prose_stays_heading(self) -> None:
         """A short standalone bold subheading after a paragraph gap must stay ### instead of merging into the next line."""
