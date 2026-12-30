@@ -63,8 +63,12 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.book_generation = 0
         self.pending_pages: set[int] = set()
         self.force_vision_pages: set[int] = set()
+        self.priority_structured_pages: set[int] = set()
         self.active_workers: dict[int, asyncio.Task] = {}
         self.page_waiters: dict[int, list[asyncio.Future]] = {}
+        self._bootstrap_task: asyncio.Task | None = None
+        self.is_synthesizing = False
+        self._lang_change_gen = 0
         self.inflight_llm_count = 0
         self.lookup_inflight = 0
         self.parse_paused = False
@@ -100,8 +104,10 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self._notes_panel_dirty = False
         self._pending_annotations_save: tuple[str, dict, int] | None = None
         self._annotations_save_task: asyncio.Task | None = None
-        self._search_cache_book_id: str | None = None
-        self._search_text_cache: dict[tuple[int, int], tuple[str, list[tuple[object, str]]]] = {}
+        self._annotations_base_snap: dict | None = None
+        self._annotations_base_book_id: str | None = None
+        self._search_cache_scope: tuple[str, str] | None = None
+        self._search_text_cache: dict[int, tuple[object, str, list[tuple[object, str]]]] = {}
         self.editing_note_key: tuple[str, str | int] | None = None
         self.sidebar_tab = "contents"
         self.lookup_generation = 0
@@ -506,10 +512,8 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         gen = self.state.synth_generation
         if not (seamless and ch.is_parsed):
             self.state.is_playing = False
-            self.update_play_button()
             self.js("window.minReader.stop();")
-        else:
-            self.update_play_button()
+        self.update_play_button()
 
         self.book_title_label.set_text(self.state.book.title)
         self._sync_canvas_format()

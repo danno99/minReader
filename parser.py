@@ -801,6 +801,14 @@ def _build_toc_llm_spec(items: list[TocItem]) -> list[tuple[int, int, str, str]]
     ]
 
 
+_FALLBACK_SECTION_RE = re.compile(r"^Section\s+\d+\s+\(pp\.\s+\d+")
+
+
+def _has_fallback_toc(toc: list[tuple[int, str, int]]) -> bool:
+    """Return True when a book's TOC is missing or consists only of generic Section N (pp. ...) placeholders."""
+    return not toc or all(_FALLBACK_SECTION_RE.match(t) for _l, t, _p in toc)
+
+
 def discover_structured_pdf_pages(book: Book) -> dict[str, list[int]]:
     """Fast cached scan for TOC (front), Index, and Glossary pages in a PDF so they can be parsed first."""
     found: dict[str, list[int]] = {"toc": [], "index": [], "glossary": []}
@@ -812,10 +820,7 @@ def discover_structured_pdf_pages(book: Book) -> dict[str, list[int]]:
         return {k: list(prof.structured_pages.get(k) or ()) for k in ("toc", "index", "glossary")}
 
     # Skip scanning completely when the entire book is already parsed and has a real sidebar TOC.
-    has_fallback_toc = not book.toc or all(
-        re.match(r"^Section\s+\d+\s+\(pp\.\s+\d+", t) for _l, t, _p in book.toc
-    )
-    if not has_fallback_toc and len(book.toc) >= 3 and all(ch.is_parsed for ch in book.chapters):
+    if not _has_fallback_toc(book.toc) and len(book.toc) >= 3 and all(ch.is_parsed for ch in book.chapters):
         return found
 
     num_pages = len(book.chapters)
@@ -910,10 +915,7 @@ async def refine_book_toc_with_llm_async(
         return False
 
     # 2. Rebuild the sidebar TOC when it is missing/sparse or still on fallback Section N (pp. ...) grouping.
-    has_fallback_sections = not book.toc or all(
-        re.match(r"^Section\s+\d+\s+\(pp\.\s+\d+", t) for _l, t, _p in book.toc
-    )
-    if not has_fallback_sections and len(book.toc) >= 3:
+    if not _has_fallback_toc(book.toc) and len(book.toc) >= 3:
         return False
 
     # Reuse already-refined TocItems from step 1 so we never call the TOC LLM twice for the same page.

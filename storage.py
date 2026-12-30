@@ -315,6 +315,50 @@ def _write_book_meta(
     atomic_write_json(meta_path, payload)
 
 
+def _compact_and_save_merged_unlocked(
+    book: Book,
+    target_language: str = DEFAULT_LANGUAGE,
+    *,
+    expected_generation: int | None = None,
+    update_toc: bool = False,
+    require_deltas: bool = False,
+) -> bool:
+    """Merge pending delta files into {lang}.json, optionally refresh TOC/group_titles, and update meta.json (caller holds cache_write_lock)."""
+    if expected_generation is not None and _book_generations.get(book.book_id, 0) != expected_generation:
+        return False
+    if not book_cache_dir(book.book_id).is_dir():
+        return False
+    lang_key = (book.book_id, _lang_slug(target_language))
+    pages_dir = book_pages_dir(book.book_id, target_language=target_language)
+    if require_deltas and not pages_dir.is_dir():
+        _delta_counts[lang_key] = 0
+        return False
+    media_dir = book_media_dir(book.book_id)
+    base_path = book_cache_path(book.book_id, target_language=target_language)
+    merged = _load_merged_book_dict_unlocked(book.book_id, target_language=target_language)
+    if merged is None:
+        merged = book.to_dict(media_dir=media_dir)
+    if update_toc:
+        merged["toc"] = [list(item) for item in book.toc]
+    raw_chs = merged.get("chapters") if isinstance(merged, dict) else None
+    if isinstance(raw_chs, list):
+        if update_toc:
+            for idx, ch in enumerate(book.chapters):
+                if idx < len(raw_chs) and isinstance(raw_chs[idx], dict):
+                    raw_chs[idx]["group_title"] = ch.group_title
+        pset = {i for i, c in enumerate(raw_chs) if isinstance(c, dict) and c.get("is_parsed", True)}
+        _parsed_page_sets[lang_key] = pset
+        merged_parsed: int | None = len(pset)
+    else:
+        merged_parsed = None
+    atomic_write_json(base_path, merged)
+    if pages_dir.is_dir():
+        shutil.rmtree(pages_dir, ignore_errors=True)
+    _delta_counts[lang_key] = 0
+    _write_book_meta(book, parsed_chapters=merged_parsed, target_language=target_language)
+    return True
+
+
 def _compact_book_deltas_unlocked(
     book: Book,
     target_language: str = DEFAULT_LANGUAGE,
@@ -322,31 +366,13 @@ def _compact_book_deltas_unlocked(
     expected_generation: int | None = None,
 ) -> None:
     """Merge pending delta files into {lang}.json and update meta.json (caller holds cache_write_lock)."""
-    if expected_generation is not None and _book_generations.get(book.book_id, 0) != expected_generation:
-        return
-    if not book_cache_dir(book.book_id).is_dir():
-        return
-    media_dir = book_media_dir(book.book_id)
-    base_path = book_cache_path(book.book_id, target_language=target_language)
-    pages_dir = book_pages_dir(book.book_id, target_language=target_language)
-    lang_key = (book.book_id, _lang_slug(target_language))
-    if not pages_dir.is_dir():
-        _delta_counts[lang_key] = 0
-        return
-    merged = _load_merged_book_dict_unlocked(book.book_id, target_language=target_language)
-    if merged is None:
-        merged = book.to_dict(media_dir=media_dir)
-    atomic_write_json(base_path, merged)
-    shutil.rmtree(pages_dir, ignore_errors=True)
-    _delta_counts[lang_key] = 0
-    raw_chs = merged.get("chapters") if isinstance(merged, dict) else None
-    if isinstance(raw_chs, list):
-        pset = {i for i, c in enumerate(raw_chs) if isinstance(c, dict) and c.get("is_parsed", True)}
-        _parsed_page_sets[lang_key] = pset
-        merged_parsed: int | None = len(pset)
-    else:
-        merged_parsed = None
-    _write_book_meta(book, parsed_chapters=merged_parsed, target_language=target_language)
+    _compact_and_save_merged_unlocked(
+        book,
+        target_language=target_language,
+        expected_generation=expected_generation,
+        update_toc=False,
+        require_deltas=True,
+    )
 
 
 def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Path:
@@ -371,35 +397,14 @@ def save_cached_book_toc(
     expected_generation: int | None = None,
 ) -> bool:
     """Update a cached book's TOC and chapter group_titles without losing concurrent page deltas or recreating deleted books."""
-    lang_key = (book.book_id, _lang_slug(target_language))
     with cache_write_lock:
-        if expected_generation is not None and _book_generations.get(book.book_id, 0) != expected_generation:
-            return False
-        if not book_cache_dir(book.book_id).is_dir():
-            return False
-        media_dir = book_media_dir(book.book_id)
-        base_path = book_cache_path(book.book_id, target_language=target_language)
-        merged = _load_merged_book_dict_unlocked(book.book_id, target_language=target_language)
-        if merged is None:
-            merged = book.to_dict(media_dir=media_dir)
-        merged["toc"] = [list(item) for item in book.toc]
-        raw_chs = merged.get("chapters")
-        if isinstance(raw_chs, list):
-            for idx, ch in enumerate(book.chapters):
-                if idx < len(raw_chs) and isinstance(raw_chs[idx], dict):
-                    raw_chs[idx]["group_title"] = ch.group_title
-            pset = {i for i, c in enumerate(raw_chs) if isinstance(c, dict) and c.get("is_parsed", True)}
-            _parsed_page_sets[lang_key] = pset
-            merged_parsed: int | None = len(pset)
-        else:
-            merged_parsed = None
-        atomic_write_json(base_path, merged)
-        pages_dir = book_pages_dir(book.book_id, target_language=target_language)
-        if pages_dir.is_dir():
-            shutil.rmtree(pages_dir, ignore_errors=True)
-        _delta_counts[lang_key] = 0
-        _write_book_meta(book, parsed_chapters=merged_parsed, target_language=target_language)
-        return True
+        return _compact_and_save_merged_unlocked(
+            book,
+            target_language=target_language,
+            expected_generation=expected_generation,
+            update_toc=True,
+            require_deltas=False,
+        )
 
 
 def save_cached_chapter(
