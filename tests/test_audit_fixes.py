@@ -2112,6 +2112,27 @@ class TestAuditFixes(unittest.TestCase):
         self.assertTrue(is_db3)
         self.assertFalse(ok3)
 
+    def test_short_bold_subheading_tight_above_prose_stays_heading(self) -> None:
+        """A short standalone bold subheading after a paragraph gap must stay ### instead of merging into the next line."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 120), "Python 2 was included on older versions of macOS, but it is an outdated version", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 134), "that you should not use for modern software development projects.", fontsize=10.5, fontname="helv")
+        # Clear gap above, tight gap below (same body font size, bold, short line)
+        p.insert_text((72, 160), "Checking Whether Python 3 Is Installed", fontsize=10.5, fontname="hebo")
+        p.insert_text((72, 174), "Open a terminal window by going to Applications and Utilities to launch Terminal.", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 188), "You can also press Command-spacebar, type terminal, and then press ENTER.", fontsize=10.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "bold_subhead.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("### Checking Whether Python 3 Is Installed\n\nOpen a terminal window", md)
+                storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

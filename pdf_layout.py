@@ -2410,8 +2410,13 @@ def _extract_page_regions(
                 and not _BULLET_PREFIX_RE.match(plain)
                 and not _ORDERED_PREFIX_RE.match(plain)
             ):
+                is_standalone_bold_subheading = (
+                    x1 < (body_right_x - max(40.0, body_col_w * 0.22))
+                    and (prev_y1 is None or intervening or v_gap > max(prev_h * 0.45, body_size * 0.55))
+                )
                 next_is_tight_prose = (
-                    idx + 1 < len(merged)
+                    not is_standalone_bold_subheading
+                    and idx + 1 < len(merged)
                     and not line_is_code[idx + 1]
                     and (merged[idx + 1][1] - y1) <= max(line_h * 0.50, body_size * 0.55)
                     and abs(merged[idx + 1][0] - x0) <= body_size * 1.2
