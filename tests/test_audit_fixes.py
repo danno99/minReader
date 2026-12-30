@@ -1514,6 +1514,72 @@ class TestAuditFixes(unittest.TestCase):
 
         asyncio.run(_test_pause_resume_bootstrap())
 
+    def test_annotation_retry_on_failure_multi_book_queues_and_per_lang_library_progress(self) -> None:
+        """Extended edge cases: failed annotation retry, per-book pending queues, and per-language library progress."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                # #1 & #2: Temporary failure retains bm 1 for retry; switching books keeps Book A's queued save.
+                async def _test_ann_retry_and_book_switch() -> None:
+                    bid_a = "1" * 64
+                    bid_b = "2" * 64
+                    ann = AnnotationsMixin()
+                    ann.in_library = False
+                    ann._last_bookmark_active = None
+                    ann.state = config.ReaderState()
+                    ann.state.book = Book(book_id=bid_a, title="A", source_format="epub")
+                    ann.book_annotations = {"bookmarks": [], "highlights": []}
+                    ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                    ann._annotations_base_book_id = bid_a
+                    ann._pending_annotations_saves = {}
+                    ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
+                    ann._push_highlights_to_client = lambda: None
+                    ann._refresh_notes_panel = lambda: None
+
+                    # First save fails transiently -> bm 1 must remain queued
+                    ann.book_annotations["bookmarks"].append({"chapter_idx": 1, "label": "P2", "note": ""})
+                    with mock.patch("reader_ui.annotations.apply_annotation_deltas", side_effect=OSError("temp io")):
+                        ann._save_and_refresh_notes(highlights_changed=False)
+                        if ann._annotations_save_task is not None:
+                            await ann._annotations_save_task
+                    self.assertIn(bid_a, ann._pending_annotations_saves)
+
+                    # Switch to Book B and add bm 4 while Book A's bm 1 is still pending -> BOTH must persist!
+                    ann.state.book = Book(book_id=bid_b, title="B", source_format="epub")
+                    ann.book_annotations = {"bookmarks": [{"chapter_idx": 4, "label": "P5", "note": ""}], "highlights": []}
+                    ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                    ann._annotations_base_book_id = bid_b
+                    ann._save_and_refresh_notes(highlights_changed=False)
+                    if ann._annotations_save_task is not None:
+                        await ann._annotations_save_task
+
+                    saved_a = storage.load_annotations(bid_a)
+                    saved_b = storage.load_annotations(bid_b)
+                    self.assertEqual({b["chapter_idx"] for b in saved_a["bookmarks"]}, {1})
+                    self.assertEqual({b["chapter_idx"] for b in saved_b["bookmarks"]}, {4})
+
+                asyncio.run(_test_ann_retry_and_book_switch())
+
+                # #3: Per-language library progress (Original=2/3, Spanish=0/3 after importing Spanish).
+                doc = pymupdf.open()
+                for i in range(3):
+                    pg = doc.new_page(width=595, height=842)
+                    pg.insert_text((50, 80), f"Page {i + 1} prose content.", fontsize=11)
+                pdf_bytes = doc.tobytes()
+                doc.close()
+
+                orig_book, _ = parser.parse_book_bytes(pdf_bytes, "lang_prog.pdf", target_language="Original")
+                asyncio.run(parser.parse_pdf_page_async(orig_book, 0, llm_config=config.LLMConfig(url="")))
+                asyncio.run(parser.parse_pdf_page_async(orig_book, 1, llm_config=config.LLMConfig(url="")))
+                storage.flush_pending_saves()
+                _es_book, _ = parser.parse_book_bytes(pdf_bytes, "lang_prog.pdf", target_language="Spanish")
+                storage.flush_pending_saves()
+
+                orig_list = storage.list_cached_books("Original")
+                es_list = storage.list_cached_books("Spanish")
+                self.assertEqual(orig_list[0]["parsed_chapters"], 2)
+                self.assertEqual(es_list[0]["parsed_chapters"], 0)
+                storage.delete_cached_book(orig_book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

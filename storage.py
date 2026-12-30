@@ -307,21 +307,34 @@ def _write_book_meta(
     parsed_chapters: int | None = None,
     target_language: str = DEFAULT_LANGUAGE,
 ) -> None:
-    """Write a tiny meta.json sidecar (preserving saved reading position) for instant Library loading."""
+    """Write a tiny meta.json sidecar (preserving reading position and per-language progress) for Library loading."""
     meta_path = book_cache_dir(book.book_id) / "meta.json"
     existing = read_json_dict(meta_path) or {}
+    slug = _lang_slug(target_language)
     if parsed_chapters is not None:
         parsed_count = parsed_chapters
     else:
-        lang_key = (book.book_id, _lang_slug(target_language))
+        lang_key = (book.book_id, slug)
         pset = _parsed_page_sets.get(lang_key)
         parsed_count = len(pset) if pset is not None else sum(1 for c in book.chapters if c.is_parsed)
+    raw_by_lang = existing.get("parsed_by_lang")
+    parsed_by_lang: dict[str, int] = (
+        {str(k): int(v) for k, v in raw_by_lang.items()}
+        if isinstance(raw_by_lang, dict)
+        else {}
+    )
+    if not parsed_by_lang and isinstance(existing.get("parsed_chapters"), int):
+        parsed_by_lang[_lang_slug(DEFAULT_LANGUAGE)] = int(existing["parsed_chapters"])
+    parsed_by_lang[slug] = int(parsed_count)
+    orig_slug = _lang_slug(DEFAULT_LANGUAGE)
+    default_parsed = parsed_by_lang.get(orig_slug, parsed_count)
     payload = {
         "book_id": book.book_id,
         "title": book.title,
         "source_format": book.source_format,
         "total_chapters": len(book.chapters),
-        "parsed_chapters": parsed_count,
+        "parsed_chapters": default_parsed,
+        "parsed_by_lang": parsed_by_lang,
         "updated_at": time.time(),
     }
     for key in ("last_chapter_idx", "last_sentence_idx"):
@@ -610,41 +623,29 @@ def save_annotations(
     base: dict | None = None,
     expected_generation: int | None = None,
 ) -> dict:
-    """Persist a book's bookmarks and highlights atomically, merging concurrent cross-tab edits when base is provided."""
+    """Persist a book's bookmarks and highlights atomically, delegating 3-way merges to apply_annotation_deltas."""
     cur_bms = [dict(b) for b in (data.get("bookmarks") or [])]
     cur_hls = [dict(h) for h in (data.get("highlights") or [])]
     if not is_safe_book_id(sha256_hex):
         return {"bookmarks": cur_bms, "highlights": cur_hls}
+    if base is not None:
+        base_bm_map = {_bm_key(b): dict(b) for b in (base.get("bookmarks") or [])}
+        cur_bm_map = {_bm_key(b): b for b in cur_bms}
+        base_hl_map = {_hl_key(h): dict(h) for h in (base.get("highlights") or [])}
+        cur_hl_map = {_hl_key(h): h for h in cur_hls}
+        return apply_annotation_deltas(
+            sha256_hex,
+            upsert_bookmarks={k: v for k, v in cur_bm_map.items() if k not in base_bm_map or base_bm_map[k] != v},
+            delete_bookmarks=set(base_bm_map.keys()) - set(cur_bm_map.keys()),
+            upsert_highlights={k: v for k, v in cur_hl_map.items() if k not in base_hl_map or base_hl_map[k] != v},
+            delete_highlights=set(base_hl_map.keys()) - set(cur_hl_map.keys()),
+            expected_generation=expected_generation,
+        )
     with cache_write_lock:
         if expected_generation is not None and _book_generations.get(sha256_hex, 0) != expected_generation:
             return {"bookmarks": cur_bms, "highlights": cur_hls}
-        path = book_annotations_path(sha256_hex)
-        if base is not None:
-            disk = read_json_dict(path) or {"bookmarks": [], "highlights": []}
-            disk_bms = [dict(b) for b in (disk.get("bookmarks") or [])]
-            disk_hls = [dict(h) for h in (disk.get("highlights") or [])]
-
-            base_bm_map = {_bm_key(b): dict(b) for b in (base.get("bookmarks") or [])}
-            cur_bm_map = {_bm_key(b): b for b in cur_bms}
-            removed_bms = set(base_bm_map.keys()) - set(cur_bm_map.keys())
-            changed_bms = {k: v for k, v in cur_bm_map.items() if k not in base_bm_map or base_bm_map[k] != v}
-            merged_bm_map = {_bm_key(b): b for b in disk_bms if _bm_key(b) not in removed_bms}
-            merged_bm_map.update(changed_bms)
-            final_bms = list(merged_bm_map.values())
-
-            base_hl_map = {_hl_key(h): dict(h) for h in (base.get("highlights") or [])}
-            cur_hl_map = {_hl_key(h): h for h in cur_hls}
-            removed_hls = set(base_hl_map.keys()) - set(cur_hl_map.keys())
-            changed_hls = {k: v for k, v in cur_hl_map.items() if k not in base_hl_map or base_hl_map[k] != v}
-            merged_hl_map = {_hl_key(h): h for h in disk_hls if _hl_key(h) not in removed_hls}
-            merged_hl_map.update(changed_hls)
-            final_hls = list(merged_hl_map.values())
-        else:
-            final_bms = cur_bms
-            final_hls = cur_hls
-
-        payload = {"bookmarks": final_bms, "highlights": final_hls}
-        atomic_write_json(path, payload)
+        payload = {"bookmarks": cur_bms, "highlights": cur_hls}
+        atomic_write_json(book_annotations_path(sha256_hex), payload)
         return payload
 
 
@@ -706,10 +707,11 @@ def render_pdf_page_image(book_id: str, page_idx: int, dpi: int = 150) -> bytes 
     return jpg
 
 
-def list_cached_books() -> list[dict]:
+def list_cached_books(target_language: str | None = None) -> list[dict]:
     """Return lightweight metadata for all cached books, sorted by most recently updated."""
     if not CACHE_BOOKS_DIR.exists():
         return []
+    lang_slug = _lang_slug(target_language) if target_language else None
     entries: list[dict] = []
     for folder in CACHE_BOOKS_DIR.iterdir():
         if not folder.is_dir():
@@ -717,6 +719,12 @@ def list_cached_books() -> list[dict]:
         meta = read_json_dict(folder / "meta.json")
         if meta is None:
             continue
+        by_lang = meta.get("parsed_by_lang")
+        if isinstance(by_lang, dict) and lang_slug is not None and meta.get("source_format") == "pdf":
+            if lang_slug in by_lang:
+                meta["parsed_chapters"] = int(by_lang[lang_slug])
+            elif lang_slug != _lang_slug(DEFAULT_LANGUAGE):
+                meta["parsed_chapters"] = 0
         hc = read_json_dict(folder / "hardcover.json")
         if hc is not None:
             meta["authors"] = str(hc.get("authors") or "")

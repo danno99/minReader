@@ -275,7 +275,7 @@ class LibraryMixin:
         asyncio.create_task(self._refresh_library_grid_async())
 
     async def _refresh_library_grid_async(self) -> None:
-        self.library_books_cache = await asyncio.to_thread(list_cached_books)
+        self.library_books_cache = await asyncio.to_thread(list_cached_books, self.state.target_language)
         if self.in_library:
             self.refresh_library_grid()
 

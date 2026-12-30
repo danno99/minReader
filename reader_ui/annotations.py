@@ -389,24 +389,50 @@ class AnnotationsMixin:
                 self._refresh_notes_panel(force=True)
 
     async def _flush_annotations_saves(self) -> None:
-        """Apply accumulated local bookmark/highlight deltas sequentially without ever losing concurrent tab edits."""
+        """Apply accumulated per-book bookmark/highlight deltas sequentially, retaining failed ops for retry."""
         try:
             while True:
-                pending = getattr(self, "_pending_annotations_save", None)
-                if pending is None:
+                pending_map: dict = getattr(self, "_pending_annotations_saves", None) or {}
+                if not pending_map:
                     break
-                self._pending_annotations_save = None
-                book_id, up_bms, del_bms, up_hls, del_hls, gen = pending
-                merged = await asyncio.to_thread(
-                    apply_annotation_deltas,
-                    book_id,
-                    upsert_bookmarks=up_bms,
-                    delete_bookmarks=del_bms,
-                    upsert_highlights=up_hls,
-                    delete_highlights=del_hls,
-                    expected_generation=gen,
-                )
-                if self.state.book.book_id == book_id and getattr(self, "_pending_annotations_save", None) is None:
+                book_id = next(iter(pending_map))
+                up_bms, del_bms, up_hls, del_hls, gen = pending_map.pop(book_id)
+                try:
+                    merged = await asyncio.to_thread(
+                        apply_annotation_deltas,
+                        book_id,
+                        upsert_bookmarks=up_bms,
+                        delete_bookmarks=del_bms,
+                        upsert_highlights=up_hls,
+                        delete_highlights=del_hls,
+                        expected_generation=gen,
+                    )
+                except Exception as exc:
+                    # Re-queue failed deltas underneath any newer edits so subsequent saves retry them.
+                    cur_entry = pending_map.get(book_id)
+                    if cur_entry is None:
+                        pending_map[book_id] = (up_bms, del_bms, up_hls, del_hls, gen)
+                    else:
+                        n_up_b, n_del_b, n_up_h, n_del_h, n_gen = cur_entry
+                        for k, v in up_bms.items():
+                            if k not in n_up_b and k not in n_del_b:
+                                n_up_b[k] = v
+                        for k in del_bms:
+                            if k not in n_up_b:
+                                n_del_b.add(k)
+                        for k, v in up_hls.items():
+                            if k not in n_up_h and k not in n_del_h:
+                                n_up_h[k] = v
+                        for k in del_hls:
+                            if k not in n_up_h:
+                                n_del_h.add(k)
+                        pending_map[book_id] = (n_up_b, n_del_b, n_up_h, n_del_h, n_gen)
+                    try:
+                        ui.notify(f"Could not save annotations ({exc}); will retry.", type="warning")
+                    except Exception:
+                        pass
+                    break
+                if self.state.book.book_id == book_id and book_id not in pending_map:
                     merged_copy = {
                         "bookmarks": [dict(b) for b in merged.get("bookmarks", ())],
                         "highlights": [dict(h) for h in merged.get("highlights", ())],
@@ -449,9 +475,13 @@ class AnnotationsMixin:
             self._annotations_base_snap = {"bookmarks": cur_bms, "highlights": cur_hls}
             self._annotations_base_book_id = book_id
 
-            pending = getattr(self, "_pending_annotations_save", None)
-            if pending is not None and pending[0] == book_id:
-                _, up_bms, del_bms, up_hls, del_hls, _ = pending
+            pending_map = getattr(self, "_pending_annotations_saves", None)
+            if pending_map is None:
+                pending_map = {}
+                self._pending_annotations_saves = pending_map
+            existing = pending_map.get(book_id)
+            if existing is not None:
+                up_bms, del_bms, up_hls, del_hls, _ = existing
             else:
                 up_bms, del_bms, up_hls, del_hls = {}, set(), {}, set()
 
@@ -468,7 +498,7 @@ class AnnotationsMixin:
                 del_hls.discard(k)
                 up_hls[k] = v
 
-            self._pending_annotations_save = (book_id, up_bms, del_bms, up_hls, del_hls, get_book_generation(book_id))
+            pending_map[book_id] = (up_bms, del_bms, up_hls, del_hls, get_book_generation(book_id))
             task = getattr(self, "_annotations_save_task", None)
             if task is None or task.done():
                 self._annotations_save_task = asyncio.create_task(self._flush_annotations_saves())
