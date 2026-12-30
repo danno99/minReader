@@ -1969,6 +1969,60 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 2)
                 self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 2)
 
+                # Translation-only cache (no original.json) must report Original=0 after saving a Spanish page
+                book_id_tr = "1" * 64
+                b_tr = Book(
+                    book_id=book_id_tr,
+                    title="Spanish Only",
+                    source_format="pdf",
+                    chapters=[Chapter(chapter_id=0, title="P1", is_parsed=True), Chapter(chapter_id=1, title="P2", is_parsed=False)],
+                )
+                storage.save_cached_book(b_tr, target_language="Spanish")
+                tr_meta_path = storage.book_cache_dir(book_id_tr) / "meta.json"
+                tr_meta = storage.read_json_dict(tr_meta_path)
+                tr_meta.pop("parsed_by_lang", None)
+                tr_meta["parsed_chapters"] = 1
+                storage.atomic_write_json(tr_meta_path, tr_meta)
+                b_tr.chapters[1].is_parsed = True
+                storage.save_cached_chapter(b_tr, 1, target_language="Spanish")
+                storage.flush_pending_saves()
+                self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 0)
+                self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 2)
+
+    def test_pdf_exponents_and_italic_footnote_paragraph_break(self) -> None:
+        """PDF extraction preserves (x+y)², (a-b)², 30m² in TTS and breaks paragraphs after italic sentence + footnote."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 120), "Compute (x+y)", fontsize=10.5, fontname="helv")
+        p.insert_text((146, 116), "2", fontsize=6.5, fontname="helv")
+        p.insert_text((154, 120), "and (a-b)", fontsize=10.5, fontname="helv")
+        p.insert_text((196, 116), "2", fontsize=6.5, fontname="helv")
+        p.insert_text((204, 120), "over 30m", fontsize=10.5, fontname="helv")
+        p.insert_text((250, 116), "2", fontsize=6.5, fontname="helv")
+        p.insert_text((258, 120), "area in this experiment across all test rooms.", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 134), "This italic remark ends here.", fontsize=10.5, fontname="hebo")
+        p.insert_text((218, 130), "1", fontsize=6.5, fontname="helv")
+        p.insert_text((72, 148), "Next paragraph starts cleanly after the bold sentence and footnote marker.", fontsize=10.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "exp_fn.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("(x+y)<sup>2</sup>", md)
+                self.assertIn("(a-b)<sup>2</sup>", md)
+                self.assertIn("30m<sup>2</sup>", md)
+                self.assertIn('<sup class="fn-ref">1</sup>\n\nNext paragraph', md)
+                ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
+                spoken = " ".join(s.text for s in ch.sentences)
+                self.assertIn("(x+y) 2", spoken)
+                self.assertIn("(a-b) 2", spoken)
+                self.assertIn("30m 2", spoken)
+                self.assertNotIn("here. 1", spoken)
+                storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

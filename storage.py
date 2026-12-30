@@ -331,11 +331,9 @@ def _write_book_meta(
                     continue
                 if jf.stem != slug:
                     parsed_by_lang[jf.stem] = _count_parsed_pages_on_disk(folder, jf.stem)
-        if not parsed_by_lang and isinstance(existing.get("parsed_chapters"), int):
-            parsed_by_lang[_lang_slug(DEFAULT_LANGUAGE)] = int(existing["parsed_chapters"])
     parsed_by_lang[slug] = int(parsed_count)
     orig_slug = _lang_slug(DEFAULT_LANGUAGE)
-    default_parsed = parsed_by_lang.get(orig_slug, parsed_count)
+    default_parsed = parsed_by_lang.get(orig_slug, 0)
     payload = {
         "book_id": book.book_id,
         "title": book.title,

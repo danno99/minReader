@@ -2007,12 +2007,14 @@ def _extract_page_regions(
                 continue
             if is_sup:
                 prev_joined = "".join(parts).rstrip()
-                prev_word = prev_joined.split()[-1].strip("()[]\"'“”‘’") if prev_joined else ""
-                is_unit_or_math = bool(prev_word) and (
-                    prev_word[-1].isdigit()
-                    or (prev_word.isalpha() and len(prev_word) <= 2)
+                prev_clean = prev_joined.rstrip("*_`")
+                prev_ch = prev_clean[-1:] if prev_clean else ""
+                prev_tok = prev_clean.split()[-1] if prev_clean else ""
+                is_fn_ref = bool(prev_ch) and (
+                    prev_ch in ".!?,;:”\"’'—–"
+                    or (len(prev_tok) >= 3 and prev_tok.isalpha())
                 )
-                sup_tag = f"<sup>{core}</sup>" if is_unit_or_math else f'<sup class="fn-ref">{core}</sup>'
+                sup_tag = f'<sup class="fn-ref">{core}</sup>' if is_fn_ref else f"<sup>{core}</sup>"
                 parts.append(f"{sup_tag}{trail_sp}")
                 continue
             if is_mono:
@@ -2375,7 +2377,7 @@ def _extract_page_regions(
         prev_ends_sentence = prev_plain.endswith((".", "?", "!", ":", "”", '"')) or (
             bool(prev_md_tail)
             and prev_md_tail != (regions[-1].markdown.rstrip() if regions else "")
-            and prev_md_tail.endswith((".", "?", "!", ":", "”", '"'))
+            and prev_md_tail.rstrip("*_`").endswith((".", "?", "!", ":", "”", '"'))
         )
         in_mid_sentence = (
             bool(regions)
