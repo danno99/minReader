@@ -513,9 +513,16 @@ def extract_small_icon_candidates(
     pw, ph = max(1.0, page.rect.width), max(1.0, page.rect.height)
     max_x1 = pw * max_x1_frac
     cands: list[tuple[pymupdf.Rect, int]] = []
+    def _is_icon_rect(rr: pymupdf.Rect) -> bool:
+        return (
+            16.0 <= rr.width <= 104.0
+            and rr.x1 <= max_x1
+            and ((16.0 <= rr.height <= 104.0) or (rr.width >= 20.0 and 9.0 <= rr.height < 16.0))
+        )
+
     try:
         for rr, xr, _iw, _ih in iter_page_image_rects(page, raw_images=raw_images, min_px=20):
-            if 16.0 <= rr.width <= 104.0 and 16.0 <= rr.height <= 104.0 and rr.x1 <= max_x1:
+            if _is_icon_rect(rr):
                 merged_r = False
                 for ci, (cr, cxr) in enumerate(cands):
                     inter = rr & cr
@@ -542,7 +549,7 @@ def extract_small_icon_candidates(
         if v_draws:
             for rc in page.cluster_drawings(drawings=v_draws, x_tolerance=10, y_tolerance=10):
                 rr = pymupdf.Rect(rc) & page.rect
-                if 16.0 <= rr.width <= 104.0 and 16.0 <= rr.height <= 104.0 and rr.x1 <= max_x1:
+                if _is_icon_rect(rr):
                     merged_v = False
                     for ci, (cr, xr) in enumerate(cands):
                         if not (rr & cr).is_empty:
@@ -1038,14 +1045,17 @@ def build_book_profile(
     n_pages = len(doc)
     learned_icons, conv_pages = _scan_conventions_icons(doc)
 
-    # Sample up to 16 evenly spaced body pages (8 even + 8 odd) for fast statistical profiling (~30-60ms).
+    # Sample up to 16 evenly spaced body pages for typography/margins, plus up to 32 pages for recurring margin icons.
     if n_pages <= 18:
         sample_indices = list(range(min(1, n_pages), n_pages))
+        icon_sample_indices = list(sample_indices)
     else:
         start = max(1, int(n_pages * 0.05))
         end = max(start + 1, int(n_pages * 0.94))
         step = max(1.0, (end - start) / 16.0)
         sample_indices = sorted({min(n_pages - 1, int(round(start + i * step))) for i in range(16)})
+        icon_step = max(1.0, (end - start) / 32.0)
+        icon_sample_indices = sorted({min(n_pages - 1, int(round(start + i * icon_step))) for i in range(32)})
 
     font_chars: Counter[tuple[str, float]] = Counter()
     even_x0s: list[float] = []
@@ -1054,10 +1064,79 @@ def build_book_profile(
     odd_margin_samples: list[tuple[list[tuple[float, float, str, float]], float | None, float | None, float]] = []
     code_samples: list[list[str]] = []
     recurring_unseen: list[IconEntry] = []
+    recurring_first_page: dict[str, int] = {}
 
-    for p_idx in sample_indices:
+    def _scan_page_recurring_icons(p: pymupdf.Page, p_idx: int, p_rows: list, drawings: list[dict]) -> None:
+        cands = extract_small_icon_candidates(p, drawings=drawings, max_x1_frac=0.52)
+        for g_rect, xref in cands:
+            has_left_txt = any(r[2] <= g_rect.x0 + 2.0 and r[3] >= g_rect.y0 - 4.0 and r[1] <= g_rect.y1 + 4.0 for r in p_rows)
+            has_right_txt = any(
+                (g_rect.x1 - 8.0) <= r[0] <= (g_rect.x1 + 96.0)
+                and r[0] >= g_rect.x0 + g_rect.width * 0.50
+                and r[3] >= g_rect.y0 - 12.0
+                and r[1] <= g_rect.y1 + 20.0
+                and len(r[4]) >= 12
+                for r in p_rows
+            )
+            if has_left_txt or not has_right_txt:
+                continue
+            if xref > 0:
+                matched_xref = next((ex for ex in learned_icons if xref in ex.xrefs), None) or next(
+                    (ex for ex in recurring_unseen if xref in ex.xrefs), None
+                )
+                if matched_xref is not None:
+                    matched_xref.occurrences += 1
+                    continue
+            try:
+                sig, rgb_mean, color_hint, aspect, thumb_b64 = icon_visual_fingerprint(p, g_rect, include_thumb=True)
+            except Exception:
+                continue
+            matched = _find_matching_icon(learned_icons, xref, sig, rgb_mean, aspect) or _find_matching_icon(
+                recurring_unseen, xref, sig, rgb_mean, aspect
+            )
+            if matched is not None:
+                matched.occurrences += 1
+                if xref > 0 and xref not in matched.xrefs:
+                    matched.xrefs.append(xref)
+                continue
+            # Check if the badge itself contains an explicit label (e.g. "NOTE", "TIP", "WARNING").
+            badge_lbl = ""
+            try:
+                b_txt = "".join(p.get_text("text", clip=g_rect + (-2, -2, 2, 2)).split()).rstrip(":!").lower()
+                if b_txt in ("note", "tip", "warning", "caution", "important"):
+                    badge_lbl = b_txt.title()
+            except Exception:
+                pass
+            entry = _make_icon_entry(
+                role=badge_lbl or color_hint,
+                source="recurring-text" if badge_lbl else "recurring",
+                xref=xref,
+                sig=sig,
+                rgb_mean=rgb_mean,
+                color_hint=color_hint,
+                aspect=aspect,
+                thumb_b64=thumb_b64,
+            )
+            recurring_unseen.append(entry)
+            recurring_first_page[entry.icon_id] = p_idx
+
+    sample_set = set(sample_indices)
+    for p_idx in icon_sample_indices:
         p = doc[p_idx]
         pw, ph = max(1.0, p.rect.width), max(1.0, p.rect.height)
+        try:
+            drawings = p.get_drawings()
+        except Exception:
+            drawings = []
+        if p_idx not in sample_set:
+            # Fast icon-only probe: skip text extraction unless a small left-side graphic candidate exists.
+            if not extract_small_icon_candidates(p, drawings=drawings, max_x1_frac=0.52):
+                continue
+            p_rows = group_spans_into_rows(collect_page_spans(p))
+            if p_rows:
+                _scan_page_recurring_icons(p, p_idx, p_rows, drawings)
+            continue
+
         td = p.get_text("dict", flags=TEXT_ONLY_DICT_FLAGS)
         spans = collect_page_spans(p, text_dict=td)
         if not spans:
@@ -1065,10 +1144,6 @@ def build_book_profile(
         p_rows = group_spans_into_rows(spans)
         if not p_rows:
             continue
-        try:
-            drawings = p.get_drawings()
-        except Exception:
-            drawings = []
 
         # Collect typography + monospace code samples from raw text dict
         page_mono_runs: list[str] = []
@@ -1118,55 +1193,17 @@ def build_book_profile(
                 x0_bucket.append(r[0])
 
         # Cross-book recurring icon scan (catches repeating Note/Tip/Warning icons even without a Conventions page)
-        cands = extract_small_icon_candidates(p, drawings=drawings, max_x1_frac=0.52)
-        for g_rect, xref in cands:
-            has_left_txt = any(r[2] <= g_rect.x0 + 2.0 and r[3] >= g_rect.y0 - 4.0 and r[1] <= g_rect.y1 + 4.0 for r in p_rows)
-            has_right_txt = any(
-                (g_rect.x1 - 8.0) <= r[0] <= (g_rect.x1 + 96.0)
-                and r[0] >= g_rect.x0 + g_rect.width * 0.50
-                and r[3] >= g_rect.y0 - 12.0
-                and r[1] <= g_rect.y1 + 20.0
-                and len(r[4]) >= 12
-                for r in p_rows
-            )
-            if has_left_txt or not has_right_txt:
-                continue
-            if xref > 0:
-                matched_xref = next((ex for ex in learned_icons if xref in ex.xrefs), None) or next(
-                    (ex for ex in recurring_unseen if xref in ex.xrefs), None
-                )
-                if matched_xref is not None:
-                    matched_xref.occurrences += 1
-                    continue
-            try:
-                sig, rgb_mean, color_hint, aspect, thumb_b64 = icon_visual_fingerprint(p, g_rect, include_thumb=True)
-            except Exception:
-                continue
-            matched = _find_matching_icon(learned_icons, xref, sig, rgb_mean, aspect) or _find_matching_icon(
-                recurring_unseen, xref, sig, rgb_mean, aspect
-            )
-            if matched is not None:
-                matched.occurrences += 1
-                if xref > 0 and xref not in matched.xrefs:
-                    matched.xrefs.append(xref)
-            else:
-                recurring_unseen.append(
-                    _make_icon_entry(
-                        role=color_hint,
-                        source="recurring",
-                        xref=xref,
-                        sig=sig,
-                        rgb_mean=rgb_mean,
-                        color_hint=color_hint,
-                        aspect=aspect,
-                        thumb_b64=thumb_b64,
-                    )
-                )
+        _scan_page_recurring_icons(p, p_idx, p_rows, drawings)
 
     # Promote icons that repeated >= 2 times across the sampled pages into the book's Icon Registry.
     for ic in recurring_unseen:
         if ic.occurrences >= 2:
             learned_icons.append(ic)
+            # If the book has no Conventions page and this icon has no text label, queue its sample page for 1-shot Vision classification.
+            if ic.source == "recurring" and ic.icon_id in recurring_first_page:
+                sp_idx = recurring_first_page[ic.icon_id]
+                if sp_idx not in conv_pages and len(conv_pages) < 2:
+                    conv_pages.append(sp_idx)
 
     body_font, body_size = font_chars.most_common(1)[0][0] if font_chars else ("", 10.5)
     even_x0s.sort()

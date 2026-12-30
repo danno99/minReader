@@ -2160,6 +2160,24 @@ class TestAuditFixes(unittest.TestCase):
         self.assertLess(k_next2, k_toc)
         self.assertLess(k_toc, k_far)
 
+    def test_recurring_margin_icons_discovered_without_conventions_page(self) -> None:
+        """Books without a Conventions page still discover recurring left-margin pill badges and schedule Vision classification."""
+        doc = pymupdf.open()
+        for i in range(6):
+            p = doc.new_page(width=595, height=842)
+            p.insert_text((110, 120), f"Body paragraph on page {i + 1} with normal prose text across the line.", fontsize=10.5, fontname="helv")
+            if i in (1, 3, 4):
+                # Recurring 40x12pt left-margin pill badge (no Conventions page anywhere in the book)
+                p.draw_rect(pymupdf.Rect(58, 152, 98, 164), color=(0, 0, 0), fill=(0, 0, 0))
+                p.insert_text((110, 162), "Important side note aligned right beside the recurring margin badge.", fontsize=10.0, fontname="heit")
+        prof = pdf_profile.build_book_profile(doc, "no_conv_book", persist=False)
+        doc.close()
+        self.assertEqual(len(prof.icons), 1)
+        self.assertEqual(prof.icons[0].source, "recurring")
+        self.assertGreaterEqual(prof.icons[0].occurrences, 2)
+        self.assertTrue(prof.needs_conventions_vision())
+        self.assertTrue(bool(prof.conventions_pages))
+
 
 if __name__ == "__main__":
     unittest.main()
