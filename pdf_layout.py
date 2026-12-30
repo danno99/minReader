@@ -24,6 +24,7 @@ from pdf_profile import (
     group_spans_into_rows,
     is_mono_font,
     is_running_margin_row,
+    is_small_icon_rect,
     is_visible_drawing,
     iter_horizontal_rule_rects,
     iter_page_image_rects,
@@ -719,10 +720,11 @@ def _extract_figures_and_icons(
 
         def _classify_margin_icon(rect: pymupdf.Rect, xref: int = 0) -> str | None:
             """Return 'Note'|'Tip'|'Warning'|'Ignore' if rect is a margin icon, else None."""
-            if not (16.0 <= rect.width <= 104.0 and 16.0 <= rect.height <= 104.0):
+            if not is_small_icon_rect(rect, pw * 0.58):
                 return None
             aspect = rect.width / max(1.0, rect.height)
-            if not (0.40 <= aspect <= 2.4) or rect.x1 > pw * 0.58:
+            max_aspect = 8.5 if rect.height < 16.0 else 2.4
+            if not (0.40 <= aspect <= max_aspect):
                 return None
             if any(r[2] <= rect.x0 + 2.0 and r[3] >= rect.y0 - 4.0 and r[1] <= rect.y1 + 4.0 for r in page_rows):
                 return None
@@ -2124,13 +2126,11 @@ def _extract_page_regions(
     line_is_code = [_is_code_line(ln[4]) for ln in merged]
     all_prose_boxes = [(ln[0], ln[1], ln[2], ln[3]) for ln, is_c in zip(merged, line_is_code) if not is_c]
 
-    # Detect left-margin solid dark callout badges (filled rects or thick InDesign paragraph-rule strokes
-    # like No Starch Press "[ NOTE ]") directly so they render consistently as callout blockquotes.
+    # Separate any text spans sitting inside already-detected margin badges/icons (or thick-stroke dark pills)
+    # BEFORE computing left margin / prose alignment so badge labels like TIP/WARNING/NOTE never merge into prose.
     admonitions = list(admonitions)
     all_icon_rects = list(all_icon_rects)
-    if drawings and all_prose_boxes:
-        wide_x0s = sorted(b[0] for b in all_prose_boxes if (b[2] - b[0]) >= 60.0)
-        est_left_x = wide_x0s[len(wide_x0s) // 2] if wide_x0s else profile.body_x0_for(page_idx)
+    if drawings and merged:
         for d in drawings:
             dr = effective_dark_pill_rect(d, page.rect)
             if (
@@ -2140,6 +2140,28 @@ def _extract_page_regions(
                 or any(not (dr & ir).is_empty for ir in all_icon_rects)
             ):
                 continue
+            badge_txt = ""
+            try:
+                badge_txt = "".join(page.get_text("text", clip=dr + (-2, -2, 2, 2)).split()).rstrip(":!").lower()
+            except Exception:
+                pass
+            explicit_lbl = badge_txt.title() if badge_txt in ("note", "tip", "warning", "caution", "important") else ""
+            # Check if this pill is registered in BookProfile.icons (honors Warning/Tip/Ignore overrides!).
+            matched_entry, _chint = profile.match_icon(page, dr, 0)
+            if matched_entry is not None and (not explicit_lbl or matched_entry.source == "user" or matched_entry.role == "Ignore"):
+                all_icon_rects.append(dr)
+                if matched_entry.role != "Ignore":
+                    admonitions.append((dr, matched_entry.role))
+                continue
+            # Otherwise verify it sits in the left margin beside an adjacent body line.
+            non_badge_x0s = sorted(
+                sp[5]
+                for ln, is_c in zip(merged, line_is_code)
+                if not is_c
+                for sp in ln[4]
+                if sp[0].strip() and sp[5] >= dr.x1 - 4.0 and (ln[2] - sp[5]) >= 60.0
+            )
+            est_left_x = non_badge_x0s[len(non_badge_x0s) // 2] if non_badge_x0s else profile.body_x0_for(page_idx)
             if est_left_x <= 0.0 or not ((est_left_x - 96.0) <= dr.x0 and dr.x1 <= (est_left_x - 2.0)):
                 continue
             adj_line = next(
@@ -2154,43 +2176,37 @@ def _extract_page_regions(
             )
             if adj_line is None:
                 continue
-            badge_txt = ""
-            try:
-                badge_txt = "".join(page.get_text("text", clip=dr + (-2, -2, 2, 2)).split()).rstrip(":!").lower()
-            except Exception:
-                pass
             right_spans = [sp for sp in adj_line[4] if sp[5] >= dr.x1 - 4.0 and sp[0].strip()]
-            if badge_txt in ("note", "tip", "warning", "caution", "important"):
-                badge_lbl = badge_txt.title()
+            if explicit_lbl:
+                badge_lbl = explicit_lbl
             elif not badge_txt and right_spans and all(s[4] for s in right_spans):
                 badge_lbl = "Note"
             else:
                 continue
             admonitions.append((dr, badge_lbl))
             all_icon_rects.append(dr)
-        # Strip any white-on-black label spans (e.g. "N O T E") that sit inside a newly detected pill badge
-        # so they don't duplicate before the callout body.
-        if admonitions:
-            badge_rects = [ar for ar, _lbl in admonitions]
-            new_merged = []
-            for lx0, ly0, lx1, ly1, sp_l in merged:
-                kept_sp = [
-                    sp
-                    for sp in sp_l
-                    if not any(
-                        br.x0 - 2.0 <= (sp[5] + sp[6]) * 0.5 <= br.x1 + 2.0
-                        and br.y0 - 3.0 <= (ly0 + ly1) * 0.5 <= br.y1 + 3.0
-                        for br in badge_rects
-                    )
-                ]
-                if kept_sp:
-                    nx0 = min(s[5] for s in kept_sp)
-                    nx1 = max(s[6] for s in kept_sp)
-                    new_merged.append((nx0, ly0, nx1, ly1, kept_sp))
-            if len(new_merged) != len(merged) or any(len(a[4]) != len(b[4]) for a, b in zip(new_merged, merged)):
-                merged = new_merged
-                line_is_code = [_is_code_line(ln[4]) for ln in merged]
-                all_prose_boxes = [(ln[0], ln[1], ln[2], ln[3]) for ln, is_c in zip(merged, line_is_code) if not is_c]
+
+    # Strip any label spans (e.g. white "NOTE"/"TIP"/"WARNING") whose center falls inside a detected badge rect.
+    if all_icon_rects and merged:
+        new_merged = []
+        for lx0, ly0, lx1, ly1, sp_l in merged:
+            kept_sp = [
+                sp
+                for sp in sp_l
+                if not any(
+                    br.x0 - 2.0 <= (sp[5] + sp[6]) * 0.5 <= br.x1 + 2.0
+                    and br.y0 - 3.0 <= (ly0 + ly1) * 0.5 <= br.y1 + 3.0
+                    for br in all_icon_rects
+                )
+            ]
+            if kept_sp:
+                nx0 = min(s[5] for s in kept_sp)
+                nx1 = max(s[6] for s in kept_sp)
+                new_merged.append((nx0, ly0, nx1, ly1, kept_sp))
+        if len(new_merged) != len(merged) or any(len(a[4]) != len(b[4]) for a, b in zip(new_merged, merged)):
+            merged = new_merged
+            line_is_code = [_is_code_line(ln[4]) for ln in merged]
+            all_prose_boxes = [(ln[0], ln[1], ln[2], ln[3]) for ln, is_c in zip(merged, line_is_code) if not is_c]
 
     def _beside_icon(lx0: float, ly0: float, ly1: float) -> bool:
         return bool(all_icon_rects) and any(

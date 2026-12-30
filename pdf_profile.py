@@ -522,6 +522,15 @@ def icon_visual_fingerprint(
     return cells.tobytes(), rgb_mean, color_hint, aspect, thumb_b64
 
 
+def is_small_icon_rect(rr: pymupdf.Rect, max_x1: float) -> bool:
+    """Return True if `rr` fits standard square margin icons (16..104pt) or horizontal pill badges (18..104 x 7.5..16pt)."""
+    return (
+        16.0 <= rr.width <= 104.0
+        and rr.x1 <= max_x1
+        and ((16.0 <= rr.height <= 104.0) or (rr.width >= 18.0 and 7.5 <= rr.height < 16.0))
+    )
+
+
 def extract_small_icon_candidates(
     page: pymupdf.Page,
     *,
@@ -529,20 +538,13 @@ def extract_small_icon_candidates(
     raw_images: list | None = None,
     max_x1_frac: float = 0.56,
 ) -> list[tuple[pymupdf.Rect, int]]:
-    """Find small left-side raster and tightly-clustered vector icon candidates (16..104pt) with zero pixel decoding."""
+    """Find small left-side raster and tightly-clustered vector icon candidates (16..104pt or pill badges) with zero pixel decoding."""
     pw, ph = max(1.0, page.rect.width), max(1.0, page.rect.height)
     max_x1 = pw * max_x1_frac
     cands: list[tuple[pymupdf.Rect, int]] = []
-    def _is_icon_rect(rr: pymupdf.Rect) -> bool:
-        return (
-            16.0 <= rr.width <= 104.0
-            and rr.x1 <= max_x1
-            and ((16.0 <= rr.height <= 104.0) or (rr.width >= 18.0 and 7.5 <= rr.height < 16.0))
-        )
-
     try:
         for rr, xr, _iw, _ih in iter_page_image_rects(page, raw_images=raw_images, min_px=12):
-            if _is_icon_rect(rr):
+            if is_small_icon_rect(rr, max_x1):
                 merged_r = False
                 for ci, (cr, cxr) in enumerate(cands):
                     inter = rr & cr
@@ -563,7 +565,7 @@ def extract_small_icon_candidates(
             if dr is None or not is_visible_drawing(d, pw, ph):
                 continue
             pill_r = effective_dark_pill_rect(d, page.rect)
-            if pill_r is not None and _is_icon_rect(pill_r) and dr.height <= 3.0:
+            if pill_r is not None and is_small_icon_rect(pill_r, max_x1) and dr.height <= 3.0:
                 if not any(not (pill_r & cr).is_empty for cr, _cxr in cands):
                     cands.append((pill_r, 0))
                 continue
@@ -574,13 +576,13 @@ def extract_small_icon_candidates(
                 for it in d.get("items") or ():
                     if it and it[0] == "re" and len(it) >= 2:
                         rr = pymupdf.Rect(it[1]) & page.rect
-                        if _is_icon_rect(rr):
+                        if is_small_icon_rect(rr, max_x1):
                             if not any(not (rr & cr).is_empty for cr, _cxr in cands):
                                 cands.append((rr, 0))
         if v_draws:
             for rc in page.cluster_drawings(drawings=v_draws, x_tolerance=10, y_tolerance=10):
                 rr = pymupdf.Rect(rc) & page.rect
-                if _is_icon_rect(rr):
+                if is_small_icon_rect(rr, max_x1):
                     merged_v = False
                     for ci, (cr, xr) in enumerate(cands):
                         if not (rr & cr).is_empty:
@@ -1097,8 +1099,15 @@ def build_book_profile(
     recurring_unseen: list[IconEntry] = []
     recurring_first_page: dict[str, int] = {}
 
-    def _scan_page_recurring_icons(p: pymupdf.Page, p_idx: int, p_rows: list, drawings: list[dict]) -> None:
-        cands = extract_small_icon_candidates(p, drawings=drawings, max_x1_frac=0.52)
+    def _scan_page_recurring_icons(
+        p: pymupdf.Page,
+        p_idx: int,
+        p_rows: list,
+        drawings: list[dict],
+        cands: list[tuple[pymupdf.Rect, int]] | None = None,
+    ) -> None:
+        if cands is None:
+            cands = extract_small_icon_candidates(p, drawings=drawings, max_x1_frac=0.52)
         for g_rect, xref in cands:
             has_left_txt = any(r[2] <= g_rect.x0 + 2.0 and r[3] >= g_rect.y0 - 4.0 and r[1] <= g_rect.y1 + 4.0 for r in p_rows)
             has_right_txt = any(
@@ -1122,15 +1131,8 @@ def build_book_profile(
                 sig, rgb_mean, color_hint, aspect, thumb_b64 = icon_visual_fingerprint(p, g_rect, include_thumb=True)
             except Exception:
                 continue
-            matched = _find_matching_icon(learned_icons, xref, sig, rgb_mean, aspect) or _find_matching_icon(
-                recurring_unseen, xref, sig, rgb_mean, aspect
-            )
-            if matched is not None:
-                matched.occurrences += 1
-                if xref > 0 and xref not in matched.xrefs:
-                    matched.xrefs.append(xref)
-                continue
-            # Check if the badge itself contains an explicit label (e.g. "NOTE", "TIP", "WARNING").
+            # Check if the badge itself contains an explicit label (e.g. "NOTE", "TIP", "WARNING")
+            # before merging by visual fingerprint so distinct text badges don't collapse together.
             badge_lbl = ""
             try:
                 b_txt = "".join(p.get_text("text", clip=g_rect + (-2, -2, 2, 2)).split()).rstrip(":!").lower()
@@ -1138,6 +1140,14 @@ def build_book_profile(
                     badge_lbl = b_txt.title()
             except Exception:
                 pass
+            matched = _find_matching_icon(learned_icons, xref, sig, rgb_mean, aspect) or _find_matching_icon(
+                recurring_unseen, xref, sig, rgb_mean, aspect
+            )
+            if matched is not None and (not badge_lbl or matched.role == badge_lbl):
+                matched.occurrences += 1
+                if xref > 0 and xref not in matched.xrefs:
+                    matched.xrefs.append(xref)
+                continue
             entry = _make_icon_entry(
                 role=badge_lbl or color_hint,
                 source="recurring-text" if badge_lbl else "recurring",
@@ -1161,11 +1171,12 @@ def build_book_profile(
             drawings = []
         if p_idx not in sample_set:
             # Fast icon-only probe: skip text extraction unless a small left-side graphic candidate exists.
-            if not extract_small_icon_candidates(p, drawings=drawings, max_x1_frac=0.52):
+            probe_cands = extract_small_icon_candidates(p, drawings=drawings, max_x1_frac=0.52)
+            if not probe_cands:
                 continue
             p_rows = group_spans_into_rows(collect_page_spans(p))
             if p_rows:
-                _scan_page_recurring_icons(p, p_idx, p_rows, drawings)
+                _scan_page_recurring_icons(p, p_idx, p_rows, drawings, cands=probe_cands)
             continue
 
         td = p.get_text("dict", flags=TEXT_ONLY_DICT_FLAGS)

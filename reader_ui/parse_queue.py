@@ -23,14 +23,16 @@ class ParseQueueMixin:
 
     def _queue_priority_key(self, page_idx: int) -> tuple[int, int, int]:
         anchor = self.state.chapter_idx
-        if page_idx == anchor or page_idx in self.page_waiters:
-            return (0, 0, page_idx)
+        if page_idx == anchor:
+            return (0, 0, 0)
+        priority_pages: set[int] = getattr(self, "priority_structured_pages", set())
+        if page_idx in self.page_waiters and page_idx not in priority_pages:
+            return (0, 1, abs(page_idx - anchor))
         # Immediate visible viewport window (next 2 pages below current) parses ahead of background TOC/Index.
         if 0 < (page_idx - anchor) <= 2:
-            return (0, page_idx - anchor, page_idx)
-        priority_pages: set[int] = getattr(self, "priority_structured_pages", set())
+            return (0, 2 + (page_idx - anchor), page_idx)
         if page_idx in priority_pages:
-            return (1, page_idx, 0)
+            return (1, 0 if page_idx in self.page_waiters else 1, page_idx)
         return (2, abs(page_idx - anchor), 0 if page_idx >= anchor else 1)
 
     def _set_priority_structured_pages(self, book: Book, pages: list[int]) -> None:

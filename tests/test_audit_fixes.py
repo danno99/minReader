@@ -2165,6 +2165,11 @@ class TestAuditFixes(unittest.TestCase):
         self.assertLess(k_next1, k_next2)
         self.assertLess(k_next2, k_toc)
         self.assertLess(k_toc, k_far)
+        # Active page 65 must outrank a background TOC page (index 1) even when page 1 has a bootstrap waiter.
+        q.state.chapter_idx = 65
+        q.priority_structured_pages = {1, 2}
+        q.page_waiters = {1: [object()]}
+        self.assertLess(q._queue_priority_key(65), q._queue_priority_key(1))
 
     def test_recurring_margin_icons_discovered_without_conventions_page(self) -> None:
         """Books without a Conventions page still discover recurring left-margin pill badges and schedule Vision classification."""
@@ -2183,6 +2188,55 @@ class TestAuditFixes(unittest.TestCase):
         self.assertGreaterEqual(prof.icons[0].occurrences, 2)
         self.assertTrue(prof.needs_conventions_vision())
         self.assertTrue(bool(prof.conventions_pages))
+
+        # Verify assigned Warning and Ignore roles on recurring pill badges are honored during rendering
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                doc_r = pymupdf.open()
+                for i in range(4):
+                    pg = doc_r.new_page(width=595, height=842)
+                    pg.insert_text((110, 120), "Normal body prose paragraph spanning across the page width cleanly.", fontsize=10.5, fontname="helv")
+                    pg.draw_rect(pymupdf.Rect(58, 152, 98, 164), color=(0, 0, 0), fill=(0, 0, 0))
+                    pg.insert_text((110, 162), "Caution text aligned right beside the recurring badge.", fontsize=10.0, fontname="heit")
+                    pg.draw_line((58, 198), (98, 198), color=(0, 0, 0), width=12.0)
+                    pg.insert_text((64, 201), "TIP", fontsize=7.5, fontname="hebo", color=(1, 1, 1))
+                    pg.insert_text((110, 201), "Use virtual environments for every new project.", fontsize=10.0, fontname="helv")
+                pdf_b = doc_r.tobytes()
+                doc_r.close()
+                bk = parser.open_pdf_lazy(pdf_b, "badge_roles.pdf")
+                pr = pdf_profile.load_book_profile(bk.book_id)
+                assert pr is not None and pr.icons
+                # Assign Warning to the solid pill icon
+                for ic in pr.icons:
+                    if ic.source == "recurring":
+                        ic.role = "Warning"
+                pdf_profile.save_book_profile(pr)
+                plan_w = pdf_layout.prepare_pdf_page_plan(bk, 0, "Page 1", "", "Original", use_text_layer=True)
+                md_w = pdf_layout.assemble_regions_markdown(plan_w.regions)
+                self.assertIn("> **Warning**\n>\n> *Caution text", md_w)
+                self.assertIn("> **Tip**\n>\n> Use virtual environments", md_w)
+                # Assign Ignore to the solid pill icon -> must NOT render as Note
+                for ic in pr.icons:
+                    if ic.source == "recurring":
+                        ic.role = "Ignore"
+                pdf_profile.save_book_profile(pr)
+                plan_i = pdf_layout.prepare_pdf_page_plan(bk, 0, "Page 1", "", "Original", use_text_layer=True)
+                md_i = pdf_layout.assemble_regions_markdown(plan_i.regions)
+                self.assertNotIn("> **Note**", md_i)
+                self.assertNotIn("> **Warning**", md_i)
+                storage.delete_cached_book(bk.book_id)
+
+        # Verify build_book_profile does not duplicate extract_small_icon_candidates calls on probe pages
+        doc_d = pymupdf.open()
+        for i in range(40):
+            pg = doc_d.new_page(width=595, height=842)
+            pg.insert_text((110, 120), f"Body page {i + 1} with sufficient text across the line.", fontsize=10.5, fontname="helv")
+            pg.draw_rect(pymupdf.Rect(58, 152, 98, 164), color=(0, 0, 0), fill=(0, 0, 0))
+            pg.insert_text((110, 162), "Side note beside recurring pill.", fontsize=10.0, fontname="heit")
+        with mock.patch.object(pdf_profile, "extract_small_icon_candidates", wraps=pdf_profile.extract_small_icon_candidates) as spy:
+            pdf_profile.build_book_profile(doc_d, "no_dup_icon_scan", persist=False)
+            self.assertLessEqual(spy.call_count, 40)
+        doc_d.close()
 
 
 if __name__ == "__main__":
