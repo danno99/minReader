@@ -90,6 +90,7 @@ _GARBLED_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8
 _BULLET_PREFIX_RE = re.compile(r"^([•▪▸◦‣●○■□❖➤➢✓✔]\s*|[–—\-*]\s+)(.+)$")
 _ORDERED_PREFIX_RE = re.compile(r"^(?:\((\d+)\)|(\d+)[.)])\s+(.*)$")
 _SUP_FOOTNOTE_RE = re.compile(r"^[\d,\s\-–—†‡*]+$")
+_TRAILING_FN_RE = re.compile(r"(?<=[.?!:”\"'’)\]])[\d,\s\-–—†‡*]+$")
 _FOOTNOTE_ITEM_RE = re.compile(r"^(\d{1,3}|[†‡*])\s+(.+)$")
 _TRAILING_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})[-\u2010\u2011]$")
 _LINE_BREAK_HYPHENS = ("-", "\u2010", "\u2011")
@@ -2387,11 +2388,12 @@ def _extract_page_regions(
 
         gap_thresh = min(max(prev_h * 0.52, body_size * 0.62), max(median_gap * 1.65 + 1.5, body_size * 0.45))
         large_gap = prev_y1 is not None and (v_gap > gap_thresh or intervening)
+        prev_ends_sentence = _TRAILING_FN_RE.sub("", prev_plain).rstrip().endswith((".", "?", "!", ":", "”", '"'))
         in_mid_sentence = (
             bool(regions)
             and regions[-1].kind in ("prose", "callout")
             and not large_gap
-            and not prev_plain.endswith((".", "?", "!", ":", "”", '"'))
+            and not prev_ends_sentence
         )
         bm = _BULLET_PREFIX_RE.match(plain)
         om = None if (bm or in_mid_sentence) else _ORDERED_PREFIX_RE.match(plain)
@@ -2494,17 +2496,17 @@ def _extract_page_regions(
             and (x0 - body_left_x) >= max(8.0, body_size * 0.75)
             and (x0 - body_left_x) <= body_size * 3.5
             and (x0 - prev_x0) >= 4.0
-            and (not plain[0].islower() or prev_plain.endswith((".", "?", "!", ":", "”", '"')))
+            and (not plain[0].islower() or prev_ends_sentence)
         )
         short_prev_sentence = (
             prev_y1 is not None
             and prev_x1 < (body_right_x - max(40.0, body_col_w * 0.22))
-            and prev_plain.endswith((".", "?", "!", ":", "”", '"'))
+            and prev_ends_sentence
             and (plain[0].isupper() or plain[0] in '“"\'‘(')
         )
         bold_leadin_item = (
             prev_y1 is not None
-            and prev_plain.endswith((".", "?", "!", ":", "”", '"'))
+            and prev_ends_sentence
             and sp_list[0][3]
             and any(not s[3] and s[0].strip() for s in sp_list[1:])
             and (
