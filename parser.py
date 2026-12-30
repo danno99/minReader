@@ -997,6 +997,8 @@ async def _parse_pdf_page_impl(
                                 existing.group_title,
                                 plan.toc_heading,
                                 refined_items,
+                                trailing_html=plan.toc_trailing_html,
+                                trailing_texts=plan.toc_trailing_texts,
                             )
                             parse_kind = "llm-toc"
                             parse_source = f"llm-toc:{model_tag}" if model_tag else "llm-toc"

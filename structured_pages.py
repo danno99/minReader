@@ -1308,6 +1308,7 @@ def extract_toc_from_pdf_page(
     spans: list[PageSpan] | None = None,
     drawings: list[dict] | None = None,
     geometry: PageGeometry | None = None,
+    out_trailing: list[tuple[str, list[str]]] | None = None,
 ) -> tuple[str | None, list[TocItem]]:
     """Extract hierarchical TOC items + resolved PDF link destinations directly from PDF geometry."""
     geom = geometry if geometry is not None else analyze_page_geometry(page, spans=spans, drawings=drawings)
@@ -1475,6 +1476,35 @@ def extract_toc_from_pdf_page(
                 continue
         merged.append((r, title, page_lbl, dest))
         i += 1
+
+    # On mixed final TOC pages (e.g. Markdown-to-PDF where Chapter 1 starts right below the last TOC link
+    # on the same page), split off the trailing unlinked/unnumbered body block so it is rendered below the TOC
+    # rather than lost or misclassified as TOC entries.
+    last_toc_idx = -1
+    for mi, (_r, _t, p_lbl, l_dest) in enumerate(merged):
+        if p_lbl or l_dest is not None:
+            last_toc_idx = mi
+    if last_toc_idx >= 0 and last_toc_idx + 1 < len(merged):
+        tail = merged[last_toc_idx + 1 :]
+        starts_with_heading = tail[0][0].size >= median_size * 1.15
+        if starts_with_heading or len(tail) >= 3:
+            merged = merged[: last_toc_idx + 1]
+            if out_trailing is not None:
+                t_html_parts: list[str] = []
+                t_texts: list[str] = []
+                for tr, _tt, _tp, _td in tail:
+                    txt = _norm_ws(_UNMAPPED_GLYPH_RE.sub(" ", tr.text))
+                    if not txt:
+                        continue
+                    t_texts.append(txt)
+                    if tr.size >= median_size * 1.25:
+                        t_html_parts.append(f"<h2>{html.escape(txt)}</h2>")
+                    elif tr.size >= median_size * 1.10 or tr.is_bold:
+                        t_html_parts.append(f"<h3>{html.escape(txt)}</h3>")
+                    else:
+                        t_html_parts.append(f"<p>{html.escape(txt)}</p>")
+                if t_html_parts:
+                    out_trailing.append(("\n".join(t_html_parts), t_texts))
 
     # Cluster non-centered x0 indent positions from actual TOC rows so stray unlinked/unnumbered text
     # (e.g. body prose starting at the bottom of a final TOC page) never steals indent stops.
@@ -2012,6 +2042,9 @@ def render_toc_chapter(
     group_title: str,
     page_heading: str | None,
     items: list[TocItem],
+    *,
+    trailing_html: str = "",
+    trailing_texts: list[str] | None = None,
 ) -> Chapter:
     """Render structured TocItems into a clean, clickable print-style TOC Chapter."""
     parts: list[str] = [_chapter_header_html(title, group_title)]
@@ -2050,6 +2083,10 @@ def render_toc_chapter(
             parts.append(f'<div class="{cls}"{jump_attr}><span class="toc-label">{title_html}</span></div>\n')
             searchable.append(it.title)
     parts.append("</div>\n")
+    if trailing_html:
+        parts.append(f'<hr class="toc-trailing-sep" />\n<div class="toc-trailing-body">\n{trailing_html}\n</div>\n')
+        if trailing_texts:
+            searchable.extend(trailing_texts)
 
     return Chapter(
         chapter_id=chapter_id,

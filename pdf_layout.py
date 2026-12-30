@@ -158,6 +158,8 @@ class PagePlan:
     direct_chapter: Chapter | None = None
     toc_heading: str | None = None
     toc_items: list[TocItem] = field(default_factory=list)
+    toc_trailing_html: str = ""
+    toc_trailing_texts: list[str] = field(default_factory=list)
     index_entries: list[IndexEntry] = field(default_factory=list)
     glossary_text: str = ""
     toc_resolver: PageResolver | None = None
@@ -1517,7 +1519,7 @@ def _extract_page_regions(
             a, b = figures[i].ink_rect, figures[j].ink_rect
             ov_y = min(a.y1, b.y1) - max(a.y0, b.y0)
             if ov_y > min(a.height, b.height) * 0.45:
-                return None
+                return _fallback("side-by-side-figures")
 
     exclusion_rects = [f.band_rect for f in figures] + list(table_rects)
 
@@ -1565,7 +1567,7 @@ def _extract_page_regions(
                 and len(plain) >= 24
                 for fig in figures
             ):
-                return None
+                return _fallback("prose-beside-figure")
             # Count quality/math signals ONLY on non-figure, non-table body text.
             for txt, sz, is_mono, _b, _it, _sx0, _sx1 in sp_list:
                 s_strip = txt.strip()
@@ -1652,7 +1654,7 @@ def _extract_page_regions(
                     inline_hits += 1
                     break
             if inline_hits >= 2:
-                return None
+                return _fallback("tiny-inline-rules")
     # Merge overlapping shaded callout rects and expand upward to enclose any protruding top badge (e.g. Packt Note/Tip).
     merged_callouts: list[pymupdf.Rect] = []
     for cr in sorted(callout_rects, key=lambda r: (r.y0, r.x0)):
@@ -1679,7 +1681,10 @@ def _extract_page_regions(
         prose_in_box = sum(
             len(txt.strip())
             for x0, y0, x1, y1, sp_list in raw_lines
-            if base_cr.x0 <= (x0 + x1) * 0.5 <= base_cr.x1 and base_cr.y0 <= (y0 + y1) * 0.5 <= base_cr.y1
+            if (y0 + y1) * 0.5 > top_cut_y + 4.0
+            and (y0 + y1) * 0.5 < bot_cut_y - 4.0
+            and base_cr.x0 <= (x0 + x1) * 0.5 <= base_cr.x1
+            and base_cr.y0 <= (y0 + y1) * 0.5 <= base_cr.y1
             for txt, _sz, is_mono, *_r in sp_list
             if not is_mono
         )
@@ -1729,7 +1734,7 @@ def _extract_page_regions(
             continue
         if out_callout is not None:
             out_callout.append(True)
-        return None
+        return _fallback(f"shaded-callout-box({first_box_txt[:24]!r})")
 
     def _in_direct_callout(r: pymupdf.Rect) -> bool:
         return any(not (r & cr).is_empty for cr, _lbl in direct_shaded_callouts)
@@ -1747,7 +1752,7 @@ def _extract_page_regions(
         if prose_beside >= 20:
             if out_callout is not None:
                 out_callout.append(True)
-            return None
+            return _fallback("left-bar-callout")
 
     body_size = max(size_weights.items(), key=lambda kv: kv[1])[0] if size_weights else profile.body_size
 
@@ -2221,7 +2226,7 @@ def _extract_page_regions(
             toks = plain.split()
             tiny_caps = sum(1 for t in toks if len(t) <= 2 and t.isalpha() and t.upper() == t)
             if len(toks) >= 5 and tiny_caps >= 3 and (tiny_caps / len(toks)) >= 0.40:
-                return None
+                return _fallback("spaced-caps-heading")
             if (
                 not intervening
                 and regions
@@ -2388,10 +2393,10 @@ def _extract_page_regions(
     regions.sort(key=lambda r: r.y0)
 
     if not regions:
-        return None
+        return _fallback("no-regions")
     non_fig_chars = sum(len(r.markdown.strip()) for r in regions if r.kind not in ("figure", "table"))
     if non_fig_chars < 20 and not figures and not table_rects:
-        return None
+        return _fallback("low-text")
     return regions
 
 
@@ -2426,7 +2431,7 @@ def prepare_pdf_page_plan(
 ) -> PagePlan:
     """Analyze a PDF page with its BookProfile and produce a direct, hybrid-table, or Vision execution plan."""
     use_original = is_original_language(target_language)
-    render_toc_data: tuple[str, str | None, list] | None = None
+    render_toc_data: tuple[str, str | None, list, str, list[str]] | None = None
     toc_pix: pymupdf.Pixmap | None = None
     toc_kind = ""
     toc_resolver: PageResolver | None = None
@@ -2468,6 +2473,7 @@ def prepare_pdf_page_plan(
             purge_page_media(book, page_idx)
             if use_text_layer and use_original and spans:
                 if page_kind == "toc":
+                    toc_trailing: list[tuple[str, list[str]]] = []
                     heading, items = extract_toc_from_pdf_page(
                         doc,
                         page,
@@ -2476,9 +2482,11 @@ def prepare_pdf_page_plan(
                         spans=spans,
                         drawings=pre_drawings,
                         geometry=page_geom,
+                        out_trailing=toc_trailing,
                     )
                     if items:
-                        render_toc_data = ("toc", heading, items)
+                        tr_html, tr_texts = toc_trailing[0] if toc_trailing else ("", [])
+                        render_toc_data = ("toc", heading, items, tr_html, tr_texts)
                     else:
                         return PagePlan(mode="blank", profile=profile)
                 else:
@@ -2491,7 +2499,7 @@ def prepare_pdf_page_plan(
                         geometry=page_geom,
                     )
                     if entries:
-                        render_toc_data = ("index", heading, entries)
+                        render_toc_data = ("index", heading, entries, "", [])
                     else:
                         return PagePlan(mode="blank", profile=profile)
             else:
@@ -2660,9 +2668,17 @@ def prepare_pdf_page_plan(
             vision_rows = page_rows
 
     if render_toc_data is not None:
-        kind, heading, items_or_entries = render_toc_data
+        kind, heading, items_or_entries, tr_html, tr_texts = render_toc_data
         ch = (
-            render_toc_chapter(page_idx, title, group_title, heading, items_or_entries)
+            render_toc_chapter(
+                page_idx,
+                title,
+                group_title,
+                heading,
+                items_or_entries,
+                trailing_html=tr_html,
+                trailing_texts=tr_texts,
+            )
             if kind == "toc"
             else render_index_chapter(page_idx, title, group_title, heading, items_or_entries)
         )
@@ -2671,6 +2687,8 @@ def prepare_pdf_page_plan(
             direct_chapter=ch,
             toc_heading=heading,
             toc_items=(items_or_entries if kind == "toc" else []),
+            toc_trailing_html=(tr_html if kind == "toc" else ""),
+            toc_trailing_texts=(tr_texts if kind == "toc" else []),
             index_entries=(items_or_entries if kind == "index" else []),
             profile=profile,
         )
