@@ -47,6 +47,10 @@ _PARSE_SOURCE_LABELS: dict[str, tuple[str, str]] = {
     "hybrid-table": ("Hybrid", "Direct PDF text/figures/callouts + Vision table extraction"),
     "vision": ("Vision", "Parsed by Vision LLM"),
     "llm-text": ("LLM Text", "Formatted/translated by Text LLM"),
+    "llm-toc": ("LLM TOC", "Structured TOC refined by Text LLM"),
+    "llm-index": ("LLM Index", "Structured Index refined by Text LLM"),
+    "llm-glossary": ("LLM Glossary", "Glossary formatted by Text LLM"),
+    "glossary": ("Glossary", "Direct PDF Glossary"),
     "vision-toc": ("Vision TOC", "Parsed by Vision LLM (TOC)"),
     "vision-index": ("Vision Index", "Parsed by Vision LLM (Index)"),
 }

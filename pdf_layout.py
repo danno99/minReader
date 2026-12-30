@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from dataclasses import dataclass, field
 
@@ -27,12 +28,15 @@ from pdf_profile import (
 )
 from storage import cache_write_lock, get_cached_pdf_doc, pdf_doc_lock
 from structured_pages import (
+    IndexEntry,
     PageResolver,
     PageSpan,
+    TocItem,
     analyze_page_geometry,
     build_page_resolver,
     classify_pdf_page,
     collect_page_spans,
+    extract_glossary_text_from_pdf_page,
     extract_index_from_pdf_page,
     extract_toc_from_pdf_page,
     is_bold_font,
@@ -40,6 +44,8 @@ from structured_pages import (
     render_index_chapter,
     render_toc_chapter,
 )
+
+logger = logging.getLogger(__name__)
 
 CAPTION_PREFIX_RE = re.compile(
     r"^(?:fig(?:ure)?|table|listing|diagram|chart|exhibit|image|photo|illustration)\s+\d+(?:[.\-]\d+)*(?:[:.\s—–\-]|$)",
@@ -72,9 +78,13 @@ FIGURE_BOX_RE = re.compile(
 )
 ANY_FIGURE_BOX_RE = re.compile(r"\[\[\s*FIGURE_BOX\b[^\]]*\]\]", re.IGNORECASE)
 
-_MATH_FONT_KEYWORDS = (
-    "math", "symbol", "cmmi", "cmsy", "cmex", "stix", "asana", "euler", "mtex", "wingdings", "webdings",
+_STRICT_MATH_FONT_KEYWORDS = (
+    "symbol", "cmmi", "cmsy", "cmex", "mtex", "msam", "msbm", "esint", "wasy", "wingdings", "webdings",
 )
+_SOFT_MATH_FONT_KEYWORDS = (
+    "math", "stix", "asana", "euler",
+)
+_MATH_OP_RE = re.compile(r"[=<>±×÷∑∫∮√∞≈≠≤≥∂∇∈∉∋∪∩⊂⊃⊆⊇∀∃⇒⇔^_]")
 _MATH_CHAR_RE = re.compile(r"[∑∫∮√∞≈≠≤≥∂∇∈∉∋∪∩⊂⊃⊆⊇∀∃⇒⇔±×÷⋅∙αβγδεζηθικλμνξπρστυφχψωΔΘΛΞΠΣΦΨΩ]")
 _GARBLED_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]")
 _BULLET_PREFIX_RE = re.compile(r"^([•▪▸◦‣●○■□❖➤➢–—\-*✓✔])\s+(.*)$")
@@ -133,7 +143,7 @@ class PageRegion:
 
 @dataclass(slots=True)
 class PagePlan:
-    mode: str  # "blank"|"direct-toc"|"direct-index"|"direct-regions"|"hybrid-tables"|"translate-regions"|"vision-toc"|"vision-index"|"vision-page"
+    mode: str  # "blank"|"direct-toc"|"direct-index"|"direct-glossary"|"direct-regions"|"hybrid-tables"|"translate-regions"|"vision-toc"|"vision-index"|"vision-page"
     regions: list[PageRegion] = field(default_factory=list)
     table_crops: list[tuple[int, bytes]] = field(default_factory=list)
     img_items: list[tuple[str, str]] = field(default_factory=list)
@@ -146,6 +156,10 @@ class PagePlan:
     page_jpg: bytes | None = None
     has_callout: bool = False
     direct_chapter: Chapter | None = None
+    toc_heading: str | None = None
+    toc_items: list[TocItem] = field(default_factory=list)
+    index_entries: list[IndexEntry] = field(default_factory=list)
+    glossary_text: str = ""
     toc_resolver: PageResolver | None = None
     profile: BookProfile | None = None
 
@@ -604,14 +618,20 @@ def _extract_figures_and_icons(
         body_drawings = []
 
     def _is_vector_bullet_dot(dr: pymupdf.Rect) -> bool:
-        """Return True for tiny glyph-sized vector bullet dots/squares (e.g. Chrome/HTML-to-PDF lists)."""
-        if dr.width > 7.5 or dr.height > 7.5:
+        """Return True for tiny glyph-sized vector bullet dots/squares/circles (e.g. Chrome/HTML-to-PDF lists)."""
+        if dr.width > 9.0 or dr.height > 9.0:
             return False
         cy = (dr.y0 + dr.y1) * 0.5
         return any(
-            s[1] - 3.0 <= cy <= s[3] + 3.0 and (dr.x1 - 1.0) <= s[0] <= (dr.x1 + 22.0) and s[4].strip()
+            s[1] - 4.0 <= cy <= s[3] + 4.0 and (dr.x1 - 2.0) <= s[0] <= (dr.x1 + 30.0) and s[4].strip()
             for s in spans
         )
+
+    # Exclude vector bullet dots from body_drawings before clustering so nested bullet columns
+    # never cluster into a tall Tier 2 figure strip.
+    body_drawings = [
+        d for d in body_drawings if (dr := d.get("rect")) is not None and not _is_vector_bullet_dot(dr)
+    ]
 
     drawing_rects = [dr for d in drawings if (dr := d.get("rect")) is not None]
     non_rule_drawings = [
@@ -621,7 +641,6 @@ def _extract_figures_and_icons(
         and not (dr.width >= pw * 0.45 and dr.height <= 3.0)
         and not (dr.width > pw * 0.90 and dr.height > ph * 0.85)
         and (dr.width >= 2.0 or dr.height >= 2.0)
-        and not _is_vector_bullet_dot(dr)
     ]
     body_h_rule_rects = [
         dr for d in body_drawings if (dr := d.get("rect")) is not None and dr.width >= pw * 0.45 and dr.height <= 3.0
@@ -1238,7 +1257,7 @@ def _extract_figures_and_icons(
             if not (rect & dr).is_empty and (rect & dr).get_area() / max(1.0, dr.get_area()) > 0.5
         ]
         sub_count = len(inner_drs)
-        if inner_drs and all(dr.width <= 8.0 and dr.height <= 8.0 for dr in inner_drs):
+        if inner_drs and all(dr.width <= 10.0 and dr.height <= 10.0 for dr in inner_drs):
             continue
         is_short_strip = rect.width >= 96 and rect.height >= 14 and rect.get_area() >= 1800 and sub_count >= 2
         if not is_short_strip and (rect.height < 36 or rect.get_area() < 3600):
@@ -1443,7 +1462,9 @@ def _extract_figures_and_icons(
         band = "top" if mid_pct < 33 else ("bottom" if mid_pct > 66 else "middle")
         hints.append(f"Image {idx}: {band} ({p0}%–{p1}% down)")
 
-    has_content = bool(figures or page_text_len or drawings)
+    only_margin_text = bool(page_rows) and len(margin_lines) >= len(page_rows)
+    has_body_text = bool(page_text_len) and not only_margin_text
+    has_content = bool(figures or has_body_text or extracted_tables or non_rule_drawings or raster_rects)
     return (
         figures,
         hints,
@@ -1472,18 +1493,24 @@ def _extract_page_regions(
     *,
     has_raw_images: bool = True,
     out_callout: list[bool] | None = None,
+    out_reason: list[str] | None = None,
 ) -> list[PageRegion] | None:
     """Build ordered typed PageRegions deterministically (supporting figures, callouts, code, and direct/fallback tables).
 
     Returns None when the page genuinely requires full-page Vision (scanned, math-heavy, multi-column, shaded
     custom callouts, side-by-side figure grids, or unaccounted complex graphics).
     """
+    def _fallback(reason: str) -> None:
+        if out_reason is not None and not out_reason:
+            out_reason.append(reason)
+        return None
+
     pw, ph = page.rect.width, page.rect.height
     if pw <= 0 or ph <= 0:
-        return None
+        return _fallback("empty-rect")
     table_rects = [t.rect for t in tables]
     if len(table_rects) > 3 or any(tr.height > ph * 0.72 for tr in table_rects):
-        return None
+        return _fallback("large-or-many-tables")
     # Side-by-side multi-figure grids route to Vision so left/right captions pair cleanly.
     for i in range(len(figures)):
         for j in range(i + 1, len(figures)):
@@ -1497,8 +1524,11 @@ def _extract_page_regions(
     raw_lines: list[tuple[float, float, float, float, list[tuple[str, float, bool, bool, bool, float, float]]]] = []
     size_weights: dict[float, int] = {}
     total_chars = 0
+    total_spans = 0
     math_chars = 0
-    math_font_spans = 0
+    strict_math_font_spans = 0
+    soft_math_all_spans = 0
+    soft_math_font_spans = 0
     garbled_chars = 0
 
     for blk in raw_dict.get("blocks", ()):
@@ -1549,18 +1579,31 @@ def _extract_page_regions(
                     size_weights[rz] = size_weights.get(rz, 0) + len(s_strip)
             for sp in ln.get("spans", ()):
                 st = str(sp.get("text") or "").strip()
-                if len(st) >= 2 and any(k in str(sp.get("font") or "").lower() for k in _MATH_FONT_KEYWORDS) and any(ch.isalpha() for ch in st):
-                    math_font_spans += 1
+                if not st:
+                    continue
+                total_spans += 1
+                if len(st) >= 2 and any(ch.isalpha() for ch in st):
+                    fl = str(sp.get("font") or "").lower()
+                    if any(k in fl for k in _STRICT_MATH_FONT_KEYWORDS):
+                        strict_math_font_spans += 1
+                    elif any(k in fl for k in _SOFT_MATH_FONT_KEYWORDS):
+                        soft_math_all_spans += 1
+                        if len(st.split()) <= 2 or _MATH_OP_RE.search(st):
+                            soft_math_font_spans += 1
             raw_lines.append((lx0, ly0, lx1, ly1, sp_list))
 
     if not raw_lines and not figures and not table_rects:
-        return None
+        return _fallback("no-lines")
     if total_chars > 0 and (garbled_chars > 2 or (garbled_chars / max(1, total_chars)) > 0.015):
-        return None
+        return _fallback(f"garbled({garbled_chars}/{total_chars})")
+    # Soft math font names (e.g. MathPazo, STIXTwoText) are often used as body prose fonts in LaTeX books:
+    # only treat them as equations when they are a minority of spans or paired with actual math symbols.
+    is_body_math_font = math_chars == 0 and soft_math_all_spans >= 8 and (soft_math_all_spans / max(1, total_spans)) >= 0.35
+    math_font_spans = strict_math_font_spans + (0 if is_body_math_font else soft_math_font_spans)
     if math_chars >= 4 or math_font_spans >= 1:
-        return None
+        return _fallback(f"math(chars={math_chars},fonts={math_font_spans})")
     if not raw_lines and not table_rects:
-        return None
+        return _fallback("figures-only")
 
     # Inspect drawings OUTSIDE extracted figures, delegated tables, margin icons, and outer margin rules.
     learned_band = profile.margin_band_for(page_idx)
@@ -1720,10 +1763,76 @@ def _extract_page_regions(
                 continue
         row_groups.append([ln])
 
+    # Detect contiguous borderless 2-column key-value blocks (e.g. copyright/credits tables like
+    # "Editorial Director    Don Fowley") — whether PyMuPDF emitted the two columns as separate lines
+    # or as two spans inside one line separated by a wide horizontal gap.
+    def _split_row_kv_pair(
+        grp: list[tuple[float, float, float, float, list[tuple[str, float, bool, bool, bool, float, float]]]]
+    ) -> tuple[float, str, float, str] | None:
+        all_sp = sorted((sp for ln in grp for sp in ln[4] if sp[0].strip()), key=lambda s: s[5])
+        if len(all_sp) < 2:
+            return None
+        gap_thresh_kv = max(10.0, body_size * 1.2)
+        cols: list[list[tuple[str, float, bool, bool, bool, float, float]]] = [[all_sp[0]]]
+        for sp in all_sp[1:]:
+            prev_x1 = max(s[6] for s in cols[-1])
+            if sp[5] - prev_x1 > gap_thresh_kv:
+                cols.append([sp])
+            else:
+                cols[-1].append(sp)
+        if len(cols) != 2:
+            return None
+        a_sp, b_sp = cols[0], cols[1]
+        if all(s[2] for s in a_sp) and all(s[2] for s in b_sp):
+            return None
+        a_txt = " ".join(s[0].strip() for s in a_sp).strip()
+        b_txt = " ".join(s[0].strip() for s in b_sp).strip()
+        if not (2 <= len(a_txt) <= 44 and 2 <= len(b_txt) <= 48):
+            return None
+        if a_txt.endswith(".") and len(a_txt.split()) >= 5:
+            return None
+        return (a_sp[0][5], a_txt, b_sp[0][5], b_txt)
+
+    kv_group_pairs: dict[int, tuple[str, str]] = {}
+    kv_candidates: list[tuple[int, float, float, str, str]] = []
+    for gi, grp in enumerate(row_groups):
+        grp.sort(key=lambda ln: ln[0])
+        pair = _split_row_kv_pair(grp)
+        if pair is not None:
+            ax, a_txt, bx, b_txt = pair
+            kv_candidates.append((gi, ax, bx, a_txt, b_txt))
+    run_start = 0
+    while run_start < len(kv_candidates):
+        run_end = run_start + 1
+        base_ax, base_bx = kv_candidates[run_start][1], kv_candidates[run_start][2]
+        while (
+            run_end < len(kv_candidates)
+            and kv_candidates[run_end][0] == kv_candidates[run_end - 1][0] + 1
+            and abs(kv_candidates[run_end][1] - base_ax) <= 12.0
+            and abs(kv_candidates[run_end][2] - base_bx) <= 12.0
+        ):
+            run_end += 1
+        if run_end - run_start >= 3:
+            for k in range(run_start, run_end):
+                ci, _ax, _bx, a_txt, b_txt = kv_candidates[k]
+                kv_group_pairs[ci] = (a_txt, b_txt)
+        run_start = run_end
+
     multi_col_rows = 0
     merged_all: list[tuple[float, float, float, float, list[tuple[str, float, bool, bool, bool, float, float]]]] = []
-    for grp in row_groups:
+    kv_row_texts: dict[tuple[float, float], str] = {}
+    for gi, grp in enumerate(row_groups):
         grp.sort(key=lambda ln: ln[0])
+        if gi in kv_group_pairs:
+            a_txt, b_txt = kv_group_pairs[gi]
+            all_spans = [sp for ln in grp for sp in ln[4]]
+            px0 = min(ln[0] for ln in grp)
+            py0 = min(ln[1] for ln in grp)
+            px1 = max(ln[2] for ln in grp)
+            py1 = max(ln[3] for ln in grp)
+            kv_row_texts[(round(py0, 1), round(py1, 1))] = f"- **{a_txt.rstrip(':')}:** {b_txt}"
+            merged_all.append((px0, py0, px1, py1, all_spans))
+            continue
         if len(grp) >= 2:
             for a, b in zip(grp, grp[1:]):
                 a_txt = "".join(s[0] for s in a[4]).strip()
@@ -1734,7 +1843,7 @@ def _extract_page_regions(
                     multi_col_rows += 1
                     break
             if multi_col_rows >= 5:
-                return None
+                return _fallback(f"multi-col({multi_col_rows})")
         join_spans = list(grp[0][4])
         px0, py0, px1, py1 = grp[0][0], grp[0][1], grp[0][2], grp[0][3]
         for ln in grp[1:]:
@@ -1897,7 +2006,7 @@ def _extract_page_regions(
     if out_callout is not None:
         out_callout.append(shaded)
     if shaded or unextracted_ink:
-        return None
+        return _fallback(f"pixels(shaded={shaded},ink={unextracted_ink})")
 
     non_admon_boxes = probe_boxes or all_prose_boxes
     prose_x0s = sorted(b[0] for b in non_admon_boxes)
@@ -1917,21 +2026,21 @@ def _extract_page_regions(
     def _has_intervening_slot(y_top: float, y_bot: float) -> bool:
         return any(sy1 > y_top + 2.0 and sy0 < y_bot - 2.0 for sy0, sy1 in slot_ys)
 
-    # Collect tiny vector bullet dots (e.g. Chrome/HTML-to-PDF lists where bullets are drawn as 3-6pt circles/squares).
+    # Collect tiny vector bullet dots (e.g. Chrome/HTML-to-PDF lists where bullets are drawn as 3-9pt circles/squares).
     vec_bullet_rects = [
         dr
         for d in drawings
         if (dr := d.get("rect")) is not None
         and is_visible_drawing(d, pw, ph)
         and (dr.width >= 1.5 or dr.height >= 1.5)
-        and dr.width <= 7.5
-        and dr.height <= 7.5
+        and dr.width <= 9.0
+        and dr.height <= 9.0
     ]
     vec_bullet_min_x0: float | None = None
 
     def _has_vec_bullet(lx0: float, ly0: float, ly1: float) -> bool:
         return bool(vec_bullet_rects) and any(
-            (ly0 - 3.0) <= (br.y0 + br.y1) * 0.5 <= (ly1 + 3.0) and (br.x1 - 1.0) <= lx0 <= (br.x1 + 22.0)
+            (ly0 - 4.0) <= (br.y0 + br.y1) * 0.5 <= (ly1 + 4.0) and (br.x1 - 2.0) <= lx0 <= (br.x1 + 30.0)
             for br in vec_bullet_rects
         )
 
@@ -2055,6 +2164,13 @@ def _extract_page_regions(
 
         x0, y0, x1, y1, sp_list = merged[idx]
         line_h = max(body_size, y1 - y0)
+        kv_md = kv_row_texts.get((round(y0, 1), round(y1, 1)))
+        if kv_md is not None:
+            regions.append(PageRegion(kind="list", y0=y0, y1=y1, markdown=kv_md))
+            list_item_x0 = x0
+            prev_y1, prev_x0, prev_x1, prev_plain, prev_h = y1, x0, x1, kv_md, line_h
+            idx += 1
+            continue
         plain = "".join(s[0] for s in sp_list).strip()
         all_bold = all(s[3] or not s[0].strip() for s in sp_list)
         intervening = prev_y1 is not None and _has_intervening_slot(prev_y1, y0)
@@ -2383,6 +2499,22 @@ def prepare_pdf_page_plan(
                 toc_resolver = build_page_resolver(doc, book.book_id)
                 toc_clip = compute_content_clip_rect(page, spans)
                 toc_pix = page.get_pixmap(dpi=PDF_RENDER_DPI, clip=toc_clip, alpha=False)
+        elif page_kind == "glossary" and use_text_layer and spans:
+            purge_page_media(book, page_idx)
+            g_heading, g_text = extract_glossary_text_from_pdf_page(
+                page,
+                spans=spans,
+                drawings=pre_drawings,
+                geometry=page_geom,
+            )
+            if g_text:
+                return PagePlan(
+                    mode="direct-glossary",
+                    toc_heading=g_heading,
+                    glossary_text=g_text,
+                    profile=profile,
+                )
+            return PagePlan(mode="blank", profile=profile)
         else:
             (
                 figures,
@@ -2454,6 +2586,7 @@ def prepare_pdf_page_plan(
                         admon_specs.append((lbl, lead, full_callout))
 
             if use_text_layer and not uncaptured_fig_gap:
+                vision_reason: list[str] = []
                 regions = _extract_page_regions(
                     page,
                     page_idx,
@@ -2466,8 +2599,16 @@ def prepare_pdf_page_plan(
                     all_icon_rects,
                     has_raw_images=bool(raw_images),
                     out_callout=vision_callout_probe,
+                    out_reason=vision_reason,
                 )
-                if regions is not None:
+                if regions is None and vision_reason:
+                    logger.info("PDF %r p.%d falling back to Vision (%s)", book.title, page_idx + 1, vision_reason[0])
+            elif use_text_layer and uncaptured_fig_gap:
+                logger.info("PDF %r p.%d falling back to Vision (uncaptured-fig-gap)", book.title, page_idx + 1)
+                regions = None
+            else:
+                regions = None
+            if regions is not None:
                     table_indices = [
                         ri
                         for ri, reg in enumerate(regions)
@@ -2525,7 +2666,14 @@ def prepare_pdf_page_plan(
             if kind == "toc"
             else render_index_chapter(page_idx, title, group_title, heading, items_or_entries)
         )
-        return PagePlan(mode=("direct-toc" if kind == "toc" else "direct-index"), direct_chapter=ch, profile=profile)
+        return PagePlan(
+            mode=("direct-toc" if kind == "toc" else "direct-index"),
+            direct_chapter=ch,
+            toc_heading=heading,
+            toc_items=(items_or_entries if kind == "toc" else []),
+            index_entries=(items_or_entries if kind == "index" else []),
+            profile=profile,
+        )
     if toc_pix is not None:
         return PagePlan(
             mode=("vision-toc" if toc_kind == "toc" else "vision-index"),

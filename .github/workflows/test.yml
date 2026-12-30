@@ -23,9 +23,9 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python 3.12 & install dependencies
+      - name: Set up Python 3.14 & install dependencies
         run: |
-          uv venv --python 3.12
+          uv venv --python 3.14
           uv pip install -r pyproject.toml ruff --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
 
       - name: Lint & syntax checks

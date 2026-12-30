@@ -372,15 +372,17 @@ def is_running_margin_row(
     if not plain or len(plain) > 105:
         return False
     y_mid = (ry0 + ry1) * 0.5
-    if learned_band is not None:
-        if learned_band.top_cutoff_frac > 0.0 and y_mid <= learned_band.top_cutoff_frac * ph:
-            if max_sz <= body_sz * 1.25 and not (len(plain) >= 55 and plain.rstrip().endswith(".")):
-                return True
-        if learned_band.bottom_cutoff_frac < 1.0 and y_mid >= learned_band.bottom_cutoff_frac * ph:
-            if max_sz <= body_sz * 1.25 and not (len(plain) >= 55 and plain.rstrip().endswith(".")):
-                return True
     above_top_rule = top_rule_y is not None and ry1 <= top_rule_y + 3.0
     below_bot_rule = bot_rule_y is not None and ry0 >= bot_rule_y - 3.0
+    has_margin_num = bool(RUNNING_MARGIN_NUM_RE.match(plain))
+    if learned_band is not None:
+        band_separated = gap_to_body >= body_sz * 0.70 or has_margin_num or PAGE_NUM_ONLY_RE.match(plain) or PIPE_RUNNING_MARGIN_RE.match(plain)
+        if learned_band.top_cutoff_frac > 0.0 and y_mid <= learned_band.top_cutoff_frac * ph:
+            if (above_top_rule or band_separated) and max_sz <= body_sz * 1.25 and not (len(plain) >= 55 and plain.rstrip().endswith(".")):
+                return True
+        if learned_band.bottom_cutoff_frac < 1.0 and y_mid >= learned_band.bottom_cutoff_frac * ph:
+            if (below_bot_rule or band_separated) and max_sz <= body_sz * 1.25 and not (len(plain) >= 55 and plain.rstrip().endswith(".")):
+                return True
     in_top = above_top_rule or y_mid < ph * (0.145 if is_first else 0.105)
     in_bot = below_bot_rule or y_mid > ph * (0.82 if is_last else 0.88)
     if not (in_top or in_bot):
@@ -389,7 +391,6 @@ def is_running_margin_row(
         return True
     if above_top_rule or below_bot_rule:
         return len(plain) <= 95 and max_sz <= body_sz * 1.2 and not (len(plain) >= 45 and plain.rstrip().endswith("."))
-    has_margin_num = bool(RUNNING_MARGIN_NUM_RE.match(plain))
     looks_like_running = (
         has_margin_num
         or max_sz <= body_sz * 0.94

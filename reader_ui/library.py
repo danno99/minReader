@@ -11,10 +11,11 @@ from nicegui import ui
 
 from hardcover import load_hardcover_link, map_hc_page_to_chapter_idx
 from models import Book
-from parser import parse_book_bytes
-from routes import clear_session_book, register_media_items
+from parser import discover_structured_pdf_pages, parse_book_bytes, refine_book_toc_with_llm_async
+from routes import clear_session_book, register_media_items, tts_engine
 from storage import (
     delete_cached_book,
+    has_pdf_source,
     list_cached_books,
     load_annotations,
     load_cached_book_or_default,
@@ -347,6 +348,11 @@ class LibraryMixin:
             elif self.state.hardcover_auto_sync:
                 asyncio.create_task(self._auto_link_hc_bg(book.book_id, book.title))
 
+        if book.source_format == "pdf" and has_pdf_source(book):
+            asyncio.create_task(self._bootstrap_structured_pages_bg(book))
+
+        tts_engine.warmup_in_background(self.state.voice)
+
         await self.render_book_view(resume_ch)
         if expected_gen != self.book_generation:
             return
@@ -359,6 +365,40 @@ class LibraryMixin:
                 self.js(f"window.minReader.jumpToWord({resume_ch}, {self.state.word_id});")
         self._push_highlights_to_client()
         self._update_header_status("cached" if from_cache else "")
+
+    async def _bootstrap_structured_pages_bg(self, book: Book) -> None:
+        """Discover TOC, Index, and Glossary pages on book open, parse them first, and refine the sidebar TOC."""
+        try:
+            found = await asyncio.to_thread(discover_structured_pdf_pages, book)
+            if self.state.book is not book:
+                return
+            toc_pages = found.get("toc") or []
+            glossary_pages = found.get("glossary") or []
+            index_pages = found.get("index") or []
+            priority = [*toc_pages, *glossary_pages, *index_pages]
+            if not priority:
+                return
+            logger.info(
+                "Prioritizing structured pages for %r: toc=%d, glossary=%d, index=%d",
+                book.title,
+                len(toc_pages),
+                len(glossary_pages),
+                len(index_pages),
+            )
+            self._set_priority_structured_pages(book, priority)
+            if toc_pages and self.state.llm_config.url:
+                updated = await refine_book_toc_with_llm_async(
+                    book,
+                    toc_pages,
+                    llm_config=self.state.llm_config,
+                    target_language=self.state.target_language,
+                )
+                if updated and self.state.book is book:
+                    self.refresh_chapter_list()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Structured page bootstrap skipped for %r: %s", book.title, exc)
 
     async def open_cached_book(self, book_id: str) -> None:
         self.book_generation += 1

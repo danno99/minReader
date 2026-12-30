@@ -177,6 +177,32 @@ class TTSEngine:
                 )
         return self._model
 
+    def warmup(self, voice: str = DEFAULT_VOICE) -> None:
+        """Pre-load the Pocket TTS model and voice state so the first playback starts immediately."""
+        model = self.load()
+        with self._synth_lock:
+            self._get_voice_state(model, voice)
+
+    def warmup_in_background(self, voice: str = DEFAULT_VOICE) -> None:
+        """Schedule non-blocking background warm-up of the TTS model and active voice."""
+        v = voice or DEFAULT_VOICE
+        if self._model is not None and v in self._voice_states:
+            return
+        if getattr(self, "_warming_voice", None) == v:
+            return
+        self._warming_voice = v
+
+        def _run() -> None:
+            try:
+                self.warmup(v)
+            except Exception as exc:
+                logger.debug("TTS background warmup skipped: %s", exc)
+            finally:
+                if getattr(self, "_warming_voice", None) == v:
+                    self._warming_voice = None
+
+        self._executor.submit(_run)
+
     def _scan_custom_voices(self) -> list[str]:
         found: dict[str, Path] = {}
         if self.voices_dir.exists():

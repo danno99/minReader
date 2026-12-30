@@ -137,6 +137,10 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
 
     def update_play_button(self) -> None:
         self.play_btn.props(f'icon={"pause" if self.state.is_playing else "play_arrow"}')
+        if getattr(self, "is_synthesizing", False):
+            self.play_btn.props("loading")
+        else:
+            self.play_btn.props(remove="loading")
 
     def _is_synth_loaded(self, ch: Chapter, sentence_id: int) -> bool:
         loaded = self.state.loaded_synth
@@ -155,7 +159,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
                 return timing.start_sec
         return 0.0
 
-    def prefetch_next(self, lookahead: int = 2) -> None:
+    def prefetch_next(self, lookahead: int = 3) -> None:
         ch = self.state.current_chapter
         if not ch:
             return
@@ -202,6 +206,10 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.state.synth_generation += 1
         gen = self.state.synth_generation
 
+        # Reflect playing/loading state immediately so the Play button never looks idle or races a second click.
+        self.state.is_playing = auto_play
+        self.is_synthesizing = True
+        self.update_play_button()
         self.js(f"window.minReader.highlightOnly({self.state.chapter_idx}, {self.state.word_id}, {gen});")
 
         try:
@@ -213,14 +221,17 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             )
         except Exception as exc:
             logger.exception("TTS synthesis failed")
-            ui.notify(f"Synthesis error: {exc}", type="negative")
-            self.state.is_playing = False
-            self.update_play_button()
+            if gen == self.state.synth_generation:
+                ui.notify(f"Synthesis error: {exc}", type="negative")
+                self.is_synthesizing = False
+                self.state.is_playing = False
+                self.update_play_button()
             return
 
         if gen != self.state.synth_generation:
             return
 
+        self.is_synthesizing = False
         self.state.loaded_synth = synth
         start_sec = self._word_start_sec(synth, self.state.word_id)
         self.state.is_playing = auto_play
@@ -274,6 +285,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         await self.load_and_play_sentence(sent_id, target_word_id=word_id, auto_play=should_play)
 
     def _stop_playback(self) -> None:
+        self.is_synthesizing = False
         self.state.is_playing = False
         self.state.loaded_synth = None
         self.state.synth_generation += 1
@@ -300,7 +312,8 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         return False
 
     async def toggle_play(self) -> None:
-        if self.state.is_playing:
+        if self.state.is_playing or getattr(self, "is_synthesizing", False):
+            self.is_synthesizing = False
             self.state.is_playing = False
             # Invalidate any in-flight synthesis so it cannot restart playback after Pause.
             self.state.synth_generation += 1

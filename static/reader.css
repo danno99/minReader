@@ -163,8 +163,13 @@ html, body {
 .reader-canvas.para-indented h4 + p,
 .reader-canvas.para-indented h5 + p,
 .reader-canvas.para-indented h6 + p,
-.reader-canvas.para-indented figure + p {
+.reader-canvas.para-indented figure + p,
+.reader-canvas.para-indented > section > p:has(> strong:first-child) {
   text-indent: 0;
+}
+
+.reader-canvas.para-indented > section > p:has(> strong:first-child) {
+  margin-bottom: 0.75em;
 }
 
 .aa-menu {

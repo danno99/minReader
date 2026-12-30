@@ -568,3 +568,139 @@ async def summarize_chapter_async(
         max_tokens=1536,
         error_prefix="Chapter recap failed",
     )
+
+
+async def llm_refine_toc_items_async(
+    rows_spec: list[tuple[int, int, str, str]],
+    page_heading: str | None = None,
+    *,
+    llm_config: LLMConfig | None = None,
+) -> dict[int, tuple[int, str]]:
+    """Fast text-only LLM pass that classifies hierarchy levels (0..3) and heading/skip tags for extracted TOC rows."""
+    if not rows_spec:
+        return {}
+    system_prompt = (
+        "You analyze extracted Table of Contents lines from a book page and assign their true hierarchy.\n"
+        "Each input line has the format: `<idx>|L<hint_level>|<title>|<page>`.\n"
+        "For EVERY line, output ONE line: `<idx>|<level>|<tag>` where:\n"
+        "- `<level>` is 0 (Part / Chapter / Appendix / top-level front or back matter), "
+        "1 (major section like 1.1 or A.2), 2 (subsection like 1.1.1 or A.9.1 or nested sub-topic), "
+        "or 3 (deep sub-subsection).\n"
+        "- `<tag>` is strictly one of:\n"
+        "  - `H`: prominent top-level divider/chapter/part/appendix heading\n"
+        "  - `N`: normal TOC entry (including chapters listed as sub-items under an Appendix like 'References')\n"
+        "  - `S`: skip (running page header/footer, date/filename stamp, or non-TOC body prose starting after the TOC)\n"
+        "- Use numbering (1., 1.1, 1.1.1, A.4, A.9.1), indent hints (L0..L3), and semantic context together.\n"
+        "- Output ONLY `<idx>|<level>|<tag>` lines, nothing else."
+    )
+    lines = [f"{idx}|L{lvl}|{title}|{pg}" for idx, lvl, title, pg in rows_spec]
+    user_text = (f"Page heading: {page_heading}\n" if page_heading else "") + "\n".join(lines)
+    raw = await post_chat_completion_async(
+        {
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text},
+            ],
+            "temperature": 0.0,
+            "max_tokens": min(2048, max(256, len(rows_spec) * 18)),
+        },
+        llm_config=llm_config,
+        error_prefix="TOC text refinement failed",
+        max_retries=0,
+    )
+    out: dict[int, tuple[int, str]] = {}
+    for ln in (raw or "").splitlines():
+        parts = [p.strip() for p in ln.strip().split("|")]
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        idx = int(parts[0])
+        lvl = max(0, min(3, int(parts[1])))
+        tag = parts[2].upper()[:1]
+        if tag in ("H", "N", "S"):
+            out[idx] = (lvl, tag)
+    return out
+
+
+async def llm_refine_index_entries_async(
+    rows_spec: list[tuple[int, str, int, str, str]],
+    *,
+    llm_config: LLMConfig | None = None,
+) -> dict[int, tuple[int, str]]:
+    """Fast text-only LLM pass that refines Back-of-Book Index hierarchy, wrapped continuations, and noise rows."""
+    if not rows_spec:
+        return {}
+    system_prompt = (
+        "You analyze extracted Back-of-Book Index lines and assign clean hierarchy and continuation merges.\n"
+        "Each input line has the format: `<idx>|<H|E>|L<hint_level>|<text>|<refs>`.\n"
+        "For EVERY line, output ONE line: `<idx>|<level>|<tag>` where:\n"
+        "- `<level>` is 0 (letter header or main term), 1 (sub-entry under a main term), or 2 (nested sub-sub-entry).\n"
+        "- `<tag>` is strictly one of:\n"
+        "  - `H`: alphabet/section header (e.g. 'A', 'B', 'Symbols')\n"
+        "  - `E`: index entry (main term or sub-entry)\n"
+        "  - `M`: wrapped continuation of the immediately preceding entry (e.g. broken phrase, trailing page numbers, or 'see also ...')\n"
+        "  - `S`: skip (running page header/footer or non-index artifact)\n"
+        "- Output ONLY `<idx>|<level>|<tag>` lines, nothing else."
+    )
+    lines = [f"{idx}|{kind}|L{lvl}|{text}|{refs}" for idx, kind, lvl, text, refs in rows_spec]
+    raw = await post_chat_completion_async(
+        {
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": "\n".join(lines)},
+            ],
+            "temperature": 0.0,
+            "max_tokens": min(2560, max(256, len(rows_spec) * 18)),
+        },
+        llm_config=llm_config,
+        error_prefix="Index text refinement failed",
+        max_retries=0,
+    )
+    out: dict[int, tuple[int, str]] = {}
+    for ln in (raw or "").splitlines():
+        parts = [p.strip() for p in ln.strip().split("|")]
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        idx = int(parts[0])
+        lvl = max(0, min(2, int(parts[1])))
+        tag = parts[2].upper()[:1]
+        if tag in ("H", "E", "M", "S"):
+            out[idx] = (lvl, tag)
+    return out
+
+
+async def llm_format_glossary_page_async(
+    raw_text: str,
+    target_language: str = DEFAULT_LANGUAGE,
+    *,
+    llm_config: LLMConfig | None = None,
+) -> str:
+    """Fast text-only LLM pass that formats a digital Glossary page into clean Term/Definition Markdown."""
+    translate_clause = (
+        "Keep every term and definition in its original language."
+        if is_original_language(target_language)
+        else f"Translate definitions naturally into {target_language} (keep technical terms/acronyms clear)."
+    )
+    system_prompt = (
+        "You format a book's Glossary page from extracted text into clean, readable Markdown.\n"
+        "- If the page begins with a title like 'Glossary', emit `## Glossary`.\n"
+        "- If there are alphabetical section headers (A, B, C...), emit `### A`, `### B`, etc.\n"
+        "- Format each glossary entry as a standalone paragraph: `**Term** — Definition text.`\n"
+        "- Merge wrapped multi-line definitions into smooth single paragraphs and de-hyphenate split words.\n"
+        "- Omit running page headers, footers, and standalone page numbers.\n"
+        f"- {translate_clause}\n"
+        "- Output ONLY raw Markdown—no commentary and no surrounding ```markdown fence."
+    )
+    return await post_chat_completion_async(
+        {
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": raw_text},
+            ],
+            "temperature": 0.05,
+            "max_tokens": 4096,
+            "frequency_penalty": 0.1,
+        },
+        llm_config=llm_config,
+        error_prefix="Glossary text formatting failed",
+        max_retries=0,
+    )

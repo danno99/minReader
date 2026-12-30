@@ -28,10 +28,13 @@ from config import (
 )
 from llm import (
     PlainMarkdown,
+    llm_format_glossary_page_async,
     llm_parse_page_async,
     llm_parse_structured_page_async,
     llm_parse_table_region_async,
     llm_parse_text_page_async,
+    llm_refine_index_entries_async,
+    llm_refine_toc_items_async,
 )
 from models import Book, Chapter, MediaItem, Sentence
 from pdf_code import detect_code_language, normalize_lang_alias
@@ -51,15 +54,24 @@ from storage import (
     atomic_write_bytes,
     book_source_pdf_path,
     get_book_generation,
+    get_cached_pdf_doc,
     get_page_lock,
     load_cached_book,
+    pdf_doc_lock,
     save_cached_book,
     save_cached_chapter,
     save_cover_from_image_bytes,
     save_cover_from_pdf_doc,
 )
 from structured_pages import (
+    TocItem,
+    apply_index_llm_refinement,
+    apply_toc_llm_refinement,
     build_sidebar_toc,
+    build_sidebar_toc_from_toc_pages,
+    classify_pdf_page,
+    collect_page_spans,
+    extract_toc_from_pdf_page,
     parse_index_llm_output,
     parse_toc_llm_output,
     render_index_chapter,
@@ -758,6 +770,142 @@ def open_pdf_lazy(
         doc.close()
 
 
+def discover_structured_pdf_pages(book: Book) -> dict[str, list[int]]:
+    """Fast scan for TOC (front), Index, and Glossary pages in a PDF so they can be parsed first."""
+    found: dict[str, list[int]] = {"toc": [], "index": [], "glossary": []}
+    if book.source_format != "pdf" or not book.chapters:
+        return found
+    num_pages = len(book.chapters)
+    front_indices = list(range(min(32, num_pages)))
+    back_start = max(0, num_pages - 48)
+    back_indices = list(range(back_start, num_pages))
+    hinted_indices = [
+        i
+        for i, ch in enumerate(book.chapters)
+        if ch.group_title
+        and any(k in ch.group_title.lower() for k in ("contents", "index", "glossary", "key terms"))
+    ]
+    seen_candidates: list[int] = []
+    seen_set: set[int] = set()
+    for i in (*front_indices, *hinted_indices, *back_indices):
+        if 0 <= i < num_pages and i not in seen_set:
+            seen_set.add(i)
+            seen_candidates.append(i)
+
+    with pdf_doc_lock:
+        doc = get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
+        if doc is None:
+            return found
+        toc_seen = False
+        for p_idx in seen_candidates:
+            if p_idx >= len(doc):
+                continue
+            gt = book.chapters[p_idx].group_title
+            page = doc[p_idx]
+            spans = collect_page_spans(page)
+            kind = classify_pdf_page(
+                page,
+                gt,
+                allow_short_toc_continuation=(toc_seen and p_idx < 32),
+                spans=spans,
+            )
+            if kind in found:
+                found[kind].append(p_idx)
+                if kind == "toc":
+                    toc_seen = True
+
+    for k in found:
+        found[k].sort()
+    return found
+
+
+async def refine_book_toc_with_llm_async(
+    book: Book,
+    toc_pages: list[int],
+    *,
+    llm_config: LLMConfig | None = None,
+    target_language: str = DEFAULT_LANGUAGE,
+) -> bool:
+    """Parse discovered TOC pages with the text LLM and upgrade a missing/fallback sidebar TOC."""
+    if book.source_format != "pdf" or not toc_pages:
+        return False
+    cfg = llm_config or LLMConfig()
+    if not cfg.url:
+        return False
+
+    # 1. Parse and cache each discovered TOC page first (runs text-LLM refinement automatically).
+    for p_idx in toc_pages:
+        if 0 <= p_idx < len(book.chapters) and not book.chapters[p_idx].is_parsed:
+            try:
+                await parse_pdf_page_async(
+                    book,
+                    p_idx,
+                    target_language=target_language,
+                    llm_config=cfg,
+                    use_text_layer=True,
+                )
+            except Exception as exc:
+                logger.info("Priority TOC page %d parse skipped: %s", p_idx + 1, exc)
+
+    # 2. Rebuild the sidebar TOC when it is missing/sparse or still on fallback Section N (pp. ...) grouping.
+    has_fallback_sections = not book.toc or all(
+        re.match(r"^Section\s+\d+\s+\(pp\.\s+\d+", t) for _l, t, _p in book.toc
+    )
+    if not has_fallback_sections and len(book.toc) >= 3:
+        return False
+
+    def _extract_raw_toc_pages() -> tuple[str | None, list[tuple[int, list[TocItem]]]]:
+        out: list[tuple[int, list[TocItem]]] = []
+        first_hd: str | None = None
+        with pdf_doc_lock:
+            doc = get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
+            if doc is None:
+                return None, out
+            for p_idx in toc_pages:
+                if not (0 <= p_idx < len(doc)):
+                    continue
+                hd, items = extract_toc_from_pdf_page(doc, doc[p_idx], book.book_id, outline_toc=book.toc)
+                if items:
+                    if first_hd is None and hd:
+                        first_hd = hd
+                    out.append((p_idx, items))
+        return first_hd, out
+
+    first_heading, raw_pages = await asyncio.to_thread(_extract_raw_toc_pages)
+    if not raw_pages:
+        return False
+
+    refined_pages: list[tuple[int, list[TocItem]]] = []
+    for p_idx, items in raw_pages:
+        toc_spec = [
+            (idx, it.level, it.title, str(it.pdf_page_idx + 1) if it.pdf_page_idx is not None else it.page_label)
+            for idx, it in enumerate(items)
+        ]
+        try:
+            decisions = await llm_refine_toc_items_async(toc_spec, page_heading=first_heading, llm_config=cfg)
+            refined = apply_toc_llm_refinement(items, decisions) if decisions else items
+        except Exception:
+            refined = items
+        refined_pages.append((p_idx, refined))
+
+    new_sidebar = build_sidebar_toc_from_toc_pages(refined_pages, len(book.chapters), first_heading=first_heading)
+    if len(new_sidebar) < 3:
+        return False
+
+    book.toc = new_sidebar
+    grouped = _build_pdf_chapter_groups(new_sidebar, len(book.chapters))
+    for ch, grp in zip(book.chapters, grouped):
+        ch.group_title = grp.group_title
+    await asyncio.to_thread(save_cached_book, book, target_language=target_language)
+    logger.info(
+        "Refined sidebar TOC for %r via LLM (%d entries from %d TOC pages)",
+        book.title,
+        len(new_sidebar),
+        len(toc_pages),
+    )
+    return True
+
+
 async def _prepare_page_plan_async(
     book: Book,
     page_idx: int,
@@ -823,7 +971,65 @@ async def _parse_pdf_page_impl(
         book_langs = tuple(plan.profile.primary_code_langs) if plan.profile else ()
         chapter: Chapter | None = plan.direct_chapter if plan.mode in ("direct-toc", "direct-index") else None
         if chapter is not None:
-            parse_source = "toc" if plan.mode == "direct-toc" else "index"
+            if plan.mode == "direct-toc":
+                parse_source = "toc"
+                if cfg.url and plan.toc_items:
+                    try:
+                        toc_spec = [
+                            (
+                                idx,
+                                it.level,
+                                it.title,
+                                str(it.pdf_page_idx + 1) if it.pdf_page_idx is not None else it.page_label,
+                            )
+                            for idx, it in enumerate(plan.toc_items)
+                        ]
+                        decisions = await llm_refine_toc_items_async(
+                            toc_spec,
+                            page_heading=plan.toc_heading,
+                            llm_config=cfg,
+                        )
+                        if decisions:
+                            refined_items = apply_toc_llm_refinement(plan.toc_items, decisions)
+                            chapter = render_toc_chapter(
+                                page_idx,
+                                existing.title,
+                                existing.group_title,
+                                plan.toc_heading,
+                                refined_items,
+                            )
+                            parse_kind = "llm-toc"
+                            parse_source = f"llm-toc:{model_tag}" if model_tag else "llm-toc"
+                    except Exception as exc:
+                        logger.info("TOC text LLM refinement unavailable on page %d; using deterministic TOC (%s)", page_idx + 1, exc)
+            else:
+                parse_source = "index"
+                if cfg.url and plan.index_entries:
+                    try:
+                        idx_spec = [
+                            (
+                                idx,
+                                "H" if ent.kind == "header" else "E",
+                                ent.level,
+                                ent.text,
+                                ", ".join(r_txt for r_txt, _p in ent.refs) + (f"; {ent.see_tail}" if ent.see_tail else ""),
+                            )
+                            for idx, ent in enumerate(plan.index_entries)
+                        ]
+                        decisions = await llm_refine_index_entries_async(idx_spec, llm_config=cfg)
+                        if decisions:
+                            refined_entries = apply_index_llm_refinement(plan.index_entries, decisions)
+                            chapter = render_index_chapter(
+                                page_idx,
+                                existing.title,
+                                existing.group_title,
+                                plan.toc_heading,
+                                refined_entries,
+                            )
+                            parse_kind = "llm-index"
+                            parse_source = f"llm-index:{model_tag}" if model_tag else "llm-index"
+                    except Exception as exc:
+                        logger.info("Index text LLM refinement unavailable on page %d; using deterministic Index (%s)", page_idx + 1, exc)
 
         if chapter is None and plan.mode in ("vision-toc", "vision-index") and plan.page_jpg is not None:
             kind_tok = "toc" if plan.mode == "vision-toc" else "index"
@@ -847,7 +1053,24 @@ async def _parse_pdf_page_impl(
 
         if chapter is None:
             img_items = list(plan.img_items)
-            if plan.mode == "direct-regions":
+            if plan.mode == "direct-glossary":
+                md_text = plan.glossary_text
+                parse_kind = "direct-glossary"
+                parse_source = "glossary"
+                if cfg.url and plan.glossary_text:
+                    try:
+                        formatted = await llm_format_glossary_page_async(
+                            plan.glossary_text,
+                            target_language=target_language,
+                            llm_config=cfg,
+                        )
+                        if formatted and formatted.strip():
+                            md_text = formatted.strip()
+                            parse_kind = "llm-glossary"
+                            parse_source = f"llm-glossary:{model_tag}" if model_tag else "llm-glossary"
+                    except Exception as exc:
+                        logger.info("Glossary text LLM formatting unavailable on page %d; using direct glossary (%s)", page_idx + 1, exc)
+            elif plan.mode == "direct-regions":
                 parse_kind = "direct-regions"
                 parse_source = "text"
                 md_text = assemble_regions_markdown(plan.regions)

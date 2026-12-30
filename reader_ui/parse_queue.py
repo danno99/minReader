@@ -21,8 +21,25 @@ logger = logging.getLogger(__name__)
 class ParseQueueMixin:
     """Manages priority-ordered PDF page parsing, preemption, and header queue telemetry."""
 
-    def _queue_priority_key(self, page_idx: int) -> tuple[int, int]:
-        return (abs(page_idx - self.state.chapter_idx), 0 if page_idx >= self.state.chapter_idx else 1)
+    def _queue_priority_key(self, page_idx: int) -> tuple[int, int, int]:
+        if page_idx == self.state.chapter_idx or page_idx in self.page_waiters:
+            return (0, 0, page_idx)
+        priority_pages: set[int] = getattr(self, "priority_structured_pages", set())
+        if page_idx in priority_pages:
+            return (1, page_idx, 0)
+        return (2, abs(page_idx - self.state.chapter_idx), 0 if page_idx >= self.state.chapter_idx else 1)
+
+    def _set_priority_structured_pages(self, book: Book, pages: list[int]) -> None:
+        """Prioritize discovered TOC, Index, and Glossary pages ahead of normal background pages."""
+        if self.state.book is not book or book.source_format != "pdf":
+            return
+        self.priority_structured_pages = {p for p in pages if 0 <= p < len(book.chapters)}
+        self._queue_heap = []
+        self._queue_heap_anchor = None
+        for p in pages:
+            if 0 <= p < len(book.chapters) and not book.chapters[p].is_parsed and p not in self.active_workers:
+                self._enqueue_page(p)
+        self._pump_queue(book)
 
     def _enqueue_page(self, page_idx: int) -> None:
         if page_idx in self.pending_pages:
@@ -30,22 +47,22 @@ class ParseQueueMixin:
         self.pending_pages.add(page_idx)
         heap = getattr(self, "_queue_heap", None)
         if heap is not None and getattr(self, "_queue_heap_anchor", None) == self.state.chapter_idx:
-            dist, side = self._queue_priority_key(page_idx)
-            heapq.heappush(heap, (dist, side, page_idx))
+            tier, dist, side = self._queue_priority_key(page_idx)
+            heapq.heappush(heap, (tier, dist, side, page_idx))
 
     def _pop_next_pending(self) -> int | None:
         """Pop the highest-priority pending page in O(log n) amortized time using a lazy priority heap."""
         if not self.pending_pages:
             return None
         anchor = self.state.chapter_idx
-        heap: list[tuple[int, int, int]] | None = getattr(self, "_queue_heap", None)
+        heap: list[tuple[int, int, int, int]] | None = getattr(self, "_queue_heap", None)
         if heap is None or getattr(self, "_queue_heap_anchor", None) != anchor or not heap:
             heap = [(*self._queue_priority_key(p), p) for p in self.pending_pages]
             heapq.heapify(heap)
             self._queue_heap = heap
             self._queue_heap_anchor = anchor
         while heap:
-            _dist, _side, p = heapq.heappop(heap)
+            _tier, _dist, _side, p = heapq.heappop(heap)
             if p in self.pending_pages:
                 self.pending_pages.discard(p)
                 return p
@@ -71,6 +88,7 @@ class ParseQueueMixin:
     def _cancel_parse_tasks(self) -> None:
         self.pending_pages.clear()
         self.force_vision_pages.clear()
+        self.priority_structured_pages = set()
         self._queue_heap = []
         self._queue_heap_anchor = None
         for task in list(self.active_workers.values()):

@@ -447,17 +447,18 @@ class TestAuditFixes(unittest.TestCase):
             (1, "5.1.1 Using GPT to generate text"),
             (1, "5.1.2 Calculating the text generation loss"),
             (2, "Backpropagation"),
+            (3, "Gradient accumulation"),
             (1, "Cross entropy loss"),
             (1, "Perplexity"),
             (1, "5.1.3 Calculating the training and validation set losses"),
             (2, "The cost of pretraining LLMs"),
-            (2, "Training with variable lengths"),
+            (3, "Training with variable lengths"),
         ]
         for idx, (lvl, text) in enumerate(items):
             y = 110 + idx * 18
-            bx = 70 + lvl * 20
-            p.draw_rect(pymupdf.Rect(bx, y - 5, bx + 3.5, y - 1.5), fill=(0, 0, 0))
-            p.insert_text((bx + 10, y), text, fontsize=10, fontname="helv", color=(0.05, 0.2, 0.8))
+            bx = 70 + lvl * 22
+            p.draw_rect(pymupdf.Rect(bx, y - 5, bx + 4.0, y - 1.0), fill=(0, 0, 0))
+            p.insert_text((bx + 12, y), text, fontsize=10, fontname="helv", color=(0.05, 0.2, 0.8))
         pdf_bytes = doc.tobytes()
         doc.close()
 
@@ -507,6 +508,332 @@ class TestAuditFixes(unittest.TestCase):
         self.assertIn("2. Working with Text Data", titles)
         self.assertIn("3. Coding Attention Mechanisms", titles)
         self.assertIn("4. Implementing a GPT model", titles)
+
+    def test_hyperlinked_toc_preserves_multilevel_indents_and_strips_print_header(self) -> None:
+        """Multi-level hyperlinked TOCs must strip Chrome print headers and preserve 3+ indent levels."""
+        doc = pymupdf.open()
+        for i in range(15):
+            pg = doc.new_page(width=595, height=842)
+            if i > 0:
+                pg.insert_text((50, 70), f"Body page {i + 1}", fontsize=11)
+        p0 = doc[0]
+        # Chrome print-to-PDF header + footer
+        p0.insert_text((28, 28), "Building LLMs From Scratch.md", fontsize=8, fontname="helv")
+        p0.insert_text((515, 28), "2025-05-03", fontsize=8, fontname="helv")
+        p0.insert_text((285, 815), "3 / 15", fontsize=8, fontname="helv")
+
+        rows = [
+            (0, "Appendix A. PyTorch", 2),
+            (1, "A.4 Automatic differentiation made easy", 3),
+            (2, "Partial derivatives and gradients", 4),
+            (1, "A.9 Optimizing training performance", 5),
+            (2, "A.9.1 PyTorch computations on GPU", 6),
+            (0, "Appendix B. References and Further Reading", 7),
+            (1, "Chapter 1: Understanding LLM", 8),
+            (1, "Chapter 2: Working with Text Data", 9),
+            (0, "Other", 10),
+            (1, "About the Book", 11),
+        ]
+        for idx, (lvl, title, dest_p) in enumerate(rows):
+            y = 75 + idx * 18
+            x = 95 + lvl * 20
+            p0.insert_text((x, y), title, fontsize=9, fontname="helv", color=(0.05, 0.2, 0.8))
+            p0.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(x, y - 10, x + 220, y + 3), "page": dest_p})
+
+        pdf_bytes = doc.tobytes()
+        doc.close()
+        reloaded = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        _hd, items = structured_pages.extract_toc_from_pdf_page(reloaded, reloaded[0], "test_multilevel_toc")
+        by_title = {it.title: it for it in items}
+        self.assertNotIn("Building LLMs From Scratch.md 2025-05", by_title)
+        self.assertEqual(by_title["Appendix A. PyTorch"].level, 0)
+        self.assertEqual(by_title["A.4 Automatic differentiation made easy"].level, 1)
+        self.assertEqual(by_title["Partial derivatives and gradients"].level, 2)
+        self.assertEqual(by_title["A.9.1 PyTorch computations on GPU"].level, 2)
+        self.assertEqual(by_title["Appendix B. References and Further Reading"].level, 0)
+        self.assertEqual(by_title["Chapter 1: Understanding LLM"].level, 1)
+        self.assertFalse(by_title["Chapter 1: Understanding LLM"].is_heading)
+        self.assertEqual(by_title["Other"].level, 0)
+        self.assertEqual(by_title["About the Book"].level, 1)
+        reloaded.close()
+
+    def test_toc_infers_hierarchy_from_section_numbering_even_when_flat(self) -> None:
+        """Dotted section numbers (1 -> 1.1 -> 1.1.1, A.9 -> A.9.1) infer nested levels even without x0 indentation."""
+        doc = pymupdf.open()
+        for i in range(15):
+            doc.new_page(width=595, height=842)
+        p0 = doc[0]
+        p0.insert_text((50, 50), "Table of Contents", fontsize=14, fontname="hebo")
+        flat_rows = [
+            ("Chapter 1: Understanding LLM", "1"),
+            ("1.1 What is an LLM?", "2"),
+            ("1.1.1 Transformer basics", "3"),
+            ("Appendix A. PyTorch", "10"),
+            ("A.9 Optimizing training performance", "11"),
+            ("A.9.1 PyTorch computations on GPU", "12"),
+        ]
+        for idx, (title, pg_lbl) in enumerate(flat_rows):
+            y = 85 + idx * 18
+            # All at the exact same x0 = 60
+            p0.insert_text((60, y), title, fontsize=10, fontname="helv")
+            p0.insert_text((500, y), pg_lbl, fontsize=10, fontname="helv")
+
+        _hd, items = structured_pages.extract_toc_from_pdf_page(doc, p0, "test_num_depth")
+        by_title = {it.title: it for it in items}
+        self.assertEqual(by_title["Chapter 1: Understanding LLM"].level, 0)
+        self.assertEqual(by_title["1.1 What is an LLM?"].level, 1)
+        self.assertEqual(by_title["1.1.1 Transformer basics"].level, 2)
+        self.assertEqual(by_title["Appendix A. PyTorch"].level, 0)
+        self.assertEqual(by_title["A.9 Optimizing training performance"].level, 1)
+        self.assertEqual(by_title["A.9.1 PyTorch computations on GPU"].level, 2)
+        doc.close()
+
+    def test_llm_toc_and_index_refinement_and_glossary_formatting(self) -> None:
+        """Text-LLM refinement for TOC, Index, and Glossary preserves clickable links and falls back cleanly."""
+        # 1. TOC refinement: lossless links + skip noise + sub-level refinement
+        toc_items = [
+            structured_pages.TocItem(level=0, title="Stray Header", page_label="1", pdf_page_idx=0),
+            structured_pages.TocItem(level=0, title="Appendix B. References", page_label="139", pdf_page_idx=138, is_heading=True),
+            structured_pages.TocItem(level=0, title="Chapter 1: Understanding LLM", page_label="139", pdf_page_idx=138, is_heading=True),
+            structured_pages.TocItem(level=1, title="A.9.1 GPU computations", page_label="136", pdf_page_idx=135),
+        ]
+        refined_toc = structured_pages.apply_toc_llm_refinement(
+            toc_items,
+            {0: (0, "S"), 1: (0, "H"), 2: (1, "N"), 3: (2, "N")},
+        )
+        self.assertEqual(len(refined_toc), 3)
+        self.assertEqual(refined_toc[0].title, "Appendix B. References")
+        self.assertTrue(refined_toc[0].is_heading)
+        self.assertEqual(refined_toc[1].title, "Chapter 1: Understanding LLM")
+        self.assertFalse(refined_toc[1].is_heading)
+        self.assertEqual(refined_toc[1].level, 1)
+        self.assertEqual(refined_toc[1].pdf_page_idx, 138)
+        self.assertEqual(refined_toc[2].level, 2)
+        self.assertEqual(refined_toc[2].pdf_page_idx, 135)
+
+        # 2. Index refinement: merge wrapped line + preserve clickable refs + skip noise
+        idx_entries = [
+            structured_pages.IndexEntry(kind="header", text="A", level=0),
+            structured_pages.IndexEntry(kind="entry", text="attention", level=0, refs=[("42", 41)]),
+            structured_pages.IndexEntry(kind="entry", text="mechanism", level=0, refs=[("45", 44)]),
+            structured_pages.IndexEntry(kind="entry", text="multi-head", level=0, refs=[("46", 45)]),
+            structured_pages.IndexEntry(kind="entry", text="412 Index", level=0),
+        ]
+        refined_idx = structured_pages.apply_index_llm_refinement(
+            idx_entries,
+            {0: (0, "H"), 1: (0, "E"), 2: (0, "M"), 3: (1, "E"), 4: (0, "S")},
+        )
+        self.assertEqual(len(refined_idx), 3)
+        self.assertEqual(refined_idx[1].text, "attention mechanism")
+        self.assertEqual(refined_idx[1].refs, [("42", 41), ("45", 44)])
+        self.assertEqual(refined_idx[2].text, "multi-head")
+        self.assertEqual(refined_idx[2].level, 1)
+
+        # 3. Glossary classification + direct-glossary plan + LLM formatting
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((50, 60), "Glossary", fontsize=16, fontname="hebo")
+        p.insert_text((50, 100), "Attention", fontsize=10, fontname="hebo")
+        p.insert_text((110, 100), "A mechanism that weights token relationships.", fontsize=10, fontname="helv")
+        p.insert_text((50, 125), "Embedding", fontsize=10, fontname="hebo")
+        p.insert_text((110, 125), "A dense vector representation of a token.", fontsize=10, fontname="helv")
+        p.insert_text((50, 150), "Logit", fontsize=10, fontname="hebo")
+        p.insert_text((110, 150), "An unnormalized prediction score before softmax.", fontsize=10, fontname="helv")
+        p.insert_text((50, 175), "Token", fontsize=10, fontname="hebo")
+        p.insert_text((110, 175), "A subword unit produced by a tokenizer.", fontsize=10, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "glossary_test.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "Glossary", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-glossary")
+                self.assertIn("Attention", plan.glossary_text)
+
+                async def _fake_glossary_llm(raw_text: str, **_kw) -> str:
+                    return "## Glossary\n\n**Attention** — A mechanism that weights token relationships.\n\n**Token** — A subword unit produced by a tokenizer."
+
+                with mock.patch.object(parser, "llm_format_glossary_page_async", side_effect=_fake_glossary_llm):
+                    ch = asyncio.run(
+                        parser.parse_pdf_page_async(
+                            book,
+                            0,
+                            llm_config=config.LLMConfig(url="http://mock-llm:8080", model="test-model"),
+                            target_language="Original",
+                        )
+                    )
+                self.assertEqual(ch.parse_source, "llm-glossary:test-model")
+                self.assertIn("Attention", ch.rendered_html)
+                storage.delete_cached_book(book.book_id)
+
+    def test_discover_structured_pages_and_priority_queue_ordering(self) -> None:
+        """TOC, Glossary, and Index pages are discovered and prioritized ahead of body pages."""
+        doc = pymupdf.open()
+        # Page 0: TOC
+        p0 = doc.new_page(width=595, height=842)
+        p0.insert_text((50, 60), "Table of Contents", fontsize=14, fontname="hebo")
+        p0.insert_text((50, 95), "Chapter 1: Intro .................. 2", fontsize=10)
+        p0.insert_text((50, 115), "Chapter 2: Details ................ 3", fontsize=10)
+        p0.insert_text((50, 135), "Glossary .......................... 4", fontsize=10)
+        p0.insert_text((50, 155), "Index ............................. 5", fontsize=10)
+        # Pages 1-2: Body prose
+        for pno in (1, 2):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((50, 80), f"Chapter {pno}: Body text paragraph about systems.", fontsize=10)
+        # Page 3: Glossary
+        p3 = doc.new_page(width=595, height=842)
+        p3.insert_text((50, 60), "Glossary", fontsize=14, fontname="hebo")
+        p3.insert_text((50, 95), "API  Application Programming Interface.", fontsize=10)
+        p3.insert_text((50, 115), "CPU  Central Processing Unit.", fontsize=10)
+        p3.insert_text((50, 135), "GPU  Graphics Processing Unit.", fontsize=10)
+        # Page 4: Index
+        p4 = doc.new_page(width=595, height=842)
+        p4.insert_text((50, 60), "Index", fontsize=14, fontname="hebo")
+        p4.insert_text((50, 95), "A", fontsize=11, fontname="hebo")
+        p4.insert_text((50, 115), "agents, 2, 3", fontsize=10)
+        p4.insert_text((50, 135), "attention, 3", fontsize=10)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        book = parser.open_pdf_lazy(pdf_bytes, "structured_priority.pdf")
+        found = parser.discover_structured_pdf_pages(book)
+        self.assertIn(0, found["toc"])
+        self.assertIn(3, found["glossary"])
+        self.assertIn(4, found["index"])
+
+        # Verify queue pops current page (1) first, then structured pages (0, 3, 4), then remaining body page (2).
+        from reader_ui.parse_queue import ParseQueueMixin
+
+        class _DummyQueue(ParseQueueMixin):
+            def __init__(self) -> None:
+                self.state = type("S", (), {"chapter_idx": 1})()
+                self.pending_pages = {0, 1, 2, 3, 4}
+                self.page_waiters: dict = {}
+                self.priority_structured_pages = {0, 3, 4}
+
+        q = _DummyQueue()
+        pop_order = [q._pop_next_pending() for _ in range(5)]
+        self.assertEqual(pop_order, [1, 0, 3, 4, 2])
+
+    def test_multipage_hyperlinked_toc_detects_all_pages_and_unwraps_root_in_sidebar(self) -> None:
+        """Multi-page hyperlinked TOCs detect continuation pages (pp. 2-3) as 'toc' and unwrap root book title."""
+        doc = pymupdf.open()
+        for i in range(60):
+            pg = doc.new_page(width=595, height=842)
+            if i >= 3:
+                pg.insert_text((50, 70), f"Body page {i + 1}", fontsize=11)
+
+        # Page 0: Title + Table of Contents + root wrapper + Chapters 1-4
+        p0 = doc[0]
+        p0.insert_text((50, 50), "Build a Large Language Model (From Scratch)", fontsize=15, fontname="hebo")
+        p0.insert_text((50, 75), "Table of Contents", fontsize=12, fontname="hebo")
+        p0_rows = [
+            (0, "Build a Large Language Model (From Scratch)", 0),
+            (1, "1. Understanding LLM", 3),
+            (1, "2. Working with Text Data", 8),
+            (2, "2.1 Understanding word embeddings", 9),
+            (1, "3. Coding Attention Mechanisms", 16),
+            (1, "4. Implementing a GPT model", 24),
+        ]
+        for idx, (lvl, title, dest_p) in enumerate(p0_rows):
+            y = 100 + idx * 18
+            x = 70 + lvl * 20
+            p0.insert_text((x, y), title, fontsize=9, fontname="helv")
+            p0.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(x, y - 10, x + 240, y + 3), "page": dest_p})
+
+        # Page 1: TOC continuation (NO "Table of Contents" heading!)
+        p1 = doc[1]
+        p1_rows = [
+            (0, "5. Pretraining on Unlabeled Data", 30),
+            (1, "5.1 Evaluating generative text models", 31),
+            (1, "5.2 Training an LLM", 34),
+            (0, "6. Fine-tuning for classification", 40),
+            (1, "6.1 Different categories of fine-tuning", 41),
+            (0, "7. Fine-tuning to follow instructions", 48),
+            (1, "7.1 Preparing a dataset", 49),
+        ]
+        for idx, (lvl, title, dest_p) in enumerate(p1_rows):
+            y = 70 + idx * 18
+            x = 70 + lvl * 20
+            p1.insert_text((x, y), title, fontsize=9, fontname="helv")
+            p1.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(x, y - 10, x + 240, y + 3), "page": dest_p})
+
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        reloaded = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        # Both page 0 AND continuation page 1 must classify as 'toc' even without allow_short_toc_continuation!
+        self.assertEqual(structured_pages.classify_pdf_page(reloaded[0]), "toc")
+        self.assertEqual(structured_pages.classify_pdf_page(reloaded[1]), "toc")
+        reloaded.close()
+
+        book = parser.open_pdf_lazy(pdf_bytes, "multipage_md_toc.pdf")
+        l1_titles = [t for lvl, t, _p in book.toc if lvl == 1]
+        self.assertIn("1. Understanding LLM", l1_titles)
+        self.assertIn("2. Working with Text Data", l1_titles)
+        self.assertIn("4. Implementing a GPT model", l1_titles)
+        self.assertIn("5. Pretraining on Unlabeled Data", l1_titles)
+        self.assertIn("6. Fine-tuning for classification", l1_titles)
+        self.assertIn("7. Fine-tuning to follow instructions", l1_titles)
+
+    def test_blank_verso_page_with_white_bg_or_margin_number_is_blank_not_vision(self) -> None:
+        """Blank PDF verso pages containing a white background rect or only a margin rule/page number must return mode='blank'."""
+        doc = pymupdf.open()
+        # Page 0: blank white verso page with full-page white background fill + top margin rule
+        p0 = doc.new_page(width=595, height=842)
+        p0.draw_rect(pymupdf.Rect(0, 0, 595, 842), fill=(1, 1, 1), color=None)
+        p0.draw_line((40, 48), (555, 48), color=(0.5, 0.5, 0.5), width=0.5)
+        # Page 1: blank verso page with only a standalone bottom margin page number
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_text((290, 810), "13", fontsize=9, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "blank_verso.pdf")
+                plan0 = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "Table of Contents", "Original", use_text_layer=True)
+                plan1 = pdf_layout.prepare_pdf_page_plan(book, 1, "Page 2", "Table of Contents", "Original", use_text_layer=True)
+                self.assertEqual(plan0.mode, "blank")
+                self.assertEqual(plan1.mode, "blank")
+                storage.delete_cached_book(book.book_id)
+
+    def test_borderless_credits_key_value_block_extracts_directly_without_vision(self) -> None:
+        """Copyright/credits pages with borderless 2-column key-value rows must extract directly, not trigger Vision."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        credits = [
+            ("Publisher", "Laurie Rosatone"),
+            ("Editorial Director", "Don Fowley"),
+            ("Development Editor", "Ryann Dannelly"),
+            ("Freelance Developmental Editor", "Chris Nelson/Factotum"),
+            ("Executive Marketing Manager", "Glenn Wilson"),
+            ("Senior Content Manager", "Valerie Zaborski"),
+            ("Senior Production Editor", "Ken Santor"),
+            ("Media Specialist", "Ashley Patterson"),
+            ("Cover Designer", "Tom Nery"),
+        ]
+        for idx, (role, name) in enumerate(credits):
+            y = 75 + idx * 14
+            p.insert_text((85, y), role, fontsize=8.5, fontname="helv")
+            p.insert_text((265, y), name, fontsize=8.5, fontname="helv")
+        p.insert_text((85, 230), "This book was set in Palatino by the author using LaTeX.", fontsize=8.5, fontname="helv")
+        p.insert_text((85, 250), "Copyright © 2018 John Wiley & Sons, Inc. All rights reserved.", fontsize=8.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "copyright_credits.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 6", "Copyright", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("- **Publisher:** Laurie Rosatone", md)
+                self.assertIn("- **Editorial Director:** Don Fowley", md)
+                self.assertIn("- **Cover Designer:** Tom Nery", md)
+                self.assertIn("This book was set in Palatino", md)
+                storage.delete_cached_book(book.book_id)
 
 
 if __name__ == "__main__":
