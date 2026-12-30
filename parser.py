@@ -116,6 +116,7 @@ _CODE_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _LETTER_LIST_RE = re.compile(r"^(?:\([a-z]\)|[a-z][.)])\s+\S")
+_SUP_FOOTNOTE_SKIP_RE = re.compile(r"^[\d,\s\-–—†‡*]+$")
 _GH_ALERT_RE = re.compile(r"^\s*\[!(NOTE|TIP|WARNING|CAUTION|IMPORTANT)\]\s*", re.IGNORECASE)
 _BLOCK_TAGS = frozenset({
     "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "figcaption", "dt", "dd",
@@ -400,6 +401,8 @@ def _direct_text_nodes(tag) -> list[NavigableString]:
                 continue
             name = getattr(child, "name", None)
             if not name or name in _BLOCK_TAGS or name in ("pre", "table"):
+                continue
+            if name == "sup" and _SUP_FOOTNOTE_SKIP_RE.match(child.get_text("", strip=True)):
                 continue
             cls = child.get("class") or ()
             if "reader-math" in cls or "reader-inline-math" in cls:

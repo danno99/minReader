@@ -89,6 +89,8 @@ _MATH_CHAR_RE = re.compile(r"[∑∫∮√∞≈≠≤≥∂∇∈∉∋∪∩�
 _GARBLED_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]")
 _BULLET_PREFIX_RE = re.compile(r"^([•▪▸◦‣●○■□❖➤➢✓✔]\s*|[–—\-*]\s+)(.+)$")
 _ORDERED_PREFIX_RE = re.compile(r"^(?:\((\d+)\)|(\d+)[.)])\s+(.*)$")
+_SUP_FOOTNOTE_RE = re.compile(r"^[\d,\s\-–—†‡*]+$")
+_FOOTNOTE_ITEM_RE = re.compile(r"^(\d{1,3}|[†‡*])\s+(.+)$")
 _TRAILING_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})-$")
 _URL_WRAP_ITALIC_RE = re.compile(r"https?://(?:\S*[/-])?\*$")
 _URL_WRAP_PLAIN_RE = re.compile(r"https?://(?:\S*[/-])?$")
@@ -1940,31 +1942,54 @@ def _extract_page_regions(
         return False
 
     def _format_prose_line(sp_list: list[tuple[str, float, bool, bool, bool, float, float]]) -> str:
-        runs: list[tuple[bool, bool, bool, str]] = []
+        runs: list[tuple[bool, bool, bool, bool, str]] = []
         prev_sx1: float | None = None
+        has_prior_text = False
         for txt, sz, is_mono, is_bold, is_italic, sx0, sx1 in sp_list:
             clean_txt = txt.replace("\u00ad", "")
+            s_clean = clean_txt.strip()
+            is_sup = (
+                not is_mono
+                and has_prior_text
+                and bool(s_clean)
+                and sz <= body_size * 0.82
+                and bool(_SUP_FOOTNOTE_RE.match(s_clean))
+                and any(ch.isdigit() or ch in "†‡*" for ch in s_clean)
+            )
+            if not is_sup and not is_mono and runs and runs[-1][3] and sz <= body_size * 0.82 and _SUP_FOOTNOTE_RE.match(clean_txt):
+                is_sup = True
             if (
                 prev_sx1 is not None
                 and (sx0 - prev_sx1) > max(1.8, sz * 0.18)
                 and runs
-                and not runs[-1][3][-1:].isspace()
+                and not runs[-1][4][-1:].isspace()
                 and not clean_txt[:1].isspace()
+                and not (is_sup and not runs[-1][3])
             ):
-                runs.append((False, False, False, " "))
-            style = (is_mono, False if is_mono else is_bold, False if is_mono else is_italic)
-            if runs and runs[-1][:3] == style:
-                runs[-1] = (*style, runs[-1][3] + clean_txt)
+                runs.append((False, False, False, False, " "))
+            style = (
+                is_mono,
+                False if (is_mono or is_sup) else is_bold,
+                False if (is_mono or is_sup) else is_italic,
+                is_sup,
+            )
+            if runs and runs[-1][:4] == style:
+                runs[-1] = (*style, runs[-1][4] + clean_txt)
             else:
                 runs.append((*style, clean_txt))
+            if s_clean:
+                has_prior_text = True
             prev_sx1 = sx1
         parts: list[str] = []
-        for is_mono, is_bold, is_italic, text in runs:
+        for is_mono, is_bold, is_italic, is_sup, text in runs:
             core = text.strip()
             lead_sp = " " if text and text[0].isspace() else ""
             trail_sp = " " if text and text[-1].isspace() else ""
             if not core:
                 parts.append(" " if text else "")
+                continue
+            if is_sup:
+                parts.append(f"<sup>{core}</sup>{trail_sp}")
                 continue
             if is_mono:
                 core = f"`` {core} ``" if "`" in core else f"`{core}`"
@@ -2061,6 +2086,30 @@ def _extract_page_regions(
             for br in vec_bullet_rects
         )
 
+    footnote_rule_y: float | None = None
+    if drawings and merged:
+        rule_ys: list[float] = []
+        for d in drawings:
+            dr = d.get("rect")
+            if dr is None or not is_visible_drawing(d, pw, ph):
+                continue
+            if (
+                pw * 0.08 <= dr.width <= pw * 0.48
+                and dr.height <= 2.5
+                and ph * 0.42 <= dr.y0 < (bot_cut_y - 4.0)
+                and dr.x0 <= body_left_x + 28.0
+            ):
+                rule_ys.append(dr.y0)
+        for ry in sorted(rule_ys):
+            below = [ln for ln, is_c in zip(merged, line_is_code) if not is_c and ln[1] >= ry - 2.0]
+            if not below:
+                continue
+            first_plain = "".join(s[0] for s in below[0][4]).strip()
+            below_max_sz = max(s[1] for ln in below for s in ln[4] if s[0].strip())
+            if _FOOTNOTE_ITEM_RE.match(first_plain) and below_max_sz <= body_size * 0.94:
+                footnote_rule_y = ry
+                break
+
     regions: list[PageRegion] = []
     idx = 0
     prev_y1: float | None = None
@@ -2072,6 +2121,7 @@ def _extract_page_regions(
     used_admon_indices: set[int] = set()
     used_shaded_callouts: set[int] = set()
     active_admon_x0: float | None = None
+    footnote_hr_emitted = False
     book_langs = tuple(profile.primary_code_langs)
 
     while idx < len(merged):
@@ -2194,6 +2244,29 @@ def _extract_page_regions(
         v_gap = (y0 - prev_y1) if prev_y1 is not None else 0.0
         if intervening:
             active_admon_x0 = None
+
+        if footnote_rule_y is not None and y0 >= footnote_rule_y - 2.0:
+            active_admon_x0 = None
+            if not footnote_hr_emitted:
+                regions.append(PageRegion(kind="hr", y0=footnote_rule_y, y1=footnote_rule_y + 1.0, markdown="---"))
+                footnote_hr_emitted = True
+            fn_m = _FOOTNOTE_ITEM_RE.match(plain)
+            if fn_m:
+                fn_num = fn_m.group(1)
+                fn_body = _format_prose_line(_strip_span_prefix(sp_list, len(fn_num))) or fn_m.group(2).strip()
+                regions.append(PageRegion(kind="footnote", y0=y0, y1=y1, markdown=f"<sup>{fn_num}</sup> {fn_body}"))
+            elif regions and regions[-1].kind == "footnote" and not intervening:
+                fn_cont = _format_prose_line(sp_list)
+                if fn_cont:
+                    regions[-1].markdown = join_prose_lines(regions[-1].markdown, fn_cont)
+                    regions[-1].y1 = y1
+            else:
+                fn_md = _format_prose_line(sp_list)
+                if fn_md:
+                    regions.append(PageRegion(kind="footnote", y0=y0, y1=y1, markdown=fn_md))
+            prev_y1, prev_x0, prev_x1, prev_plain, prev_h = y1, x0, x1, plain, line_h
+            idx += 1
+            continue
 
         non_ws_total = max(1, sum(len(s[0].strip()) for s in sp_list))
 

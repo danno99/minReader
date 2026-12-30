@@ -1679,6 +1679,42 @@ class TestAuditFixes(unittest.TestCase):
 
         asyncio.run(_test_lib_lang_refresh())
 
+    def test_inline_superscript_footnote_markers_and_bottom_footnotes_rule(self) -> None:
+        """Inline superscript footnote numbers render as <sup> (skipped by TTS) and bottom footnotes format under ---."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 120), 'The model can be improved simply when more data is available."', fontsize=10.5, fontname="helv")
+        p.insert_text((376, 116), "1, 2", fontsize=6.5, fontname="helv")
+        p.insert_text((72, 134), "These are still the best practices for working with foundation models.", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 148), "Faster and cheaper models continue to unlock new applications across", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 162), "every domain of software engineering and applied machine learning.", fontsize=10.5, fontname="helv")
+        # Short left-aligned footnote separator rule
+        p.draw_line((72, 680), (210, 680), color=(0.3, 0.3, 0.3), width=0.8)
+        p.insert_text((72, 700), "1 An author of the AlexNet paper, Ilya Sutskever, went on to cofound OpenAI,", fontsize=8.5, fontname="helv")
+        p.insert_text((82, 712), "turning this lesson into reality with GPT models.", fontsize=8.5, fontname="helv")
+        p.insert_text((72, 730), "2 Even my small project in 2017 used a language model to evaluate quality.", fontsize=8.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "footnotes_test.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("<sup>1, 2</sup>", md)
+                self.assertIn("---", md)
+                self.assertIn("<sup>1</sup> An author of the AlexNet paper", md)
+                self.assertIn("turning this lesson into reality with GPT models.", md)
+                self.assertIn("<sup>2</sup> Even my small project in 2017", md)
+
+                ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
+                self.assertIn("<sup>1, 2</sup>", ch.rendered_html)
+                # TTS spoken sentences must NOT narrate the superscript footnote numbers "1, 2"
+                spoken = " ".join(s.text for s in ch.sentences)
+                self.assertNotIn("1, 2", spoken)
+                storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()
