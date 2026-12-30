@@ -2101,6 +2101,17 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertIn('>>> print("Hello Python interpreter!")', md2)
                 storage.delete_cached_book(book2.book_id)
 
+    def test_webdings_menu_arrow_remapped_to_unicode(self) -> None:
+        """Webdings/Wingdings menu arrows ('4' -> '▸') remap cleanly to Unicode instead of leaking literal '4'."""
+        txt, is_db, ok = pdf_layout._remap_dingbat_span("ABCDEF+Webdings", "4")
+        self.assertEqual((txt, is_db, ok), ("▸", True, True))
+        txt2, is_db2, ok2 = pdf_layout._remap_dingbat_span("Wingdings-3", "4")
+        self.assertEqual((txt2, is_db2, ok2), ("▸", True, True))
+        # Unmapped dingbat glyph signals fallback rather than silently leaking ASCII
+        _txt3, is_db3, ok3 = pdf_layout._remap_dingbat_span("Webdings", "Z")
+        self.assertTrue(is_db3)
+        self.assertFalse(ok3)
+
 
 if __name__ == "__main__":
     unittest.main()

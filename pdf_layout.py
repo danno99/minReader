@@ -82,6 +82,31 @@ ANY_FIGURE_BOX_RE = re.compile(r"\[\[\s*FIGURE_BOX\b[^\]]*\]\]", re.IGNORECASE)
 _STRICT_MATH_FONT_KEYWORDS = (
     "symbol", "cmmi", "cmsy", "cmex", "mtex", "msam", "msbm", "esint", "wasy", "wingdings", "webdings",
 )
+_DINGBAT_FONT_MAPS: tuple[tuple[str, dict[str, str]], ...] = (
+    ("webdings", {"4": "▸", "3": "◂", "5": "▴", "6": "▾", "a": "✓", "r": "×", "=": "●"}),
+    ("wingdings3", {"4": "▸", "u": "▸", "p": "▸", "t": "◂", "q": "◂"}),
+    ("wingdings", {"l": "●", "n": "■", "u": "◆", "ü": "✓", "û": "✗", "à": "→", "è": "→", "ð": "→", "Ø": "→"}),
+    ("dingbat", {"4": "▸", "l": "●", "n": "■", "u": "◆"}),
+)
+
+
+def _remap_dingbat_span(font: str, txt: str) -> tuple[str, bool, bool]:
+    """Remap known Webdings/Wingdings/Dingbat ASCII glyphs to Unicode. Returns (text, is_dingbat_font, all_mapped)."""
+    fl = font.lower().replace(" ", "").replace("-", "")
+    for key, table in _DINGBAT_FONT_MAPS:
+        if key in fl:
+            out: list[str] = []
+            all_ok = True
+            for ch in txt:
+                if ch.isspace() or ord(ch) > 0x7F and ch not in table:
+                    out.append(ch)
+                elif ch in table:
+                    out.append(table[ch])
+                else:
+                    out.append(ch)
+                    all_ok = False
+            return "".join(out), True, all_ok
+    return txt, False, True
 _SOFT_MATH_FONT_KEYWORDS = (
     "math", "stix", "asana", "euler",
 )
@@ -1593,18 +1618,22 @@ def _extract_page_regions(
         for ln in blk.get("lines", ()):
             sp_list: list[tuple[str, float, bool, bool, bool, float, float]] = []
             lx0, ly0, lx1, ly1 = 1e9, 1e9, -1e9, -1e9
+            unmapped_dingbat_spans = 0
             for sp in ln.get("spans", ()):
                 txt = sp.get("text") or ""
                 if not txt:
                     continue
                 font = str(sp.get("font") or "")
+                txt, is_dingbat, dingbat_ok = _remap_dingbat_span(font, txt)
+                if is_dingbat and not dingbat_ok:
+                    unmapped_dingbat_spans += 1
                 flags = int(sp.get("flags") or 0)
                 sz = float(sp.get("size") or 10.0)
                 sb = sp.get("bbox")
                 sx0, sy0, sx1, sy1 = (float(sb[0]), float(sb[1]), float(sb[2]), float(sb[3])) if sb else (0.0, 0.0, 0.0, 0.0)
                 is_mono = is_mono_font(font, flags)
-                is_bold = is_bold_font(font, flags)
-                is_italic = is_italic_font(font, flags)
+                is_bold = False if is_dingbat else is_bold_font(font, flags)
+                is_italic = False if is_dingbat else is_italic_font(font, flags)
                 sp_list.append((txt, sz, is_mono, is_bold, is_italic, sx0, sx1))
                 lx0, ly0, lx1, ly1 = min(lx0, sx0), min(ly0, sy0), max(lx1, sx1), max(ly1, sy1)
             plain = "".join(s[0] for s in sp_list).strip()
@@ -1633,6 +1662,7 @@ def _extract_page_regions(
                 if not is_mono:
                     rz = round(sz * 2) / 2
                     size_weights[rz] = size_weights.get(rz, 0) + len(s_strip)
+            strict_math_font_spans += unmapped_dingbat_spans
             for sp in ln.get("spans", ()):
                 st = str(sp.get("text") or "").strip()
                 if not st:
