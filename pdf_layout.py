@@ -1999,7 +1999,14 @@ def _extract_page_regions(
                 parts.append(" " if text else "")
                 continue
             if is_sup:
-                parts.append(f"<sup>{core}</sup>{trail_sp}")
+                prev_joined = "".join(parts).rstrip()
+                prev_word = prev_joined.split()[-1].strip("()[]\"'“”‘’") if prev_joined else ""
+                is_unit_or_math = bool(prev_word) and (
+                    prev_word[-1].isdigit()
+                    or (prev_word.isalpha() and len(prev_word) <= 2)
+                )
+                sup_tag = f"<sup>{core}</sup>" if is_unit_or_math else f'<sup class="fn-ref">{core}</sup>'
+                parts.append(f"{sup_tag}{trail_sp}")
                 continue
             if is_mono:
                 core = f"`` {core} ``" if "`" in core else f"`{core}`"
@@ -2123,13 +2130,30 @@ def _extract_page_regions(
             dr = d.get("rect")
             if dr is None or not is_visible_drawing(d, pw, ph):
                 continue
-            if (
-                pw * 0.06 <= dr.width <= pw * 0.55
-                and dr.height <= 2.5
-                and ph * 0.40 <= dr.y0 <= ph * 0.95
-                and dr.x0 <= body_left_x + 36.0
-            ):
-                rule_ys.append(dr.y0)
+            cand_rects: list[tuple[float, float, float, float]] = [(dr.x0, dr.y0, dr.x1, dr.y1)]
+            # PyMuPDF often batches multiple stroked lines (e.g. callout box + footnote rule + footer rule)
+            # into a single drawing dict; inspect individual horizontal segments as well.
+            if dr.height > 2.5:
+                for it in d.get("items") or ():
+                    op = it[0] if it else ""
+                    if op == "l" and len(it) >= 3:
+                        p1, p2 = it[1], it[2]
+                        if abs(p1.y - p2.y) <= 1.5:
+                            cand_rects.append((min(p1.x, p2.x), min(p1.y, p2.y), max(p1.x, p2.x), max(p1.y, p2.y)))
+                    elif op == "re" and len(it) >= 2:
+                        rr = it[1]
+                        if rr.height <= 2.5:
+                            cand_rects.append((rr.x0, rr.y0, rr.x1, rr.y1))
+            for rx0, ry0, rx1, ry1 in cand_rects:
+                rw = rx1 - rx0
+                rh = ry1 - ry0
+                if (
+                    pw * 0.06 <= rw <= pw * 0.55
+                    and rh <= 2.5
+                    and ph * 0.40 <= ry0 <= ph * 0.95
+                    and rx0 <= body_left_x + 36.0
+                ):
+                    rule_ys.append(ry0)
         for ry in sorted(rule_ys):
             below = [ln for ln, is_c in zip(merged, line_is_code) if not is_c and ln[1] >= ry - 2.0]
             if not below:

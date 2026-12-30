@@ -204,6 +204,13 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
             a["target"] = "_blank"
             a["rel"] = "noopener noreferrer"
         else:
+            parent_sup = a.parent if getattr(a.parent, "name", None) == "sup" else None
+            child_sup = a.find("sup") if parent_sup is None else None
+            target_sup = parent_sup or child_sup
+            if target_sup is not None and _SUP_FOOTNOTE_SKIP_RE.match(target_sup.get_text("", strip=True)):
+                cur_cls = list(target_sup.get("class") or ())
+                if "fn-ref" not in cur_cls:
+                    target_sup["class"] = [*cur_cls, "fn-ref"]
             a.unwrap()
 
     for fig in list(soup.find_all("figure")):
@@ -390,6 +397,29 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
             wrap.append(table)
 
 
+_SUP_FN_CLASS_TOKENS = ("fn-ref", "fnref", "footnote", "endnote", "noteref")
+_SUP_PRECEDING_PUNCT = frozenset(".!?,;:”\"’')]}—–")
+
+
+def _is_footnote_sup(child, prev_nodes: list[NavigableString]) -> bool:
+    """Return True if a <sup> tag is a footnote reference (skip in TTS) rather than a math/unit exponent like 30 m²."""
+    txt = child.get_text("", strip=True)
+    if not txt or not _SUP_FOOTNOTE_SKIP_RE.match(txt):
+        return False
+    cls_str = " ".join(child.get("class") or ()).lower()
+    if any(tok in cls_str for tok in _SUP_FN_CLASS_TOKENS):
+        return True
+    if child.get("epub:type") in ("noteref", "footnote") or child.get("role") == "doc-noteref":
+        return True
+    if child.find("a") is not None:
+        return True
+    for node in reversed(prev_nodes):
+        s = str(node).rstrip()
+        if s:
+            return s[-1] in _SUP_PRECEDING_PUNCT
+    return False
+
+
 def _direct_text_nodes(tag) -> list[NavigableString]:
     """Return non-skipped direct text nodes of `tag`, pruning nested blocks, code, and math early."""
     out: list[NavigableString] = []
@@ -402,7 +432,7 @@ def _direct_text_nodes(tag) -> list[NavigableString]:
             name = getattr(child, "name", None)
             if not name or name in _BLOCK_TAGS or name in ("pre", "table"):
                 continue
-            if name == "sup" and _SUP_FOOTNOTE_SKIP_RE.match(child.get_text("", strip=True)):
+            if name == "sup" and _is_footnote_sup(child, out):
                 continue
             cls = child.get("class") or ()
             if "reader-math" in cls or "reader-inline-math" in cls:

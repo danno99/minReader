@@ -1704,14 +1704,14 @@ class TestAuditFixes(unittest.TestCase):
                 plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
                 self.assertEqual(plan.mode, "direct-regions")
                 md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("<sup>1, 2</sup>", md)
+                self.assertIn('<sup class="fn-ref">1, 2</sup>', md)
                 self.assertIn("---", md)
                 self.assertIn("<sup>1</sup> An author of the AlexNet paper", md)
                 self.assertIn("turning this lesson into reality with GPT models.", md)
                 self.assertIn("<sup>2</sup> Even my small project in 2017", md)
 
                 ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
-                self.assertIn("<sup>1, 2</sup>", ch.rendered_html)
+                self.assertIn('<sup class="fn-ref">1, 2</sup>', ch.rendered_html)
                 # TTS spoken sentences must NOT narrate the superscript footnote numbers "1, 2"
                 spoken = " ".join(s.text for s in ch.sentences)
                 self.assertNotIn("1, 2", spoken)
@@ -1759,6 +1759,50 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(pdf_layout.join_prose_lines("data labeling is expen\u2011", "sive."), "data labeling is expensive.")
         self.assertEqual(pdf_layout.join_prose_lines("data labeling is expen\u00ad", "sive."), "data labeling is expensive.")
         self.assertEqual(pdf_layout.join_prose_lines("the end-of\u2010", "sequence marker"), "the end-of-sequence marker")
+
+    def test_bottom_footnote_above_footer_rule_not_stripped(self) -> None:
+        """A bottom footnote above a full-width O'Reilly footer rule must not be stripped as a running footer."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 120), "A language model encodes statistical information about one or more languages.", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 134), "Intuitively, this information tells us how likely a word is to appear in a context.", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 148), "For example, given the context My favorite color is blank, it predicts blue.", fontsize=10.5, fontname="helv")
+        # Short footnote rule + footnote ABOVE full-width footer rule + running footer
+        p.draw_line((72, 745), (170, 745), color=(0.3, 0.3, 0.3), width=0.6)
+        p.insert_text((72, 760), "1", fontsize=8.0, fontname="helv")
+        p.insert_text((80, 760), "In this book, I use traditional ML to refer to all ML before foundation models.", fontsize=8.5, fontname="helv")
+        p.draw_line((72, 785), (520, 785), color=(0.3, 0.3, 0.3), width=0.6)
+        p.insert_text((72, 800), "2 | Chapter 1: Introduction to Building AI Applications", fontsize=8.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "oreilly_fn.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("---", md)
+                self.assertIn("<sup>1</sup> In this book, I use traditional ML", md)
+                self.assertNotIn("Chapter 1: Introduction", md)
+                storage.delete_cached_book(book.book_id)
+
+    def test_epub_unit_superscripts_preserved_in_tts(self) -> None:
+        """Legitimate superscripts like 30 m² and 2 m³ stay in TTS speech while footnote refs are skipped."""
+        from bs4 import BeautifulSoup
+
+        html = (
+            '<p>The room is 30 m<sup>2</sup> and holds 2 m<sup>3</sup> of air'
+            '<sup><a href="#fn1">1</a></sup> and 10<sup>6</sup> particles'
+            '<sup class="fn-ref">2</sup>.</p>'
+        )
+        soup = BeautifulSoup(html, "html.parser")
+        ch = parser._wrap_soup_to_chapter(0, "Units", soup, include_header=False)
+        spoken = " ".join(s.text for s in ch.sentences)
+        self.assertIn("30 m 2", spoken)
+        self.assertIn("2 m 3", spoken)
+        self.assertIn("10 6", spoken)
+        self.assertNotIn("air 1", spoken)
+        self.assertNotIn("particles 2", spoken)
 
 
 if __name__ == "__main__":

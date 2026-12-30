@@ -378,13 +378,13 @@ def is_running_margin_row(
     if learned_band is not None:
         band_separated = gap_to_body >= body_sz * 0.70 or has_margin_num or PAGE_NUM_ONLY_RE.match(plain) or PIPE_RUNNING_MARGIN_RE.match(plain)
         if learned_band.top_cutoff_frac > 0.0 and y_mid <= learned_band.top_cutoff_frac * ph:
-            if (above_top_rule or band_separated) and max_sz <= body_sz * 1.25 and not (len(plain) >= 55 and plain.rstrip().endswith(".")):
+            if (above_top_rule or (top_rule_y is None and band_separated)) and max_sz <= body_sz * 1.25 and not (len(plain) >= 55 and plain.rstrip().endswith(".")):
                 return True
         if learned_band.bottom_cutoff_frac < 1.0 and y_mid >= learned_band.bottom_cutoff_frac * ph:
-            if (below_bot_rule or band_separated) and max_sz <= body_sz * 1.25 and not (len(plain) >= 55 and plain.rstrip().endswith(".")):
+            if (below_bot_rule or (bot_rule_y is None and band_separated)) and max_sz <= body_sz * 1.25 and not (len(plain) >= 55 and plain.rstrip().endswith(".")):
                 return True
-    in_top = above_top_rule or y_mid < ph * (0.145 if is_first else 0.105)
-    in_bot = below_bot_rule or y_mid > ph * (0.82 if is_last else 0.88)
+    in_top = above_top_rule or (top_rule_y is None and y_mid < ph * (0.145 if is_first else 0.105))
+    in_bot = below_bot_rule or (bot_rule_y is None and y_mid > ph * (0.82 if is_last else 0.88))
     if not (in_top or in_bot):
         return False
     if PAGE_NUM_ONLY_RE.match(plain) or PIPE_RUNNING_MARGIN_RE.match(plain):
@@ -398,7 +398,13 @@ def is_running_margin_row(
         or (all_italic and len(plain) <= 55)
     )
     max_hdr_sz = body_sz * (1.25 if has_margin_num else 1.05)
-    return gap_to_body >= body_sz * 0.85 and len(plain) <= 85 and max_sz <= max_hdr_sz and looks_like_running
+    return (
+        gap_to_body >= body_sz * 0.85
+        and len(plain) <= 85
+        and max_sz <= max_hdr_sz
+        and looks_like_running
+        and not (len(plain) >= 30 and plain.rstrip().endswith("."))
+    )
 
 
 def classify_conventions_label(text: str) -> str | None:
