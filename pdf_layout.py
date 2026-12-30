@@ -199,19 +199,29 @@ def purge_page_media(book: Book, page_idx: int, keep_ids: set[str] | None = None
 
 
 def join_prose_lines(prev_md: str, next_md: str) -> str:
-    """Join two wrapped prose lines into one paragraph, de-hyphenating and stitching wrapped URLs safely."""
-    prev_clean = prev_md.replace("\u00ad", "")
-    next_clean = next_md.replace("\u00ad", "")
-    if _URL_WRAP_ITALIC_RE.search(prev_clean) and next_clean.startswith("*"):
-        return prev_clean[:-1] + next_clean[1:]
-    if _URL_WRAP_PLAIN_RE.search(prev_clean):
-        return prev_clean + next_clean
-    m = _TRAILING_HYPHEN_RE.search(prev_clean)
-    if m and next_clean and next_clean[0].islower():
-        if m.group(1).lower() in _KEEP_HYPHEN_PREFIXES:
-            return prev_clean + next_clean
-        return prev_clean[:-1] + next_clean
-    return f"{prev_clean} {next_clean}"
+    """Join two wrapped prose lines into one paragraph, inspecting only the trailing token (O(1) regex scan)."""
+    next_clean = next_md.replace("\u00ad", "") if "\u00ad" in next_md else next_md
+    if not prev_md:
+        return next_clean
+    sp_idx = prev_md.rfind(" ")
+    tail_raw = prev_md[sp_idx + 1 :] if sp_idx >= 0 else prev_md
+    if "\u00ad" in tail_raw:
+        tail = tail_raw.replace("\u00ad", "")
+        prev_prefix = (prev_md[: sp_idx + 1] if sp_idx >= 0 else "") + tail
+    else:
+        tail = tail_raw
+        prev_prefix = prev_md
+    if tail.endswith("*") and next_clean.startswith("*") and _URL_WRAP_ITALIC_RE.search(tail):
+        return prev_prefix[:-1] + next_clean[1:]
+    if "://" in tail and _URL_WRAP_PLAIN_RE.search(tail):
+        return prev_prefix + next_clean
+    if tail.endswith("-") and next_clean and next_clean[0].islower():
+        m = _TRAILING_HYPHEN_RE.search(tail)
+        if m:
+            if m.group(1).lower() in _KEEP_HYPHEN_PREFIXES:
+                return prev_prefix + next_clean
+            return prev_prefix[:-1] + next_clean
+    return f"{prev_prefix} {next_clean}"
 
 
 def _strip_span_prefix(

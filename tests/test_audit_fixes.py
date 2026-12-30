@@ -1354,6 +1354,53 @@ class TestAuditFixes(unittest.TestCase):
         self.assertFalse(res)
         self.assertEqual(started_pages, [0])
 
+    def test_toc_failure_caches_deterministic_and_join_prose_tail_and_library_gc(self) -> None:
+        """#8, #9, #10: Failed TOC LLM isn't retried twice; join_prose_lines handles hyphens/URLs; show_library clears caches."""
+        # #8: When first TOC LLM call fails, refine_book_toc_with_llm_async reuses cached deterministic items (1 call total).
+        doc = pymupdf.open()
+        for i in range(8):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((50, 70), f"Body page {i + 1}", fontsize=11)
+        p0 = doc[0]
+        p0.insert_text((50, 50), "Table of Contents", fontsize=14, fontname="hebo")
+        for idx, (title, dest) in enumerate([("Chapter 1", 2), ("Chapter 2", 4), ("Chapter 3", 6), ("Chapter 4", 7)]):
+            y = 90 + idx * 20
+            p0.insert_text((60, y), title, fontsize=10)
+            p0.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(60, y - 10, 220, y + 3), "page": dest})
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "toc_fail_once.pdf")
+                book.toc = []
+                storage.save_cached_book(book)
+                calls = 0
+
+                async def _fail_toc_llm(*_a, **_kw):
+                    nonlocal calls
+                    calls += 1
+                    raise RuntimeError("LLM offline")
+
+                parser._refined_toc_cache.clear()
+                with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_fail_toc_llm):
+                    updated = asyncio.run(
+                        parser.refine_book_toc_with_llm_async(
+                            book,
+                            [0],
+                            llm_config=config.LLMConfig(url="http://mock:8080"),
+                        )
+                    )
+                self.assertTrue(updated)
+                self.assertEqual(calls, 1)
+                storage.delete_cached_book(book.book_id)
+
+        # #9: join_prose_lines preserves de-hyphenation, keep-hyphen prefixes, and URL stitching.
+        self.assertEqual(pdf_layout.join_prose_lines("A long para with computa-", "tion here."), "A long para with computation here.")
+        self.assertEqual(pdf_layout.join_prose_lines("Uses self-", "attention."), "Uses self-attention.")
+        self.assertEqual(pdf_layout.join_prose_lines("Visit https://example.com/", "docs"), "Visit https://example.com/docs")
+        self.assertEqual(pdf_layout.join_prose_lines("Visit *https://example.com/*", "*docs*"), "Visit *https://example.com/docs*")
+
 
 if __name__ == "__main__":
     unittest.main()

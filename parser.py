@@ -1080,7 +1080,10 @@ async def _parse_pdf_page_impl(
                             )
                             parse_kind = "llm-toc"
                             parse_source = f"llm-toc:{model_tag}" if model_tag else "llm-toc"
+                        else:
+                            _cache_refined_toc(book.book_id, page_idx, cfg, plan.toc_heading, plan.toc_items)
                     except Exception as exc:
+                        _cache_refined_toc(book.book_id, page_idx, cfg, plan.toc_heading, plan.toc_items)
                         logger.info("TOC text LLM refinement unavailable on page %d; using deterministic TOC (%s)", page_idx + 1, exc)
             else:
                 parse_source = "index"

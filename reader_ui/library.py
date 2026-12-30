@@ -251,7 +251,12 @@ class LibraryMixin:
         self.nav_forward.clear()
         clear_session_book(self.client.id)
         self.book_annotations = {"bookmarks": [], "highlights": []}
+        self._annotations_base_snap = None
+        self._annotations_base_book_id = None
         self._bookmarked_chapters: set[int] = set()
+        if hasattr(self, "invalidate_search_cache"):
+            self.invalidate_search_cache()
+        self._search_cache_scope = None
         self.js(
             "window.minReader.clearCanvas();"
             "window.minReader.setProgress(0);"
