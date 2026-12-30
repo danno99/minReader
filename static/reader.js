@@ -155,7 +155,7 @@
   }
 
   function findViewportAnchor() {
-    const idx = findFirstSectionAtY(80);
+    const idx = findFirstSectionAtY(12);
     return idx >= 0 ? state.sections[idx] : null;
   }
 
@@ -635,7 +635,9 @@
         state.inflightHydrate.has(chapterIdx) ||
         Math.abs(chapterIdx - center) <= HYDRATE_AHEAD + 2
       ) {
-        fetchAndHydrate([chapterIdx], null, true);
+        // When the current target/active page finishes parsing, pin it as the scroll anchor so
+        // expanding its placeholder height never scrolls it off-screen above the next page.
+        fetchAndHydrate([chapterIdx], null, true, chapterIdx === center ? chapterIdx : undefined);
       }
     },
 

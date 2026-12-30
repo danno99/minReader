@@ -704,19 +704,19 @@ class TestAuditFixes(unittest.TestCase):
         self.assertIn(3, found["glossary"])
         self.assertIn(4, found["index"])
 
-        # Verify queue pops current page (1) first, then structured pages (0, 3, 4), then remaining body page (2).
+        # Verify queue pops current page (1) + immediate viewport (+1..+2), then structured pages (0, 4), then far body page (5).
         from reader_ui.parse_queue import ParseQueueMixin
 
         class _DummyQueue(ParseQueueMixin):
             def __init__(self) -> None:
                 self.state = type("S", (), {"chapter_idx": 1})()
-                self.pending_pages = {0, 1, 2, 3, 4}
+                self.pending_pages = {0, 1, 2, 3, 4, 5}
                 self.page_waiters: dict = {}
                 self.priority_structured_pages = {0, 3, 4}
 
         q = _DummyQueue()
-        pop_order = [q._pop_next_pending() for _ in range(5)]
-        self.assertEqual(pop_order, [1, 0, 3, 4, 2])
+        pop_order = [q._pop_next_pending() for _ in range(6)]
+        self.assertEqual(pop_order, [1, 2, 3, 0, 4, 5])
 
     def test_multipage_hyperlinked_toc_detects_all_pages_and_unwraps_root_in_sidebar(self) -> None:
         """Multi-page hyperlinked TOCs detect continuation pages (pp. 2-3) as 'toc' and unwrap root book title."""
@@ -2132,6 +2132,25 @@ class TestAuditFixes(unittest.TestCase):
                 md = pdf_layout.assemble_regions_markdown(plan.regions)
                 self.assertIn("### Checking Whether Python 3 Is Installed\n\nOpen a terminal window", md)
                 storage.delete_cached_book(book.book_id)
+
+    def test_visible_viewport_pages_prioritized_ahead_of_structured_pages(self) -> None:
+        """Current page and next 2 visible pages parse ahead of background TOC/Index priority pages."""
+        class _DummyQueue(ParseQueueMixin):
+            def __init__(self) -> None:
+                self.state = config.ReaderState(chapter_idx=45)
+                self.page_waiters = {}
+                self.priority_structured_pages = {10, 11, 12, 500}
+
+        q = _DummyQueue()
+        k_cur = q._queue_priority_key(45)
+        k_next1 = q._queue_priority_key(46)
+        k_next2 = q._queue_priority_key(47)
+        k_toc = q._queue_priority_key(10)
+        k_far = q._queue_priority_key(48)
+        self.assertLess(k_cur, k_next1)
+        self.assertLess(k_next1, k_next2)
+        self.assertLess(k_next2, k_toc)
+        self.assertLess(k_toc, k_far)
 
 
 if __name__ == "__main__":
