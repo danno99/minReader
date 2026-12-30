@@ -27,21 +27,21 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** power
 ## Features
 
 - **60fps Read-Along & Seeking:** Highlights each word in sync with Pocket TTS audio (`requestAnimationFrame` runs only while playing for 0% idle CPU). Click any word to jump playback, or step word-by-word and sentence-by-sentence with keyboard shortcuts.
-- **Print-Grade Reflowable Formatting & Cross-Page Stitching:** Converts PDF pages into rich Markdown (headings, **bold**/*italic*, structural syntax-highlighted code blocks across 26 languages with filename/listing header bars & styled terminal prompts, KaTeX LaTeX math, striped tables with grouped headers, Note/Tip/Warning/Exercise & titled sidebar callout cards, footnotes, and strikethrough) with optional live translation, and preserves full rich HTML formatting in EPUBs. In continuous scroll mode, code blocks, callouts, and mid-sentence prose split across PDF page breaks stitch seamlessly (preserving indentation and copying the full multi-page block in one click). Each page header displays a subtle **parse-source badge** (`Direct Text`, `Hybrid · <model>`, `Vision · <model>`, `Direct TOC`, `Direct Index`), and blank PDF pages are skipped locally with zero API calls.
-- **Deterministic TOC & 2-Column Index Framework:** Automatically detects PDF Table of Contents and Back-of-Book Index pages, extracts clean hierarchy, wrapped titles, dot-leader rows, alphabetical letter headers, and 2-column reading order directly from PDF geometry (~2 ms, **0 LLM calls** on digital PDFs) with dedicated structured LLM fallbacks for scanned or translated books. Resolves printed page numbers (via PDF links, `/PageLabels`, margin probing, and outlines) so **clicking any TOC row or Index page number jumps directly to that page**.
+- **Print-Grade Reflowable Formatting & Cross-Page Stitching:** Converts PDF pages into rich Markdown (headings, **bold**/*italic*, structural syntax-highlighted code blocks across 26 languages with filename/listing header bars & styled terminal prompts, KaTeX LaTeX math, striped tables with grouped headers, Note/Tip/Warning/Exercise & titled sidebar callout cards, footnotes, and strikethrough) with optional live translation, and preserves full rich HTML formatting in EPUBs. In continuous scroll mode, code blocks, callouts, and mid-sentence prose split across PDF page breaks stitch seamlessly (preserving indentation and copying the full multi-page block in one click). Each page header displays a subtle **parse-source badge** (`Direct Text`, `Hybrid · <model>`, `Vision · <model>`, `LLM TOC`, `LLM Index`, `LLM Glossary`, `Direct TOC`, `Direct Index`, `Glossary`), and blank PDF pages are skipped locally with zero API calls.
+- **Structured TOC, 2-Column Index & Glossary Framework (Priority-Parsed):** Automatically discovers a PDF's Table of Contents, Glossary, and Back-of-Book Index pages on book open and prioritizes parsing them ahead of body pages. Extracts clean text, dot-leader rows, 2-column reading order, and exact clickable PDF links (`LINK_GOTO`, `LINK_NAMED`, `/PageLabels`, outlines) deterministically from PDF geometry, then optionally runs a fast **text-only LLM refinement pass** to infer multi-level hierarchy, merge wrapped index lines, and format 1-/2-column glossaries while keeping every clickable link 100% lossless (with automatic fallback to deterministic output if no LLM is configured). **Clicking any TOC row or Index page number jumps directly to that page.**
 - **Code-, Table- & Math-Aware Narration:** Fenced code blocks, standalone code lines, tables, and LaTeX math are rendered cleanly on screen while being **automatically skipped by TTS**, so technical books read naturally without narrating raw syntax or grid cells.
 - **3-Tier Figure Extraction, Lightbox Zoom & Captions:** Extracts embedded raster images, composite vector diagrams/charts, and QR codes (with automatic white quiet zones) using caption-anchored bands (Tier 1), prose-bounded slot union (Tier 2), and VLM `FIGURE_BOX` native cropping (Tier 3), while filtering out code cards, callout boxes, full-page backgrounds, and recurring margin icons. Includes styled `<figcaption>` captions and click-to-zoom lightbox viewing.
 - **Side-by-Side Original PDF Preview:** Press `O` (or click the header PDF icon) to toggle the original PDF page right beside the converted text—never leaves your spot or opens a new tab, auto-syncs as you turn pages or scroll, supports **drag-to-resize** on its left edge (persisted automatically), and uses an in-memory LRU render cache.
 - **Unified Sidebar Table of Contents, Notes & Resizable Sidebar:** Automatically builds a clean 2-level sidebar TOC (and synced `CHAPTER · PAGE` dividers) by normalizing PDF outlines (unwrapping single-root books, merging split chapter numbers, dropping duplicate subtitles, and flattening 1-child accordions) and automatically falling back to printed Table of Contents pages when a PDF's outline is missing or noisy. Includes live muted/crisp parsed status, per-chapter progress counts, auto-scroll tracking, a one-click **✦ Recap** chapter summary button, a **Notes** tab for saved bookmarks and highlights (with inline personal comments and **Markdown export**), and a drag-to-resize sidebar edge (persisted automatically).
 - **PDF Document Intelligence, Book Profiles & Region-Level Hybrid Parsing:** Builds and persists a per-book **`BookProfile`** (`profile.json`) that learns even/odd running header & footer bands, body typography, dominant code languages, and recurring margin admonition icons (from the book's *Conventions* page + cross-book scan, with optional 1-shot Vision verification and a **Settings → PDF Book Profile** inspector to override any icon as `Note` / `Tip` / `Warning` / `Ignore` or **Rebuild**). Pages route automatically to the fastest accurate engine:
-  - **`Direct Text` (0 LLM calls, ~10 ms):** Deterministic region rendering for clean digital pages—including pages with figures, margin-icon callouts, and structurally classified code blocks in exact reading order (uses a fast text-only LLM pass when translating).
-  - **`Hybrid` (table-only Vision):** Detects table bounding boxes and sends **only** tight cropped table images to Vision while keeping surrounding prose, code blocks, and callouts 100% deterministic.
+  - **`Direct Text` (0 LLM calls, ~10 ms):** Deterministic region rendering for clean digital pages—including pages with figures, clean bordered/unruled tables, borderless 2-column credits blocks, vector bullet lists, margin-icon callouts, and structurally classified code blocks in exact reading order (uses a fast text-only LLM pass when translating).
+  - **`Hybrid` (table-only Vision):** When a table contains math symbols or complex merged layouts, sends **only** tight cropped table images to Vision while keeping surrounding prose, code blocks, and callouts 100% deterministic.
   - **`Vision` (full-page Vision):** Used only when needed (scans, math-heavy layouts, multi-column prose, custom shaded callout cards, side-by-side figure grids, or forced via the header **↻ Re-parse** button).
-  Pages parse via an `O(log n)` parallel priority queue (`MINREADER_LLM_PARALLEL`, default `2`) centered on your current reading position, with a compact header queue pill (`● 25/226`), **Pause / Resume**, automatic urgent preemption, and an optional **Background-parse full book** toggle.
+  Pages parse via an `O(log n)` parallel priority queue (`MINREADER_LLM_PARALLEL`, default `2`, enforced via a global LLM semaphore and cross-tab parse deduplication) that prioritizes your current page, then discovered TOC/Glossary/Index pages, then surrounding pages—with a compact header queue pill (`● 25/226`), **Pause / Resume**, automatic urgent preemption, and an optional **Background-parse full book** toggle.
 - **Local Dictionary, "Explain This", Chapter Recap & Follow-Up Q&A:** Double-click any word, `Alt + Click`, or drag-select any phrase or code snippet (`Highlight | Copy | ✦ Explain`) for an instant context-aware definition or explanation, or click **✦ Recap** in the sidebar to summarize the current chapter into 4–6 key bullets—then ask follow-up questions directly inside the card.
 - **Highlights, Personal Notes, Bookmarks, Copy Buttons & Book Export:** Highlight passages in 4 colors (`amber`, `green`, `blue`, `pink`), press `B` to bookmark pages, attach inline personal notes to any bookmark or highlight, export reading notes to `.md`, export any parsed book to clean **Markdown (`.md`)** or reflowable **EPUB 3 (`.epub`)** from the Settings menu, and copy any code block (including cross-page continuations), terminal command, callout box, or explanation in one click.
 - **In-Book Search & Jump History:** Press `/` or `Ctrl+K` to search across all parsed pages/chapters with highlighted snippets and jump straight to any match. Non-adjacent jumps (TOC/Index clicks, sidebar jumps, search hits, bookmarks, page jumps) are tracked in a **Back / Forward jump history** (`Alt + ←` / `Alt + →`, plus pinned header arrows).
-- **Built-In + Zero-Shot Cloned Voices:** Ships with Pocket TTS's 8 built-in voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) plus instant voice cloning from any `.wav` / `.mp3` / `.flac` / `.ogg` / `.safetensors` prompt in `~/.cache/minreader/voices/`.
+- **Built-In + Zero-Shot Cloned Voices (Lazy-Loaded & Pre-Warmed):** Ships with Pocket TTS's 8 built-in voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) plus instant voice cloning from any `.wav` / `.mp3` / `.flac` / `.ogg` / `.safetensors` prompt in `~/.cache/minreader/voices/`. Pocket TTS and PyTorch are lazy-loaded to keep app startup fast and lightweight, then warmed up in the background as soon as you open a book so playback starts quickly.
 - **Calm Reading UI & Bookshelf Library:** Opens on a visual **Library** landing page with automatic **Page-1 PDF / EPUB cover thumbnails**, instant **search, status filtering (`All | Reading | Finished`), and sorting (`Recent | Title | Progress`)**, local **resume-where-you-left-off** tracking, and one-click cache removal. Includes a 2px reading-progress hairline, a **collapsible bottom TTS & page-jump bar** (collapses in place to a compact corner pill with live `p. N / Total`, press `P` to jump from anywhere), unified **`Aa` Appearance** popover (**Typography** + **20 color schemes**), **Continuous Scroll** or **Page** view (with full-height left/right tap zones), fluid **2-Page Spread**, and a keyboard shortcuts cheat sheet (`?`).
 - **Optional Hardcover.app Sync:** Auto-link books on open, auto-resume to your saved Hardcover page, and sync reading progress on pause, page/chapter advance, or manual **Sync Now** (zero API calls while scrolling).
 
@@ -51,7 +51,7 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** power
 
 ### Requirements
 
-- **Python 3.10–3.13** *(3.12 recommended)*
+- **Python 3.11–3.14** *(3.14 recommended)*
 - **[`uv`](https://docs.astral.sh/uv/)** (recommended) or `pip`
 - **Optional (for PDFs & "Explain This"):** Any OpenAI-compatible multimodal LLM endpoint (vision + chat)
 
@@ -62,7 +62,7 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** power
 git clone https://github.com/danno99/minReader.git
 cd minReader
 
-uv venv --python 3.12
+uv venv --python 3.14
 uv pip install -r pyproject.toml --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
 ```
 
@@ -71,7 +71,7 @@ uv pip install -r pyproject.toml --extra-index-url https://download.pytorch.org/
 git clone https://github.com/danno99/minReader.git
 cd minReader
 
-python3.12 -m venv .venv
+python3.14 -m venv .venv
 source .venv/bin/activate
 pip install . --extra-index-url https://download.pytorch.org/whl/cpu
 ```
@@ -233,11 +233,11 @@ All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\m
 ├── pdf_profile.py           # Persisted per-book BookProfile: statistical margins, recurring icons & Vision check
 ├── pdf_layout.py            # Typed PageRegion/PagePlan layout analyzer, 3-tier figure extraction & hybrid tables
 ├── pdf_code.py              # Structural + multi-signal code language classifier (26 languages + book priors)
-├── structured_pages.py      # Deterministic PDF TOC & 2-column Index classifier, geometry extractors & renderers
-├── storage.py               # SHA-256 disk cache, O(1) page deltas with safe compaction, covers & PDF render LRU
-├── llm.py                   # OpenAI-compatible async vision/chat client (pages, tables, conventions, lookups, recap)
+├── structured_pages.py      # PDF TOC, 2-column Index & Glossary classifier, geometry extractors & LLM refinement
+├── storage.py               # SHA-256 disk cache, O(1) page deltas with adaptive compaction, covers & PDF render LRU
+├── llm.py                   # OpenAI-compatible async vision/chat client (pages, tables, TOC/Index/Glossary, lookups)
 ├── exporter.py              # Markdown (.md) and reflowable EPUB 3 (.epub) book & notes exporters
-├── tts.py                   # Kyutai Pocket TTS wrapper, voice-state caching, word timings, in-memory LRU cache
+├── tts.py                   # Lazy-loaded Kyutai Pocket TTS wrapper, background warmup, timings & in-memory LRU cache
 ├── hardcover.py             # Optional async Hardcover.app GraphQL client (linking & progress sync)
 ├── models.py                # Dataclasses & compact external-media JSON serialization
 ├── static/
@@ -245,7 +245,8 @@ All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\m
 │   └── reader.js            # 60fps word highlight sync, virtualized HTTP scroll, cross-page stitching & shortcuts
 ├── docs/                    # README screenshots (excluded from Docker builds)
 ├── tests/
-│   └── test_core.py         # Unit tests for models, PDF framework, caching, exports, LLM helpers, UI & TTS rules
+│   ├── test_core.py         # Core unit tests for models, PDF framework, caching, exports, LLM helpers, UI & TTS
+│   └── test_audit_fixes.py  # Regression tests for performance, concurrency, direct tables, TOC/Index/Glossary & PDF fixes
 ├── .github/workflows/
 │   └── test.yml             # GitHub Actions CI (ruff lint, syntax/unit tests, Docker build check)
 ├── Dockerfile               # Container image using uv layer caching
