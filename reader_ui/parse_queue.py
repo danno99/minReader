@@ -131,6 +131,10 @@ class ParseQueueMixin:
     async def toggle_parse_pause(self) -> None:
         self.parse_paused = not self.parse_paused
         if self.parse_paused:
+            boot_task = getattr(self, "_bootstrap_task", None)
+            if boot_task is not None and not boot_task.done():
+                boot_task.cancel()
+            self._bootstrap_task = None
             await self._preempt_background_pages()
         elif self.state.book.source_format == "pdf" and self.state.background_parse and not self.pending_pages:
             self._enqueue_full_book(self.state.book)

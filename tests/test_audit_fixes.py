@@ -1163,6 +1163,197 @@ class TestAuditFixes(unittest.TestCase):
 
         asyncio.run(_verify_bootstrap_cancel())
 
+    def test_reliability_fixes_annotations_skeleton_persistence_seek_lang_and_pause(self) -> None:
+        """#1-#7: Record-level annotation merge/rebase, Original PDF skeleton, cache-write rollback, seek gen, lang race, TOC pause."""
+        # #1: Tab B adding bm 10 must NOT overwrite Tab A's edited note on bm 5!
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                bid = "b" * 64
+                initial = {"bookmarks": [{"chapter_idx": 5, "label": "P6", "note": "orig"}], "highlights": []}
+                storage.save_annotations(bid, initial)
+                # Tab A edits bm 5's note
+                storage.save_annotations(
+                    bid,
+                    {"bookmarks": [{"chapter_idx": 5, "label": "P6", "note": "tabA edited"}], "highlights": []},
+                    base=initial,
+                )
+                # Tab B (still holding initial base) only adds bm 10 without editing bm 5
+                storage.save_annotations(
+                    bid,
+                    {
+                        "bookmarks": [
+                            {"chapter_idx": 5, "label": "P6", "note": "orig"},
+                            {"chapter_idx": 10, "label": "P11", "note": ""},
+                        ],
+                        "highlights": [],
+                    },
+                    base=initial,
+                )
+                loaded = storage.load_annotations(bid)
+                by_idx = {b["chapter_idx"]: b for b in loaded["bookmarks"]}
+                self.assertEqual(by_idx[5]["note"], "tabA edited")
+                self.assertIn(10, by_idx)
+
+                # #2: Adding then immediately removing a bookmark rebases queued save so bookmark is NOT left behind.
+                async def _test_add_remove_rebase() -> None:
+                    ann = AnnotationsMixin()
+                    ann.in_library = False
+                    ann._last_bookmark_active = None
+                    ann.state = config.ReaderState()
+                    ann.state.book = Book(book_id=bid, title="T", source_format="epub")
+                    ann.book_annotations = {"bookmarks": [], "highlights": []}
+                    ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                    ann._annotations_base_book_id = bid
+                    ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
+                    ann._push_highlights_to_client = lambda: None
+                    ann._refresh_notes_panel = lambda: None
+                    storage.save_annotations(bid, {"bookmarks": [], "highlights": []})
+                    # Add bm 7, let first save start in flight, then immediately remove bm 7
+                    ann.book_annotations["bookmarks"].append({"chapter_idx": 7, "label": "P8", "note": ""})
+                    ann._save_and_refresh_notes(highlights_changed=False)
+                    await asyncio.sleep(0)
+                    ann.book_annotations["bookmarks"].clear()
+                    ann._save_and_refresh_notes(highlights_changed=False)
+                    if ann._annotations_save_task is not None:
+                        await ann._annotations_save_task
+                    final = storage.load_annotations(bid)
+                    self.assertEqual(final["bookmarks"], [])
+
+                asyncio.run(_test_add_remove_rebase())
+
+        # #3: PDF imported in Spanish preserves Original skeleton so reopening in Original or French succeeds.
+        doc = pymupdf.open()
+        pg = doc.new_page(width=595, height=842)
+        pg.insert_text((50, 80), "Hello world body text.", fontsize=11)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                es_book, _ = parser.parse_book_bytes(pdf_bytes, "spanish_import.pdf", target_language="Spanish")
+                orig = storage.load_cached_book_or_default(es_book.book_id, "Original")
+                fr = storage.load_cached_book_or_default(es_book.book_id, "French")
+                self.assertIsNotNone(orig)
+                self.assertIsNotNone(fr)
+                assert orig is not None and fr is not None
+                self.assertEqual(len(orig.chapters), 1)
+                self.assertFalse(orig.chapters[0].is_parsed)
+                self.assertFalse(fr.chapters[0].is_parsed)
+
+                # #4: Failed save_cached_chapter rolls back book.chapters[0] so page stays unparsed and retryable.
+                with mock.patch.object(parser, "save_cached_chapter", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        asyncio.run(
+                            parser.parse_pdf_page_async(orig, 0, llm_config=config.LLMConfig(url=""))
+                        )
+                self.assertFalse(orig.chapters[0].is_parsed)
+                # Retry succeeds and persists
+                ch = asyncio.run(parser.parse_pdf_page_async(orig, 0, llm_config=config.LLMConfig(url="")))
+                self.assertTrue(ch.is_parsed)
+                self.assertTrue(orig.chapters[0].is_parsed)
+                storage.delete_cached_book(es_book.book_id)
+
+        # #5 & #6: seek_to_word on already-loaded sentence increments synth_generation; rapid language switches don't race.
+        from reader_ui.session import ReaderSession
+
+        js_calls: list[str] = []
+
+        class _Sess(ReaderSession):
+            def __init__(self) -> None:
+                self.state = config.ReaderState()
+                self.in_library = False
+                self.book_generation = 1
+                self.state.book = Book(
+                    book_id="c" * 64,
+                    title="T",
+                    source_format="pdf",
+                    chapters=[Chapter(0, "P1", [Sentence(0, "First sentence.", 0, 2)], is_parsed=True)],
+                )
+                self.state.loaded_synth = type(
+                    "S",
+                    (),
+                    {
+                        "book_id": "c" * 64,
+                        "chapter_id": 0,
+                        "sentence_id": 0,
+                        "voice": self.state.voice,
+                        "timings": [type("T", (), {"word_id": 0, "start_sec": 0.0})()],
+                    },
+                )()
+                self.state.synth_generation = 10
+                self.is_synthesizing = True
+                self.play_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
+
+            def js(self, code: str) -> None:
+                js_calls.append(code)
+
+            def _cancel_all_work(self) -> None:
+                pass
+
+            def refresh_chapter_list(self) -> None:
+                pass
+
+            async def render_book_view(self, _idx: int) -> None:
+                pass
+
+        s = _Sess()
+        asyncio.run(s.seek_to_word(0, auto_play=True))
+        self.assertEqual(s.state.synth_generation, 11)
+        self.assertFalse(s.is_synthesizing)
+        self.assertTrue(any("seekWithinCurrent(0.0000, 0, 0, true, 11)" in c for c in js_calls))
+
+        # #6: Out-of-order language change (Spanish slow, French fast) leaves French active, not Spanish.
+        async def _test_lang_race() -> None:
+            gate = asyncio.Event()
+            orig_load = storage.load_cached_book
+
+            def _slow_load(bid: str, lang: str = "Original"):
+                if lang == "Spanish":
+                    # Block briefly so French finishes first
+                    time.sleep(0.08)
+                return None
+
+            with (
+                mock.patch("reader_ui.session.flush_pending_saves", lambda: None),
+                mock.patch("reader_ui.session.load_cached_book", side_effect=_slow_load),
+                mock.patch("reader_ui.session.has_pdf_source", lambda _b: True),
+                mock.patch("reader_ui.session.save_settings", lambda _st: None),
+            ):
+                t_es = asyncio.create_task(s.on_language_change(type("E", (), {"value": "Spanish"})()))
+                await asyncio.sleep(0.01)
+                t_fr = asyncio.create_task(s.on_language_change(type("E", (), {"value": "French"})()))
+                await asyncio.gather(t_es, t_fr)
+            self.assertEqual(s.state.target_language, "French")
+            _ = (gate, orig_load)
+
+        asyncio.run(_test_lang_race())
+
+        # #7: Pausing stops refine_book_toc_with_llm_async before starting subsequent TOC pages.
+        started_pages: list[int] = []
+        paused = False
+
+        async def _fake_parse(_b: Book, p_idx: int) -> None:
+            nonlocal paused
+            started_pages.append(p_idx)
+            paused = True  # User clicks Pause while page 0 is parsing
+
+        toc_book = Book(
+            book_id="d" * 64,
+            title="TOC",
+            source_format="pdf",
+            chapters=[Chapter(i, f"Page {i + 1}", is_parsed=False) for i in range(4)],
+        )
+        res = asyncio.run(
+            parser.refine_book_toc_with_llm_async(
+                toc_book,
+                [0, 1, 2],
+                llm_config=config.LLMConfig(url="http://mock:8080"),
+                should_stop=lambda: paused,
+                parse_page_fn=_fake_parse,
+            )
+        )
+        self.assertFalse(res)
+        self.assertEqual(started_pages, [0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -274,6 +274,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         if self._is_synth_loaded(ch, sent_id):
             start_sec = self._word_start_sec(self.state.loaded_synth, word_id)
             self.state.sentence_idx = sent_id
+            self.state.synth_generation += 1
             self.is_synthesizing = False
             self.state.is_playing = should_play
             self.update_play_button()
@@ -595,13 +596,22 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
 
     async def on_language_change(self, e) -> None:
         new_lang = e.value
+        self._lang_change_gen = getattr(self, "_lang_change_gen", 0) + 1
+        my_lang_gen = self._lang_change_gen
         if not self.in_library and self.state.book.source_format == "pdf":
             book_id = self.state.book.book_id
             my_gen = self.book_generation
             self._cancel_all_work()
             await asyncio.to_thread(flush_pending_saves)
+            if my_lang_gen != self._lang_change_gen:
+                return
             cached = await asyncio.to_thread(load_cached_book, book_id, new_lang)
-            if my_gen != self.book_generation or self.in_library or self.state.book.book_id != book_id:
+            if (
+                my_lang_gen != self._lang_change_gen
+                or my_gen != self.book_generation
+                or self.in_library
+                or self.state.book.book_id != book_id
+            ):
                 return
             if cached is None and not has_pdf_source(self.state.book):
                 ui.notify("Drop the original PDF to translate into another language.", type="info")
@@ -613,6 +623,8 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
                 self.state.book = cached
             else:
                 self.state.book = self.state.book.unparsed_skeleton(pdf_bytes=self.state.book.pdf_bytes)
+            if hasattr(self, "invalidate_search_cache"):
+                self.invalidate_search_cache()
             self.refresh_chapter_list()
             await self.render_book_view(self.state.chapter_idx)
             return

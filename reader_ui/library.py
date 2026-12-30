@@ -332,6 +332,7 @@ class LibraryMixin:
             from_cache,
         )
         self.book_annotations = load_annotations(book.book_id)
+        self._annotations_base_book_id = book.book_id
         self._annotations_base_snap = {
             "bookmarks": [dict(b) for b in self.book_annotations["bookmarks"]],
             "highlights": [dict(h) for h in self.book_annotations["highlights"]],
@@ -396,11 +397,18 @@ class LibraryMixin:
             )
             self._set_priority_structured_pages(book, priority)
             if toc_pages and self.state.llm_config.url and not self.parse_paused:
+                async def _queue_parse_toc(b: Book, p_idx: int) -> None:
+                    if self.parse_paused or self.state.book is not b:
+                        return
+                    await self._parse_page(b, p_idx)
+
                 updated = await refine_book_toc_with_llm_async(
                     book,
                     toc_pages,
                     llm_config=self.state.llm_config,
                     target_language=self.state.target_language,
+                    should_stop=lambda: self.parse_paused or self.state.book is not book,
+                    parse_page_fn=_queue_parse_toc,
                 )
                 if updated and self.state.book is book:
                     self.refresh_chapter_list()

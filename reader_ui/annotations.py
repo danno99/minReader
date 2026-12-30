@@ -389,14 +389,21 @@ class AnnotationsMixin:
                 self._refresh_notes_panel(force=True)
 
     async def _flush_annotations_saves(self) -> None:
-        """Persist queued annotation snapshots sequentially, 3-way merging against concurrent tab edits."""
+        """Persist queued annotation snapshots sequentially, rebasing each save against the latest completed merge."""
         try:
             while True:
                 pending = getattr(self, "_pending_annotations_save", None)
                 if pending is None:
                     break
                 self._pending_annotations_save = None
-                book_id, snap, base_snap, gen = pending
+                book_id, snap, gen = pending
+                # Read the latest completed base snapshot right before saving so rapid add->remove edits
+                # rebase cleanly against the just-completed save instead of using a stale pre-enqueue base.
+                base_snap = (
+                    getattr(self, "_annotations_base_snap", None)
+                    if getattr(self, "_annotations_base_book_id", book_id) == book_id
+                    else None
+                )
                 merged = await asyncio.to_thread(
                     save_annotations,
                     book_id,
@@ -405,10 +412,19 @@ class AnnotationsMixin:
                     expected_generation=gen,
                 )
                 if self.state.book.book_id == book_id:
-                    self._annotations_base_snap = {
+                    merged_copy = {
                         "bookmarks": [dict(b) for b in merged.get("bookmarks", ())],
                         "highlights": [dict(h) for h in merged.get("highlights", ())],
                     }
+                    self._annotations_base_snap = merged_copy
+                    self._annotations_base_book_id = book_id
+                    # If no newer local edit is queued, sync in-memory annotations with the merged disk state.
+                    if getattr(self, "_pending_annotations_save", None) is None:
+                        self.book_annotations = {
+                            "bookmarks": [dict(b) for b in merged_copy["bookmarks"]],
+                            "highlights": [dict(h) for h in merged_copy["highlights"]],
+                        }
+                        self._rebuild_bookmark_index()
         finally:
             self._annotations_save_task = None
 
@@ -420,8 +436,7 @@ class AnnotationsMixin:
                 "bookmarks": [dict(b) for b in self.book_annotations["bookmarks"]],
                 "highlights": [dict(h) for h in self.book_annotations["highlights"]],
             }
-            base_snap = getattr(self, "_annotations_base_snap", None)
-            self._pending_annotations_save = (book_id, snap, base_snap, get_book_generation(book_id))
+            self._pending_annotations_save = (book_id, snap, get_book_generation(book_id))
             task = getattr(self, "_annotations_save_task", None)
             if task is None or task.done():
                 self._annotations_save_task = asyncio.create_task(self._flush_annotations_saves())

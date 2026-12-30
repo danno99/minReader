@@ -12,6 +12,7 @@ import os
 import posixpath
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -873,6 +874,8 @@ async def refine_book_toc_with_llm_async(
     *,
     llm_config: LLMConfig | None = None,
     target_language: str = DEFAULT_LANGUAGE,
+    should_stop: Callable[[], bool] | None = None,
+    parse_page_fn: Callable[[Book, int], Awaitable[object]] | None = None,
 ) -> bool:
     """Parse discovered TOC pages with the text LLM and upgrade a missing/fallback sidebar TOC."""
     if book.source_format != "pdf" or not toc_pages:
@@ -884,19 +887,27 @@ async def refine_book_toc_with_llm_async(
 
     # 1. Parse and cache each discovered TOC page first (populates _refined_toc_cache automatically).
     for p_idx in toc_pages:
-        if get_book_generation(book.book_id) != book_gen:
+        if get_book_generation(book.book_id) != book_gen or (should_stop is not None and should_stop()):
             return False
         if 0 <= p_idx < len(book.chapters) and not book.chapters[p_idx].is_parsed:
             try:
-                await parse_pdf_page_async(
-                    book,
-                    p_idx,
-                    target_language=target_language,
-                    llm_config=cfg,
-                    use_text_layer=True,
-                )
+                if parse_page_fn is not None:
+                    await parse_page_fn(book, p_idx)
+                else:
+                    await parse_pdf_page_async(
+                        book,
+                        p_idx,
+                        target_language=target_language,
+                        llm_config=cfg,
+                        use_text_layer=True,
+                    )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 logger.info("Priority TOC page %d parse skipped: %s", p_idx + 1, exc)
+
+    if should_stop is not None and should_stop():
+        return False
 
     # 2. Rebuild the sidebar TOC when it is missing/sparse or still on fallback Section N (pp. ...) grouping.
     has_fallback_sections = not book.toc or all(
@@ -1228,7 +1239,11 @@ async def _parse_pdf_page_impl(
                 if get_book_generation(book.book_id) != book_gen:
                     return built, []
                 book.chapters[page_idx] = built
-                save_cached_chapter(book, page_idx, target_language, expected_generation=book_gen)
+                try:
+                    save_cached_chapter(book, page_idx, target_language, expected_generation=book_gen)
+                except Exception:
+                    book.chapters[page_idx] = existing
+                    raise
                 return built, book.get_page_media(page_idx)
 
             chapter, page_media = await asyncio.to_thread(_build_and_save)
@@ -1236,13 +1251,17 @@ async def _parse_pdf_page_impl(
             chapter.parse_source = parse_source
             if get_book_generation(book.book_id) == book_gen:
                 book.chapters[page_idx] = chapter
-                await asyncio.to_thread(
-                    save_cached_chapter,
-                    book,
-                    page_idx,
-                    target_language,
-                    expected_generation=book_gen,
-                )
+                try:
+                    await asyncio.to_thread(
+                        save_cached_chapter,
+                        book,
+                        page_idx,
+                        target_language,
+                        expected_generation=book_gen,
+                    )
+                except Exception:
+                    book.chapters[page_idx] = existing
+                    raise
             page_media = book.get_page_media(page_idx)
         logger.info(
             "Parsed %r p.%d/%d (%s, %.2fs)",
@@ -1509,6 +1528,10 @@ def parse_book_bytes(
         if book.chapters:
             atomic_write_bytes(book_source_pdf_path(sha256_hex), data)
             book.pdf_bytes = None
+            if not is_original_language(cache_lang):
+                # Always preserve an unparsed Original skeleton so reopening in Original or another
+                # uncached language via load_cached_book_or_default() always succeeds.
+                save_cached_book(book.unparsed_skeleton(), target_language=DEFAULT_LANGUAGE)
             save_cached_book(book, target_language=cache_lang)
         logger.info("Indexed PDF %r (%d pages, %d TOC items)", book.title, len(book.chapters), len(book.toc))
         return book, False

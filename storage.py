@@ -602,18 +602,20 @@ def save_annotations(
             disk_bms = [dict(b) for b in (disk.get("bookmarks") or [])]
             disk_hls = [dict(h) for h in (disk.get("highlights") or [])]
 
-            base_bm_keys = {_bm_key(b) for b in (base.get("bookmarks") or [])}
+            base_bm_map = {_bm_key(b): dict(b) for b in (base.get("bookmarks") or [])}
             cur_bm_map = {_bm_key(b): b for b in cur_bms}
-            removed_bms = base_bm_keys - set(cur_bm_map.keys())
+            removed_bms = set(base_bm_map.keys()) - set(cur_bm_map.keys())
+            changed_bms = {k: v for k, v in cur_bm_map.items() if k not in base_bm_map or base_bm_map[k] != v}
             merged_bm_map = {_bm_key(b): b for b in disk_bms if _bm_key(b) not in removed_bms}
-            merged_bm_map.update(cur_bm_map)
+            merged_bm_map.update(changed_bms)
             final_bms = list(merged_bm_map.values())
 
-            base_hl_keys = {_hl_key(h) for h in (base.get("highlights") or [])}
+            base_hl_map = {_hl_key(h): dict(h) for h in (base.get("highlights") or [])}
             cur_hl_map = {_hl_key(h): h for h in cur_hls}
-            removed_hls = base_hl_keys - set(cur_hl_map.keys())
+            removed_hls = set(base_hl_map.keys()) - set(cur_hl_map.keys())
+            changed_hls = {k: v for k, v in cur_hl_map.items() if k not in base_hl_map or base_hl_map[k] != v}
             merged_hl_map = {_hl_key(h): h for h in disk_hls if _hl_key(h) not in removed_hls}
-            merged_hl_map.update(cur_hl_map)
+            merged_hl_map.update(changed_hls)
             final_hls = list(merged_hl_map.values())
         else:
             final_bms = cur_bms
