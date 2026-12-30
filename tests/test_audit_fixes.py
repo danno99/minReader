@@ -1684,7 +1684,9 @@ class TestAuditFixes(unittest.TestCase):
         doc = pymupdf.open()
         p = doc.new_page(width=595, height=842)
         p.insert_text((72, 120), 'The model can be improved simply when more data is available."', fontsize=10.5, fontname="helv")
-        p.insert_text((376, 116), "1, 2", fontsize=6.5, fontname="helv")
+        # Two separate superscript spans with a gap between "1," and "2"
+        p.insert_text((376, 116), "1,", fontsize=6.5, fontname="helv")
+        p.insert_text((388, 116), "2", fontsize=6.5, fontname="helv")
         p.insert_text((72, 134), "These are still the best practices for working with foundation models in production today.", fontsize=10.5, fontname="helv")
         p.insert_text((72, 148), "Faster and cheaper models continue to unlock new applications across every domain of work.", fontsize=10.5, fontname="helv")
         p.insert_text((72, 162), "Software engineering and applied machine learning keep evolving rapidly each year.", fontsize=10.5, fontname="helv")

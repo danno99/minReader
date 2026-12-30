@@ -91,7 +91,7 @@ _GARBLED_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8
 _BULLET_PREFIX_RE = re.compile(r"^([•▪▸◦‣●○■□❖➤➢✓✔]\s*|[–—\-*]\s+)(.+)$")
 _ORDERED_PREFIX_RE = re.compile(r"^(?:\((\d+)\)|(\d+)[.)])\s+(.*)$")
 _SUP_FOOTNOTE_RE = re.compile(r"^[\d,\s\-–—†‡*]+$")
-_TRAILING_FN_SUP_RE = re.compile(r'(?:<sup class="fn-ref">[^<]*</sup>\s*)+$')
+_TRAILING_FN_SUP_RE = re.compile(r'(?:\s*<sup class="fn-ref">[^<]*</sup>)+$')
 _FOOTNOTE_ITEM_RE = re.compile(r"^(\d{1,3}|[†‡*])\s+(.+)$")
 _TRAILING_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})[-\u2010\u2011]$")
 _LINE_BREAK_HYPHENS = ("-", "\u2010", "\u2011")
@@ -1983,7 +1983,10 @@ def _extract_page_regions(
                 and not clean_txt[:1].isspace()
                 and not (is_sup and not runs[-1][3])
             ):
-                runs.append((False, False, False, False, " "))
+                if is_sup and runs[-1][3]:
+                    runs[-1] = (*runs[-1][:4], runs[-1][4] + " ")
+                else:
+                    runs.append((False, False, False, False, " "))
             style = (
                 is_mono,
                 False if (is_mono or is_sup) else is_bold,
@@ -1998,6 +2001,7 @@ def _extract_page_regions(
                 has_prior_text = True
             prev_sx1 = sx1
         parts: list[str] = []
+        prev_was_fn_ref = False
         for is_mono, is_bold, is_italic, is_sup, text in runs:
             core = text.strip()
             lead_sp = " " if text and text[0].isspace() else ""
@@ -2010,13 +2014,18 @@ def _extract_page_regions(
                 prev_clean = prev_joined.rstrip("*_`")
                 prev_ch = prev_clean[-1:] if prev_clean else ""
                 prev_tok = prev_clean.split()[-1] if prev_clean else ""
-                is_fn_ref = bool(prev_ch) and (
-                    prev_ch in ".!?,;:”\"’'—–"
-                    or (len(prev_tok) >= 3 and prev_tok.isalpha())
+                is_fn_ref = prev_was_fn_ref or (
+                    bool(prev_ch)
+                    and (
+                        prev_ch in ".!?,;:”\"’'—–"
+                        or (len(prev_tok) >= 3 and prev_tok.isalpha())
+                    )
                 )
                 sup_tag = f'<sup class="fn-ref">{core}</sup>' if is_fn_ref else f"<sup>{core}</sup>"
                 parts.append(f"{sup_tag}{trail_sp}")
+                prev_was_fn_ref = is_fn_ref
                 continue
+            prev_was_fn_ref = False
             if is_mono:
                 core = f"`` {core} ``" if "`" in core else f"`{core}`"
             else:
