@@ -136,10 +136,18 @@ class ParseQueueMixin:
                 boot_task.cancel()
             self._bootstrap_task = None
             await self._preempt_background_pages()
-        elif self.state.book.source_format == "pdf" and self.state.background_parse and not self.pending_pages:
-            self._enqueue_full_book(self.state.book)
         else:
-            self._pump_queue(self.state.book)
+            if (
+                self.state.book.source_format == "pdf"
+                and has_pdf_source(self.state.book)
+                and getattr(self, "_bootstrap_task", None) is None
+                and hasattr(self, "_bootstrap_structured_pages_bg")
+            ):
+                self._bootstrap_task = asyncio.create_task(self._bootstrap_structured_pages_bg(self.state.book))
+            if self.state.book.source_format == "pdf" and self.state.background_parse and not self.pending_pages:
+                self._enqueue_full_book(self.state.book)
+            else:
+                self._pump_queue(self.state.book)
         self._update_header_status(force=True)
 
     def _pump_queue(self, book: Book) -> None:

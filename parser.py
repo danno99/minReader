@@ -59,6 +59,7 @@ from pdf_profile import (
 from storage import (
     atomic_write_bytes,
     book_cache_dir,
+    book_cache_path,
     book_source_pdf_path,
     get_book_generation,
     get_cached_pdf_doc,
@@ -1243,30 +1244,29 @@ async def _parse_pdf_page_impl(
                 built.parse_source = parse_source
                 if get_book_generation(book.book_id) != book_gen:
                     return built, []
+                save_cached_chapter(
+                    book,
+                    page_idx,
+                    target_language,
+                    expected_generation=book_gen,
+                    chapter=built,
+                )
                 book.chapters[page_idx] = built
-                try:
-                    save_cached_chapter(book, page_idx, target_language, expected_generation=book_gen)
-                except Exception:
-                    book.chapters[page_idx] = existing
-                    raise
                 return built, book.get_page_media(page_idx)
 
             chapter, page_media = await asyncio.to_thread(_build_and_save)
         else:
             chapter.parse_source = parse_source
             if get_book_generation(book.book_id) == book_gen:
+                await asyncio.to_thread(
+                    save_cached_chapter,
+                    book,
+                    page_idx,
+                    target_language,
+                    expected_generation=book_gen,
+                    chapter=chapter,
+                )
                 book.chapters[page_idx] = chapter
-                try:
-                    await asyncio.to_thread(
-                        save_cached_chapter,
-                        book,
-                        page_idx,
-                        target_language,
-                        expected_generation=book_gen,
-                    )
-                except Exception:
-                    book.chapters[page_idx] = existing
-                    raise
             page_media = book.get_page_media(page_idx)
         logger.info(
             "Parsed %r p.%d/%d (%s, %.2fs)",
@@ -1533,9 +1533,9 @@ def parse_book_bytes(
         if book.chapters:
             atomic_write_bytes(book_source_pdf_path(sha256_hex), data)
             book.pdf_bytes = None
-            if not is_original_language(cache_lang):
-                # Always preserve an unparsed Original skeleton so reopening in Original or another
-                # uncached language via load_cached_book_or_default() always succeeds.
+            if not is_original_language(cache_lang) and not book_cache_path(sha256_hex, DEFAULT_LANGUAGE).exists():
+                # Preserve an unparsed Original skeleton only when one doesn't already exist so we never
+                # wipe previously parsed Original pages when reimporting in another language.
                 save_cached_book(book.unparsed_skeleton(), target_language=DEFAULT_LANGUAGE)
             save_cached_book(book, target_language=cache_lang)
         logger.info("Indexed PDF %r (%d pages, %d TOC items)", book.title, len(book.chapters), len(book.toc))

@@ -15,7 +15,7 @@ from nicegui import ui
 from config import chapter_divider_label, safe_filename_slug
 from exporter import export_annotations_markdown
 from models import Book
-from storage import get_book_generation, save_annotations
+from storage import _bm_key, _hl_key, apply_annotation_deltas, get_book_generation
 
 _HL_COLORS = ("amber", "green", "blue", "pink")
 
@@ -389,42 +389,35 @@ class AnnotationsMixin:
                 self._refresh_notes_panel(force=True)
 
     async def _flush_annotations_saves(self) -> None:
-        """Persist queued annotation snapshots sequentially, rebasing each save against the latest completed merge."""
+        """Apply accumulated local bookmark/highlight deltas sequentially without ever losing concurrent tab edits."""
         try:
             while True:
                 pending = getattr(self, "_pending_annotations_save", None)
                 if pending is None:
                     break
                 self._pending_annotations_save = None
-                book_id, snap, gen = pending
-                # Read the latest completed base snapshot right before saving so rapid add->remove edits
-                # rebase cleanly against the just-completed save instead of using a stale pre-enqueue base.
-                base_snap = (
-                    getattr(self, "_annotations_base_snap", None)
-                    if getattr(self, "_annotations_base_book_id", book_id) == book_id
-                    else None
-                )
+                book_id, up_bms, del_bms, up_hls, del_hls, gen = pending
                 merged = await asyncio.to_thread(
-                    save_annotations,
+                    apply_annotation_deltas,
                     book_id,
-                    snap,
-                    base=base_snap,
+                    upsert_bookmarks=up_bms,
+                    delete_bookmarks=del_bms,
+                    upsert_highlights=up_hls,
+                    delete_highlights=del_hls,
                     expected_generation=gen,
                 )
-                if self.state.book.book_id == book_id:
+                if self.state.book.book_id == book_id and getattr(self, "_pending_annotations_save", None) is None:
                     merged_copy = {
                         "bookmarks": [dict(b) for b in merged.get("bookmarks", ())],
                         "highlights": [dict(h) for h in merged.get("highlights", ())],
                     }
-                    self._annotations_base_snap = merged_copy
+                    self.book_annotations = merged_copy
+                    self._annotations_base_snap = {
+                        "bookmarks": [dict(b) for b in merged_copy["bookmarks"]],
+                        "highlights": [dict(h) for h in merged_copy["highlights"]],
+                    }
                     self._annotations_base_book_id = book_id
-                    # If no newer local edit is queued, sync in-memory annotations with the merged disk state.
-                    if getattr(self, "_pending_annotations_save", None) is None:
-                        self.book_annotations = {
-                            "bookmarks": [dict(b) for b in merged_copy["bookmarks"]],
-                            "highlights": [dict(h) for h in merged_copy["highlights"]],
-                        }
-                        self._rebuild_bookmark_index()
+                    self._rebuild_bookmark_index()
         finally:
             self._annotations_save_task = None
 
@@ -432,11 +425,50 @@ class AnnotationsMixin:
         self._rebuild_bookmark_index()
         book_id = self.state.book.book_id
         if book_id:
-            snap = {
-                "bookmarks": [dict(b) for b in self.book_annotations["bookmarks"]],
-                "highlights": [dict(h) for h in self.book_annotations["highlights"]],
-            }
-            self._pending_annotations_save = (book_id, snap, get_book_generation(book_id))
+            cur_bms = [dict(b) for b in self.book_annotations["bookmarks"]]
+            cur_hls = [dict(h) for h in self.book_annotations["highlights"]]
+            prev = (
+                getattr(self, "_annotations_base_snap", None)
+                if getattr(self, "_annotations_base_book_id", book_id) == book_id
+                else None
+            )
+            if prev is None:
+                prev = {"bookmarks": [], "highlights": []}
+
+            prev_bm_map = {_bm_key(b): dict(b) for b in prev.get("bookmarks", ())}
+            cur_bm_map = {_bm_key(b): b for b in cur_bms}
+            step_del_bms = set(prev_bm_map.keys()) - set(cur_bm_map.keys())
+            step_up_bms = {k: v for k, v in cur_bm_map.items() if k not in prev_bm_map or prev_bm_map[k] != v}
+
+            prev_hl_map = {_hl_key(h): dict(h) for h in prev.get("highlights", ())}
+            cur_hl_map = {_hl_key(h): h for h in cur_hls}
+            step_del_hls = set(prev_hl_map.keys()) - set(cur_hl_map.keys())
+            step_up_hls = {k: v for k, v in cur_hl_map.items() if k not in prev_hl_map or prev_hl_map[k] != v}
+
+            # Advance local baseline immediately so subsequent edits diff strictly against this tab's own state.
+            self._annotations_base_snap = {"bookmarks": cur_bms, "highlights": cur_hls}
+            self._annotations_base_book_id = book_id
+
+            pending = getattr(self, "_pending_annotations_save", None)
+            if pending is not None and pending[0] == book_id:
+                _, up_bms, del_bms, up_hls, del_hls, _ = pending
+            else:
+                up_bms, del_bms, up_hls, del_hls = {}, set(), {}, set()
+
+            for k in step_del_bms:
+                up_bms.pop(k, None)
+                del_bms.add(k)
+            for k, v in step_up_bms.items():
+                del_bms.discard(k)
+                up_bms[k] = v
+            for k in step_del_hls:
+                up_hls.pop(k, None)
+                del_hls.add(k)
+            for k, v in step_up_hls.items():
+                del_hls.discard(k)
+                up_hls[k] = v
+
+            self._pending_annotations_save = (book_id, up_bms, del_bms, up_hls, del_hls, get_book_generation(book_id))
             task = getattr(self, "_annotations_save_task", None)
             if task is None or task.done():
                 self._annotations_save_task = asyncio.create_task(self._flush_annotations_saves())

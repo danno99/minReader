@@ -102,7 +102,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self._bookmarked_chapters: set[int] = set()
         self._last_bookmark_active: bool | None = None
         self._notes_panel_dirty = False
-        self._pending_annotations_save: tuple[str, dict, int] | None = None
+        self._pending_annotations_save: tuple[str, dict[int, dict], set[int], dict[str, dict], set[str], int] | None = None
         self._annotations_save_task: asyncio.Task | None = None
         self._annotations_base_snap: dict | None = None
         self._annotations_base_book_id: str | None = None

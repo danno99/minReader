@@ -256,14 +256,29 @@ def load_cached_book_or_default(
 ) -> Book | None:
     """Load cached book for target_language; for uncached PDF languages, return a clean unparsed skeleton."""
     book = load_cached_book(sha256_hex, target_language)
-    if book is not None or _lang_slug(target_language) == _lang_slug(DEFAULT_LANGUAGE):
+    if book is not None:
         return book
-    default_book = load_cached_book(sha256_hex, DEFAULT_LANGUAGE)
+    default_book = (
+        None
+        if _lang_slug(target_language) == _lang_slug(DEFAULT_LANGUAGE)
+        else load_cached_book(sha256_hex, DEFAULT_LANGUAGE)
+    )
+    if default_book is None:
+        # Recover older translation-only caches where original.json was not written yet.
+        cache_dir = book_cache_dir(sha256_hex)
+        if cache_dir.is_dir():
+            for cand in sorted(cache_dir.glob("*.json")):
+                if cand.name in ("meta.json", "profile.json", "annotations.json", "hardcover.json"):
+                    continue
+                alt = load_cached_book(sha256_hex, cand.stem)
+                if alt is not None:
+                    default_book = alt
+                    break
     if default_book is None:
         return None
     if default_book.source_format != "pdf" or allow_pdf_fallback:
         return default_book
-    # Never mix original-language parsed PDF pages into a different target_language session.
+    # Never mix parsed PDF pages from another language into a different target_language session.
     return default_book.unparsed_skeleton()
 
 
@@ -413,12 +428,13 @@ def save_cached_chapter(
     target_language: str = DEFAULT_LANGUAGE,
     *,
     expected_generation: int | None = None,
+    chapter=None,
 ) -> Path | None:
     """Persist a single parsed page as a tiny O(1) delta file (~15 KB), compacting adaptively in the background."""
     media_dir = book_media_dir(book.book_id)
     base_path = book_cache_path(book.book_id, target_language=target_language)
     pages_dir = book_pages_dir(book.book_id, target_language=target_language)
-    ch = book.chapters[page_idx]
+    ch = book.chapters[page_idx] if chapter is None else chapter
     dest = pages_dir / f"{page_idx}.json"
     lang_key = (book.book_id, _lang_slug(target_language))
     should_compact = False
@@ -430,17 +446,18 @@ def save_cached_chapter(
         if not base_path.exists():
             atomic_write_json(base_path, book.unparsed_skeleton().to_dict(media_dir=media_dir))
             _delta_counts[lang_key] = 0
-        pset = _ensure_parsed_page_set_unlocked(book, target_language=target_language)
-        if ch.is_parsed:
-            pset.add(page_idx)
-        else:
-            pset.discard(page_idx)
         page_media = {
             mid: item.to_dict(media_dir=media_dir)
             for mid, item in book.get_page_media(page_idx)
         }
         existed = dest.exists()
         atomic_write_json(dest, {"chapter": ch.to_dict(), "media": page_media})
+        # Update parsed-page tracking and delta counts ONLY after the disk write succeeds.
+        pset = _ensure_parsed_page_set_unlocked(book, target_language=target_language)
+        if ch.is_parsed:
+            pset.add(page_idx)
+        else:
+            pset.discard(page_idx)
         if lang_key not in _delta_counts:
             try:
                 _delta_counts[lang_key] = sum(1 for p in pages_dir.iterdir() if p.suffix == ".json")
@@ -627,6 +644,41 @@ def save_annotations(
             final_hls = cur_hls
 
         payload = {"bookmarks": final_bms, "highlights": final_hls}
+        atomic_write_json(path, payload)
+        return payload
+
+
+def apply_annotation_deltas(
+    sha256_hex: str,
+    *,
+    upsert_bookmarks: dict[int, dict] | None = None,
+    delete_bookmarks: set[int] | None = None,
+    upsert_highlights: dict[str, dict] | None = None,
+    delete_highlights: set[str] | None = None,
+    expected_generation: int | None = None,
+) -> dict:
+    """Apply explicit local bookmark/highlight upserts and deletes onto disk atomically under cache_write_lock."""
+    if not is_safe_book_id(sha256_hex):
+        return {"bookmarks": [], "highlights": []}
+    with cache_write_lock:
+        path = book_annotations_path(sha256_hex)
+        disk = read_json_dict(path) or {"bookmarks": [], "highlights": []}
+        if expected_generation is not None and _book_generations.get(sha256_hex, 0) != expected_generation:
+            return {
+                "bookmarks": [dict(b) for b in (disk.get("bookmarks") or [])],
+                "highlights": [dict(h) for h in (disk.get("highlights") or [])],
+            }
+        del_bms = delete_bookmarks or set()
+        bm_map = {_bm_key(b): dict(b) for b in (disk.get("bookmarks") or []) if _bm_key(b) not in del_bms}
+        for k, v in (upsert_bookmarks or {}).items():
+            bm_map[k] = dict(v)
+
+        del_hls = delete_highlights or set()
+        hl_map = {_hl_key(h): dict(h) for h in (disk.get("highlights") or []) if _hl_key(h) not in del_hls}
+        for k, v in (upsert_highlights or {}).items():
+            hl_map[k] = dict(v)
+
+        payload = {"bookmarks": list(bm_map.values()), "highlights": list(hl_map.values())}
         atomic_write_json(path, payload)
         return payload
 

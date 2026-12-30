@@ -1401,6 +1401,119 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(pdf_layout.join_prose_lines("Visit https://example.com/", "docs"), "Visit https://example.com/docs")
         self.assertEqual(pdf_layout.join_prose_lines("Visit *https://example.com/*", "*docs*"), "Visit *https://example.com/docs*")
 
+    def test_reimport_preserves_original_overlapping_ann_deltas_failed_write_progress_and_resume_bootstrap(self) -> None:
+        """Final 4 reliability regressions: preserve Original on reimport, op-delta annotations, progress count on write fail, resume bootstrap."""
+        doc = pymupdf.open()
+        for i in range(2):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((50, 80), f"Original page {i + 1} content.", fontsize=11)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                # #1a: Reimporting a PDF in Spanish must NOT wipe already-parsed Original pages.
+                orig_book, _ = parser.parse_book_bytes(pdf_bytes, "reimport.pdf", target_language="Original")
+                asyncio.run(parser.parse_pdf_page_async(orig_book, 0, llm_config=config.LLMConfig(url="")))
+                asyncio.run(parser.parse_pdf_page_async(orig_book, 1, llm_config=config.LLMConfig(url="")))
+                _es_book, _ = parser.parse_book_bytes(pdf_bytes, "reimport.pdf", target_language="Spanish")
+                reloaded_orig = storage.load_cached_book(orig_book.book_id, "Original")
+                assert reloaded_orig is not None
+                self.assertEqual(sum(1 for c in reloaded_orig.chapters if c.is_parsed), 2)
+
+                # #1b: Recover older translation-only cache (no original.json) when opening in Original.
+                storage.book_cache_path(orig_book.book_id, "Original").unlink(missing_ok=True)
+                recovered = storage.load_cached_book_or_default(orig_book.book_id, "Original")
+                self.assertIsNotNone(recovered)
+                assert recovered is not None
+                self.assertEqual(len(recovered.chapters), 2)
+                self.assertTrue(all(not c.is_parsed for c in recovered.chapters))
+                storage.delete_cached_book(orig_book.book_id)
+
+                # #2: Overlapping saves across tabs (Tab A adds 1, Tab B adds 2, Tab A adds 3) -> {1, 2, 3}.
+                async def _test_overlapping_tabs() -> None:
+                    bid = "e" * 64
+                    ann = AnnotationsMixin()
+                    ann.in_library = False
+                    ann._last_bookmark_active = None
+                    ann.state = config.ReaderState()
+                    ann.state.book = Book(book_id=bid, title="T", source_format="epub")
+                    ann.book_annotations = {"bookmarks": [], "highlights": []}
+                    ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                    ann._annotations_base_book_id = bid
+                    ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
+                    ann._push_highlights_to_client = lambda: None
+                    ann._refresh_notes_panel = lambda: None
+                    storage.save_annotations(bid, {"bookmarks": [], "highlights": []})
+
+                    # Tab A adds bm 1 (starts saving in flight)
+                    ann.book_annotations["bookmarks"].append({"chapter_idx": 1, "label": "P2", "note": ""})
+                    ann._save_and_refresh_notes(highlights_changed=False)
+                    # Tab B writes bm 2 directly to disk while Tab A's save 1 is in flight
+                    storage.apply_annotation_deltas(bid, upsert_bookmarks={2: {"chapter_idx": 2, "label": "P3", "note": ""}})
+                    # Tab A adds bm 3 before save 1 finishes
+                    ann.book_annotations["bookmarks"].append({"chapter_idx": 3, "label": "P4", "note": ""})
+                    ann._save_and_refresh_notes(highlights_changed=False)
+                    if ann._annotations_save_task is not None:
+                        await ann._annotations_save_task
+                    final = storage.load_annotations(bid)
+                    self.assertEqual({b["chapter_idx"] for b in final["bookmarks"]}, {1, 2, 3})
+
+                asyncio.run(_test_overlapping_tabs())
+
+                # #3: Failed atomic_write_json must NOT inflate _parsed_page_sets or commit book.chapters[0].
+                fail_book, _ = parser.parse_book_bytes(pdf_bytes, "fail_write.pdf", target_language="Original")
+                lang_key = (fail_book.book_id, storage._lang_slug("Original"))
+                storage._parsed_page_sets.pop(lang_key, None)
+                with mock.patch.object(storage, "atomic_write_json", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        asyncio.run(parser.parse_pdf_page_async(fail_book, 0, llm_config=config.LLMConfig(url="")))
+                self.assertFalse(fail_book.chapters[0].is_parsed)
+                self.assertNotIn(0, storage._parsed_page_sets.get(lang_key, set()))
+                storage.delete_cached_book(fail_book.book_id)
+
+        # #4: Pausing cancels _bootstrap_task; resuming restarts _bootstrap_structured_pages_bg.
+        async def _test_pause_resume_bootstrap() -> None:
+            restarted = asyncio.Event()
+
+            class _PQ(ParseQueueMixin):
+                def __init__(self) -> None:
+                    self.parse_paused = False
+                    self.lookup_inflight = 0
+                    self.state = config.ReaderState()
+                    self.state.background_parse = False
+                    self.state.book = Book(
+                        book_id="f" * 64,
+                        title="P",
+                        source_format="pdf",
+                        chapters=[Chapter(0, "Page 1", is_parsed=False)],
+                        pdf_bytes=pdf_bytes,
+                    )
+                    self.pending_pages = set()
+                    self.force_vision_pages = set()
+                    self.active_workers = {}
+                    self.page_waiters = {}
+                    self._bootstrap_task = asyncio.create_task(asyncio.sleep(60))
+
+                async def _bootstrap_structured_pages_bg(self, _book: Book) -> None:
+                    restarted.set()
+
+                def _update_header_status(self, **_kw) -> None:
+                    pass
+
+            pq = _PQ()
+            first_task = pq._bootstrap_task
+            await pq.toggle_parse_pause()  # Pause
+            self.assertTrue(pq.parse_paused)
+            self.assertIsNone(pq._bootstrap_task)
+            with self.assertRaises(asyncio.CancelledError):
+                await first_task
+            await pq.toggle_parse_pause()  # Resume
+            self.assertFalse(pq.parse_paused)
+            await asyncio.wait_for(restarted.wait(), timeout=2.0)
+
+        asyncio.run(_test_pause_resume_bootstrap())
+
 
 if __name__ == "__main__":
     unittest.main()
