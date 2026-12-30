@@ -2261,6 +2261,34 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertNotIn("```", md)
                 storage.delete_cached_book(book.book_id)
 
+    def test_annotated_code_with_vector_arrow_routes_to_vision(self) -> None:
+        """Code blocks with vector pointer arrows to side-margin prose annotations (e.g. Manning) route to Vision."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 110), "The same approach works for the following Bicep template:", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 134), "resource storageAccount 'Microsoft.Storage/storageAccounts@2021-02-01' = {", fontsize=9.0, fontname="cour")
+        p.insert_text((88, 148), "name: 'ThisIsWrong'", fontsize=9.0, fontname="cour")
+        # Vector pointer arrow between code and side-margin annotation
+        p.draw_line((260, 145), (320, 145), color=(0.3, 0.3, 0.3), width=0.8)
+        p.draw_line((320, 145), (320, 175), color=(0.3, 0.3, 0.3), width=0.8)
+        p.insert_text((330, 148), "The name of this", fontsize=9.0, fontname="hebo")
+        p.insert_text((88, 162), "kind: 'StorageV2'", fontsize=9.0, fontname="cour")
+        p.insert_text((330, 162), "storage account", fontsize=9.0, fontname="hebo")
+        p.insert_text((88, 176), "sku: {", fontsize=9.0, fontname="cour")
+        p.insert_text((330, 176), "is invalid.", fontsize=9.0, fontname="hebo")
+        p.insert_text((104, 190), "name: 'Premium_LRS'", fontsize=9.0, fontname="cour")
+        p.insert_text((88, 204), "}", fontsize=9.0, fontname="cour")
+        p.insert_text((72, 218), "}", fontsize=9.0, fontname="cour")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "manning_code_arrow.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "vision-page")
+                storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

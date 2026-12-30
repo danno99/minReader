@@ -1895,7 +1895,7 @@ def _extract_page_regions(
         if len(cols) != 2:
             return None
         a_sp, b_sp = cols[0], cols[1]
-        if all(s[2] for s in a_sp) and all(s[2] for s in b_sp):
+        if all(s[2] for s in a_sp):
             return None
         a_txt = " ".join(s[0].strip() for s in a_sp).strip()
         b_txt = " ".join(s[0].strip() for s in b_sp).strip()
@@ -1904,6 +1904,34 @@ def _extract_page_regions(
         if a_txt.endswith(".") and len(a_txt.split()) >= 5:
             return None
         return (a_sp[0][5], a_txt, b_sp[0][5], b_txt)
+
+    # Detect annotated code listings (e.g. Manning books with vector pointer arrows from side-margin prose into code).
+    if vis_body_draws:
+        for grp in row_groups:
+            all_sp = sorted((sp for ln in grp for sp in ln[4] if sp[0].strip()), key=lambda s: s[5])
+            if len(all_sp) < 2:
+                continue
+            gap_t = max(20.0, body_size * 2.0)
+            split_i = next((i for i in range(1, len(all_sp)) if all_sp[i][5] - all_sp[i - 1][6] >= gap_t), None)
+            if split_i is None:
+                continue
+            left_sp, right_sp = all_sp[:split_i], all_sp[split_i:]
+            if not all(s[2] for s in left_sp) or not any(not s[2] for s in right_sp):
+                continue
+            gap_x0 = max(s[6] for s in left_sp)
+            gap_x1 = min(s[5] for s in right_sp)
+            row_y0 = min(ln[1] for ln in grp)
+            row_y1 = max(ln[3] for ln in grp)
+            if any(
+                dr.x1 >= gap_x0 - 4.0
+                and dr.x0 <= gap_x1 + 4.0
+                and (dr.x0 + dr.x1) * 0.5 >= gap_x0 - 4.0
+                and (dr.x0 + dr.x1) * 0.5 <= gap_x1 + 4.0
+                and dr.y1 >= row_y0 - 4.0
+                and dr.y0 <= row_y1 + 4.0
+                for dr in vis_body_draws
+            ):
+                return _fallback("annotated-code-callout")
 
     kv_group_pairs: dict[int, tuple[str, str]] = {}
     kv_candidates: list[tuple[int, float, float, str, str]] = []
