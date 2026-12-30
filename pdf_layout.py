@@ -87,7 +87,7 @@ _SOFT_MATH_FONT_KEYWORDS = (
 _MATH_OP_RE = re.compile(r"[=<>±×÷∑∫∮√∞≈≠≤≥∂∇∈∉∋∪∩⊂⊃⊆⊇∀∃⇒⇔^_]")
 _MATH_CHAR_RE = re.compile(r"[∑∫∮√∞≈≠≤≥∂∇∈∉∋∪∩⊂⊃⊆⊇∀∃⇒⇔±×÷⋅∙αβγδεζηθικλμνξπρστυφχψωΔΘΛΞΠΣΦΨΩ]")
 _GARBLED_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]")
-_BULLET_PREFIX_RE = re.compile(r"^([•▪▸◦‣●○■□❖➤➢–—\-*✓✔])\s+(.*)$")
+_BULLET_PREFIX_RE = re.compile(r"^([•▪▸◦‣●○■□❖➤➢✓✔]\s*|[–—\-*]\s+)(.+)$")
 _ORDERED_PREFIX_RE = re.compile(r"^(?:\((\d+)\)|(\d+)[.)])\s+(.*)$")
 _TRAILING_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})-$")
 _URL_WRAP_ITALIC_RE = re.compile(r"https?://(?:\S*[/-])?\*$")
