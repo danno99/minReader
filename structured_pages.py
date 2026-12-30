@@ -2036,6 +2036,23 @@ def _build_searchable_sentences(texts: list[str]) -> list[Sentence]:
     return sentences
 
 
+def _build_structured_chapter(
+    chapter_id: int,
+    title: str,
+    group_title: str,
+    parts: list[str],
+    searchable: list[str],
+) -> Chapter:
+    return Chapter(
+        chapter_id=chapter_id,
+        title=title,
+        group_title=group_title,
+        sentences=_build_searchable_sentences(searchable),
+        is_parsed=True,
+        rendered_html="".join(parts),
+    )
+
+
 def render_toc_chapter(
     chapter_id: int,
     title: str,
@@ -2088,14 +2105,7 @@ def render_toc_chapter(
         if trailing_texts:
             searchable.extend(trailing_texts)
 
-    return Chapter(
-        chapter_id=chapter_id,
-        title=title,
-        group_title=group_title,
-        sentences=_build_searchable_sentences(searchable),
-        is_parsed=True,
-        rendered_html="".join(parts),
-    )
+    return _build_structured_chapter(chapter_id, title, group_title, parts, searchable)
 
 
 def _format_index_term(term: str) -> str:
@@ -2145,14 +2155,7 @@ def render_index_chapter(
         parts.append(f'<div class="idx-entry idx-lvl-{ent.level}"><span class="idx-term">{term_html}</span>{refs_html}</div>\n')
     parts.append("</div>\n")
 
-    return Chapter(
-        chapter_id=chapter_id,
-        title=title,
-        group_title=group_title,
-        sentences=_build_searchable_sentences(searchable),
-        is_parsed=True,
-        rendered_html="".join(parts),
-    )
+    return _build_structured_chapter(chapter_id, title, group_title, parts, searchable)
 
 
 # --- Unified Sidebar Navigation TOC Builder ---
@@ -2345,7 +2348,6 @@ def build_sidebar_toc_from_toc_pages(
         return []
 
     per_page_items: list[tuple[bool, list[TocItem]]] = []
-    book_has_headings = False
     first_toc_page = toc_pages[0][0]
     for p_idx, items in toc_pages:
         resolved = [it for it in items if it.pdf_page_idx is not None and 0 <= it.pdf_page_idx < num_pages]
@@ -2374,8 +2376,6 @@ def build_sidebar_toc_from_toc_pages(
                 if it.pdf_page_idx != first_toc_page or not _TOC_HEADING_RE.match(it.title)
             ]
         page_has_h = any(it.is_heading for it in resolved)
-        if page_has_h:
-            book_has_headings = True
         per_page_items.append((page_has_h, resolved))
 
     if not per_page_items:
@@ -2386,7 +2386,7 @@ def build_sidebar_toc_from_toc_pages(
         for it in items:
             if it.pdf_page_idx is None:
                 continue
-            if book_has_headings and page_has_h:
+            if page_has_h:
                 if it.is_heading:
                     raw_entries.append((1, it.title, it.pdf_page_idx))
                 else:

@@ -792,6 +792,14 @@ def _cache_refined_toc(book_id: str, page_idx: int, cfg: LLMConfig, heading: str
     _refined_toc_cache[key] = (heading, list(items))
 
 
+def _build_toc_llm_spec(items: list[TocItem]) -> list[tuple[int, int, str, str]]:
+    """Build compact `(idx, level, title, page)` tuples for `llm_refine_toc_items_async`."""
+    return [
+        (idx, it.level, it.title, str(it.pdf_page_idx + 1) if it.pdf_page_idx is not None else it.page_label)
+        for idx, it in enumerate(items)
+    ]
+
+
 def discover_structured_pdf_pages(book: Book) -> dict[str, list[int]]:
     """Fast cached scan for TOC (front), Index, and Glossary pages in a PDF so they can be parsed first."""
     found: dict[str, list[int]] = {"toc": [], "index": [], "glossary": []}
@@ -934,10 +942,7 @@ async def refine_book_toc_with_llm_async(
         if first_heading is None and ext_hd:
             first_heading = ext_hd
         for p_idx, items in raw_pages:
-            toc_spec = [
-                (idx, it.level, it.title, str(it.pdf_page_idx + 1) if it.pdf_page_idx is not None else it.page_label)
-                for idx, it in enumerate(items)
-            ]
+            toc_spec = _build_toc_llm_spec(items)
             try:
                 decisions = await llm_refine_toc_items_async(toc_spec, page_heading=first_heading, llm_config=cfg)
                 refined = apply_toc_llm_refinement(items, decisions) if decisions else items
@@ -1044,15 +1049,7 @@ async def _parse_pdf_page_impl(
                 parse_source = "toc"
                 if cfg.url and plan.toc_items:
                     try:
-                        toc_spec = [
-                            (
-                                idx,
-                                it.level,
-                                it.title,
-                                str(it.pdf_page_idx + 1) if it.pdf_page_idx is not None else it.page_label,
-                            )
-                            for idx, it in enumerate(plan.toc_items)
-                        ]
+                        toc_spec = _build_toc_llm_spec(plan.toc_items)
                         decisions = await llm_refine_toc_items_async(
                             toc_spec,
                             page_heading=plan.toc_heading,

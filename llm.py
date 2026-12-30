@@ -570,6 +570,26 @@ async def summarize_chapter_async(
     )
 
 
+def _parse_refinement_decisions(
+    raw: str,
+    *,
+    max_level: int,
+    allowed_tags: tuple[str, ...],
+) -> dict[int, tuple[int, str]]:
+    """Parse `<idx>|<level>|<tag>` lines returned by text-only TOC/Index refinement prompts."""
+    out: dict[int, tuple[int, str]] = {}
+    for ln in (raw or "").splitlines():
+        parts = [p.strip() for p in ln.strip().split("|")]
+        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        idx = int(parts[0])
+        lvl = max(0, min(max_level, int(parts[1])))
+        tag = parts[2].upper()[:1]
+        if tag in allowed_tags:
+            out[idx] = (lvl, tag)
+    return out
+
+
 async def llm_refine_toc_items_async(
     rows_spec: list[tuple[int, int, str, str]],
     page_heading: str | None = None,
@@ -608,17 +628,7 @@ async def llm_refine_toc_items_async(
         error_prefix="TOC text refinement failed",
         max_retries=0,
     )
-    out: dict[int, tuple[int, str]] = {}
-    for ln in (raw or "").splitlines():
-        parts = [p.strip() for p in ln.strip().split("|")]
-        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
-            continue
-        idx = int(parts[0])
-        lvl = max(0, min(3, int(parts[1])))
-        tag = parts[2].upper()[:1]
-        if tag in ("H", "N", "S"):
-            out[idx] = (lvl, tag)
-    return out
+    return _parse_refinement_decisions(raw, max_level=3, allowed_tags=("H", "N", "S"))
 
 
 async def llm_refine_index_entries_async(
@@ -655,17 +665,7 @@ async def llm_refine_index_entries_async(
         error_prefix="Index text refinement failed",
         max_retries=0,
     )
-    out: dict[int, tuple[int, str]] = {}
-    for ln in (raw or "").splitlines():
-        parts = [p.strip() for p in ln.strip().split("|")]
-        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
-            continue
-        idx = int(parts[0])
-        lvl = max(0, min(2, int(parts[1])))
-        tag = parts[2].upper()[:1]
-        if tag in ("H", "E", "M", "S"):
-            out[idx] = (lvl, tag)
-    return out
+    return _parse_refinement_decisions(raw, max_level=2, allowed_tags=("H", "E", "M", "S"))
 
 
 async def llm_format_glossary_page_async(

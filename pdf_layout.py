@@ -2511,7 +2511,7 @@ def prepare_pdf_page_plan(
                 toc_pix = page.get_pixmap(dpi=PDF_RENDER_DPI, clip=toc_clip, alpha=False)
         elif page_kind == "glossary" and use_text_layer and spans:
             purge_page_media(book, page_idx)
-            g_heading, g_text = extract_glossary_text_from_pdf_page(
+            _g_heading, g_text = extract_glossary_text_from_pdf_page(
                 page,
                 spans=spans,
                 drawings=pre_drawings,
@@ -2520,7 +2520,6 @@ def prepare_pdf_page_plan(
             if g_text:
                 return PagePlan(
                     mode="direct-glossary",
-                    toc_heading=g_heading,
                     glossary_text=g_text,
                     profile=profile,
                 )
@@ -2619,50 +2618,41 @@ def prepare_pdf_page_plan(
             else:
                 regions = None
             if regions is not None:
-                    table_indices = [
-                        ri
-                        for ri, reg in enumerate(regions)
-                        if reg.kind == "table" and reg.table_rect is not None and not reg.markdown.strip()
-                    ]
-                    if table_indices:
-                        # Crop ONLY each Table region (tightly clamped away from outside prose/captions) for focused Vision!
-                        table_crops: list[tuple[int, bytes]] = []
-                        for ri in table_indices:
-                            tr = regions[ri].table_rect
-                            assert tr is not None
-                            t_clip = pymupdf.Rect(
-                                max(page.rect.x0 + 4.0, tr.x0 - 8.0),
-                                max(page.rect.y0 + 4.0, tr.y0 - 4.0),
-                                min(page.rect.x1 - 4.0, tr.x1 + 8.0),
-                                min(page.rect.y1 - 4.0, tr.y1 + 6.0),
-                            ) & page.rect
-                            tpix = page.get_pixmap(dpi=PDF_RENDER_DPI, clip=t_clip, alpha=False)
-                            table_crops.append((ri, tpix.tobytes("jpeg", jpg_quality=88)))
-                        return PagePlan(
-                            mode="hybrid-tables",
-                            regions=regions,
-                            table_crops=table_crops,
-                            img_items=img_items,
-                            img_hints=img_hints,
-                            img_rects=img_rects,
-                            admonition_hints=admon_hints,
-                            admonition_specs=admon_specs,
-                            margin_lines=margin_lines,
-                            clip_rect=clip_rect,
-                            profile=profile,
-                        )
-                    return PagePlan(
-                        mode=("direct-regions" if use_original else "translate-regions"),
-                        regions=regions,
-                        img_items=img_items,
-                        img_hints=img_hints,
-                        img_rects=img_rects,
-                        admonition_hints=admon_hints,
-                        admonition_specs=admon_specs,
-                        margin_lines=margin_lines,
-                        clip_rect=clip_rect,
-                        profile=profile,
-                    )
+                common_plan_kwargs = dict(
+                    regions=regions,
+                    img_items=img_items,
+                    img_hints=img_hints,
+                    img_rects=img_rects,
+                    admonition_hints=admon_hints,
+                    admonition_specs=admon_specs,
+                    margin_lines=margin_lines,
+                    clip_rect=clip_rect,
+                    profile=profile,
+                )
+                table_indices = [
+                    ri
+                    for ri, reg in enumerate(regions)
+                    if reg.kind == "table" and reg.table_rect is not None and not reg.markdown.strip()
+                ]
+                if table_indices:
+                    # Crop ONLY each Table region (tightly clamped away from outside prose/captions) for focused Vision!
+                    table_crops: list[tuple[int, bytes]] = []
+                    for ri in table_indices:
+                        tr = regions[ri].table_rect
+                        assert tr is not None
+                        t_clip = pymupdf.Rect(
+                            max(page.rect.x0 + 4.0, tr.x0 - 8.0),
+                            max(page.rect.y0 + 4.0, tr.y0 - 4.0),
+                            min(page.rect.x1 - 4.0, tr.x1 + 8.0),
+                            min(page.rect.y1 - 4.0, tr.y1 + 6.0),
+                        ) & page.rect
+                        tpix = page.get_pixmap(dpi=PDF_RENDER_DPI, clip=t_clip, alpha=False)
+                        table_crops.append((ri, tpix.tobytes("jpeg", jpg_quality=88)))
+                    return PagePlan(mode="hybrid-tables", table_crops=table_crops, **common_plan_kwargs)
+                return PagePlan(
+                    mode=("direct-regions" if use_original else "translate-regions"),
+                    **common_plan_kwargs,
+                )
 
             vision_pix = page.get_pixmap(dpi=PDF_RENDER_DPI, clip=clip_rect, alpha=False)
             vision_clip = clip_rect

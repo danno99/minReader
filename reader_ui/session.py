@@ -72,7 +72,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.last_queue_sig: tuple | None = None
         self._last_page_jump_sig: tuple[int, int] | None = None
         self._last_status_update_ts = 0.0
-        self._queue_heap: list[tuple[int, int, int]] = []
+        self._queue_heap: list[tuple[int, int, int, int]] = []
         self._queue_heap_anchor: int | None = None
 
         # TOC, navigation history & progress state

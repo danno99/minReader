@@ -1515,9 +1515,7 @@
   }
 
   function collectAffectedStitchIndices(affectedIndices) {
-    if (!affectedIndices || !affectedIndices.length) {
-      return Array.from(state.hydratedSet).sort((a, b) => a - b);
-    }
+    if (!affectedIndices || !affectedIndices.length) return [];
     const target = new Set();
     const queue = [];
     const enqueue = (idx) => {
