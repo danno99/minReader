@@ -517,11 +517,11 @@ def extract_small_icon_candidates(
         return (
             16.0 <= rr.width <= 104.0
             and rr.x1 <= max_x1
-            and ((16.0 <= rr.height <= 104.0) or (rr.width >= 20.0 and 9.0 <= rr.height < 16.0))
+            and ((16.0 <= rr.height <= 104.0) or (rr.width >= 18.0 and 7.5 <= rr.height < 16.0))
         )
 
     try:
-        for rr, xr, _iw, _ih in iter_page_image_rects(page, raw_images=raw_images, min_px=20):
+        for rr, xr, _iw, _ih in iter_page_image_rects(page, raw_images=raw_images, min_px=12):
             if _is_icon_rect(rr):
                 merged_r = False
                 for ci, (cr, cxr) in enumerate(cands):
@@ -537,15 +537,21 @@ def extract_small_icon_candidates(
     try:
         src_draws = page.get_drawings() if drawings is None else drawings
         # Pre-filter strictly to small left-side drawings BEFORE clustering (avoids clustering complex diagrams/tables).
-        v_draws = [
-            d
-            for d in src_draws
-            if (dr := d.get("rect")) is not None
-            and dr.x1 <= max_x1 + 4.0
-            and dr.width <= 108.0
-            and dr.height <= 108.0
-            and is_visible_drawing(d, pw, ph)
-        ]
+        v_draws = []
+        for d in src_draws:
+            dr = d.get("rect")
+            if dr is None or not is_visible_drawing(d, pw, ph):
+                continue
+            if dr.x1 <= max_x1 + 4.0 and dr.width <= 108.0 and dr.height <= 108.0:
+                v_draws.append(d)
+            elif d.get("fill") is not None:
+                # Unpack small filled pill rects batched into a larger compound drawing.
+                for it in d.get("items") or ():
+                    if it and it[0] == "re" and len(it) >= 2:
+                        rr = pymupdf.Rect(it[1]) & page.rect
+                        if _is_icon_rect(rr):
+                            if not any(not (rr & cr).is_empty for cr, _cxr in cands):
+                                cands.append((rr, 0))
         if v_draws:
             for rc in page.cluster_drawings(drawings=v_draws, x_tolerance=10, y_tolerance=10):
                 rr = pymupdf.Rect(rc) & page.rect
@@ -1045,7 +1051,7 @@ def build_book_profile(
     n_pages = len(doc)
     learned_icons, conv_pages = _scan_conventions_icons(doc)
 
-    # Sample up to 16 evenly spaced body pages for typography/margins, plus up to 32 pages for recurring margin icons.
+    # Sample up to 16 evenly spaced body pages for typography/margins, plus up to 64 pages for recurring margin icons.
     if n_pages <= 18:
         sample_indices = list(range(min(1, n_pages), n_pages))
         icon_sample_indices = list(sample_indices)
@@ -1054,8 +1060,8 @@ def build_book_profile(
         end = max(start + 1, int(n_pages * 0.94))
         step = max(1.0, (end - start) / 16.0)
         sample_indices = sorted({min(n_pages - 1, int(round(start + i * step))) for i in range(16)})
-        icon_step = max(1.0, (end - start) / 32.0)
-        icon_sample_indices = sorted({min(n_pages - 1, int(round(start + i * icon_step))) for i in range(32)})
+        icon_step = max(1.0, (end - start) / 64.0)
+        icon_sample_indices = sorted({min(n_pages - 1, int(round(start + i * icon_step))) for i in range(64)})
 
     font_chars: Counter[tuple[str, float]] = Counter()
     even_x0s: list[float] = []
@@ -1195,9 +1201,9 @@ def build_book_profile(
         # Cross-book recurring icon scan (catches repeating Note/Tip/Warning icons even without a Conventions page)
         _scan_page_recurring_icons(p, p_idx, p_rows, drawings)
 
-    # Promote icons that repeated >= 2 times across the sampled pages into the book's Icon Registry.
+    # Promote icons that repeated >= 2 times across sampled pages (or explicit text-labeled margin badges on 1+ hit).
     for ic in recurring_unseen:
-        if ic.occurrences >= 2:
+        if ic.occurrences >= 2 or ic.source == "recurring-text":
             learned_icons.append(ic)
             # If the book has no Conventions page and this icon has no text label, queue its sample page for 1-shot Vision classification.
             if ic.source == "recurring" and ic.icon_id in recurring_first_page:
