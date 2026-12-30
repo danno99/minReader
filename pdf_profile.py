@@ -132,6 +132,22 @@ def iter_page_image_rects(
     return out
 
 
+def effective_dark_pill_rect(d: dict, page_rect: pymupdf.Rect) -> pymupdf.Rect | None:
+    """Return the visual Rect of a dark filled box or thick horizontal stroke (e.g. InDesign paragraph-rule pill)."""
+    dr = d.get("rect")
+    if dr is None:
+        return None
+    fill = d.get("fill")
+    if fill is not None and all(float(c) <= 0.35 for c in fill):
+        return pymupdf.Rect(dr) & page_rect
+    color = d.get("color")
+    stroke_w = float(d.get("width") or 0.0)
+    if color is not None and stroke_w >= 7.0 and dr.height <= 3.0 and all(float(c) <= 0.35 for c in color):
+        half_w = stroke_w * 0.5
+        return pymupdf.Rect(dr.x0, dr.y0 - half_w, dr.x1, dr.y1 + half_w) & page_rect
+    return None
+
+
 def strip_invisible_spans(
     page: pymupdf.Page,
     text_dict: dict,
@@ -183,6 +199,10 @@ def strip_invisible_spans(
                 r = d.get("rect")
                 if r is not None and fill is not None and any(float(ch) < 0.92 for ch in fill):
                     dark_bg_rects.append(r)
+                else:
+                    stroke_r = effective_dark_pill_rect(d, page.rect)
+                    if stroke_r is not None:
+                        dark_bg_rects.append(stroke_r)
         except Exception:
             pass
         try:
@@ -541,6 +561,11 @@ def extract_small_icon_candidates(
         for d in src_draws:
             dr = d.get("rect")
             if dr is None or not is_visible_drawing(d, pw, ph):
+                continue
+            pill_r = effective_dark_pill_rect(d, page.rect)
+            if pill_r is not None and _is_icon_rect(pill_r) and dr.height <= 3.0:
+                if not any(not (pill_r & cr).is_empty for cr, _cxr in cands):
+                    cands.append((pill_r, 0))
                 continue
             if dr.x1 <= max_x1 + 4.0 and dr.width <= 108.0 and dr.height <= 108.0:
                 v_draws.append(d)

@@ -2126,8 +2126,12 @@ class TestAuditFixes(unittest.TestCase):
         p.draw_rect(pymupdf.Rect(58, 152, 98, 165), color=(0, 0, 0), fill=(0, 0, 0))
         p.insert_text((110, 162), "Python 2 was included on older versions of macOS, but it is an outdated", fontsize=10.0, fontname="heit")
         p.insert_text((110, 175), "version that you should not use.", fontsize=10.0, fontname="heit")
-        p.insert_text((110, 200), "Checking Whether Python 3 Is Installed", fontsize=10.5, fontname="hebo")
-        p.insert_text((110, 214), "Open a terminal window by going to Applications and Utilities to launch Terminal.", fontsize=10.5, fontname="helv")
+        # Thick black horizontal stroke (InDesign paragraph-rule [NOTE] pill, fill=None, width=12) + white "NOTE" text
+        p.draw_line((58, 198), (98, 198), color=(0, 0, 0), width=12.0)
+        p.insert_text((64, 201), "NOTE", fontsize=7.5, fontname="hebo", color=(1, 1, 1))
+        p.insert_text((110, 201), "On newer macOS systems, you will see a percent sign as a terminal prompt.", fontsize=10.0, fontname="heit")
+        p.insert_text((110, 224), "Checking Whether Python 3 Is Installed", fontsize=10.5, fontname="hebo")
+        p.insert_text((110, 238), "Open a terminal window by going to Applications and Utilities to launch Terminal.", fontsize=10.5, fontname="helv")
         pdf_bytes = doc.tobytes()
         doc.close()
 
@@ -2139,6 +2143,8 @@ class TestAuditFixes(unittest.TestCase):
                 md = pdf_layout.assemble_regions_markdown(plan.regions)
                 self.assertIn("> **Note**\n>\n> *Python 2 was included on older versions of macOS", md)
                 self.assertIn("version that you should not use.*", md)
+                self.assertIn("> **Note**\n>\n> *On newer macOS systems, you will see a percent sign", md)
+                self.assertNotIn("NOTE On newer", md)
                 storage.delete_cached_book(book.book_id)
 
     def test_visible_viewport_pages_prioritized_ahead_of_structured_pages(self) -> None:

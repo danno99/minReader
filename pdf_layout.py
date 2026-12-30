@@ -18,6 +18,7 @@ from pdf_profile import (
     PIPE_RUNNING_MARGIN_RE,
     BookProfile,
     detect_pdf_margin_rules,
+    effective_dark_pill_rect,
     get_clean_text_dict,
     get_or_build_book_profile,
     group_spans_into_rows,
@@ -2123,20 +2124,18 @@ def _extract_page_regions(
     line_is_code = [_is_code_line(ln[4]) for ln in merged]
     all_prose_boxes = [(ln[0], ln[1], ln[2], ln[3]) for ln, is_c in zip(merged, line_is_code) if not is_c]
 
-    # Detect left-margin solid dark callout badges (e.g. No Starch Press black "[ NOTE ]" pill beside italic text)
-    # directly so they render consistently as callout blockquotes without needing a Conventions icon or Vision.
+    # Detect left-margin solid dark callout badges (filled rects or thick InDesign paragraph-rule strokes
+    # like No Starch Press "[ NOTE ]") directly so they render consistently as callout blockquotes.
     admonitions = list(admonitions)
     all_icon_rects = list(all_icon_rects)
     if drawings and all_prose_boxes:
-        est_left_x = min(b[0] for b in all_prose_boxes if (b[2] - b[0]) >= 60.0) if any((b[2] - b[0]) >= 60.0 for b in all_prose_boxes) else 0.0
+        wide_x0s = sorted(b[0] for b in all_prose_boxes if (b[2] - b[0]) >= 60.0)
+        est_left_x = wide_x0s[len(wide_x0s) // 2] if wide_x0s else profile.body_x0_for(page_idx)
         for d in drawings:
-            dr = d.get("rect")
-            fill = d.get("fill")
+            dr = effective_dark_pill_rect(d, page.rect)
             if (
                 dr is None
-                or fill is None
-                or not all(float(c) <= 0.35 for c in fill)
-                or not (16.0 <= dr.width <= 76.0 and 8.0 <= dr.height <= 26.0)
+                or not (16.0 <= dr.width <= 76.0 and 7.5 <= dr.height <= 26.0)
                 or _inside_accounted(dr)
                 or any(not (dr & ir).is_empty for ir in all_icon_rects)
             ):
@@ -2148,8 +2147,8 @@ def _extract_page_regions(
                     ln
                     for ln, is_c in zip(merged, line_is_code)
                     if not is_c
-                    and (dr.x1 - 4.0) <= ln[0] <= (dr.x1 + 52.0)
                     and (dr.y0 - 8.0) <= ln[1] <= (dr.y1 + 8.0)
+                    and any((dr.x1 - 4.0) <= sp[5] <= (dr.x1 + 52.0) and sp[0].strip() for sp in ln[4])
                 ),
                 None,
             )
@@ -2160,14 +2159,38 @@ def _extract_page_regions(
                 badge_txt = "".join(page.get_text("text", clip=dr + (-2, -2, 2, 2)).split()).rstrip(":!").lower()
             except Exception:
                 pass
+            right_spans = [sp for sp in adj_line[4] if sp[5] >= dr.x1 - 4.0 and sp[0].strip()]
             if badge_txt in ("note", "tip", "warning", "caution", "important"):
                 badge_lbl = badge_txt.title()
-            elif not badge_txt and all(s[4] or not s[0].strip() for s in adj_line[4]):
+            elif not badge_txt and right_spans and all(s[4] for s in right_spans):
                 badge_lbl = "Note"
             else:
                 continue
             admonitions.append((dr, badge_lbl))
             all_icon_rects.append(dr)
+        # Strip any white-on-black label spans (e.g. "N O T E") that sit inside a newly detected pill badge
+        # so they don't duplicate before the callout body.
+        if admonitions:
+            badge_rects = [ar for ar, _lbl in admonitions]
+            new_merged = []
+            for lx0, ly0, lx1, ly1, sp_l in merged:
+                kept_sp = [
+                    sp
+                    for sp in sp_l
+                    if not any(
+                        br.x0 - 2.0 <= (sp[5] + sp[6]) * 0.5 <= br.x1 + 2.0
+                        and br.y0 - 3.0 <= (ly0 + ly1) * 0.5 <= br.y1 + 3.0
+                        for br in badge_rects
+                    )
+                ]
+                if kept_sp:
+                    nx0 = min(s[5] for s in kept_sp)
+                    nx1 = max(s[6] for s in kept_sp)
+                    new_merged.append((nx0, ly0, nx1, ly1, kept_sp))
+            if len(new_merged) != len(merged) or any(len(a[4]) != len(b[4]) for a, b in zip(new_merged, merged)):
+                merged = new_merged
+                line_is_code = [_is_code_line(ln[4]) for ln in merged]
+                all_prose_boxes = [(ln[0], ln[1], ln[2], ln[3]) for ln, is_c in zip(merged, line_is_code) if not is_c]
 
     def _beside_icon(lx0: float, ly0: float, ly1: float) -> bool:
         return bool(all_icon_rects) and any(
