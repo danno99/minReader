@@ -106,7 +106,13 @@ _KEEP_HYPHEN_PREFIXES = frozenset({
     "large", "small", "free", "hand", "state", "data", "file", "cloud", "web", "net",
     "app", "api", "ai", "llm", "gpu", "cpu", "cli", "ui", "io", "os", "ip", "tcp", "udp",
     "http", "ssh", "bgp", "dns", "tls", "ssl", "sql", "json", "yaml", "xml", "html", "css",
+    "of", "to", "by", "at", "as", "or", "and", "per", "for",
 })
+
+
+def _escape_md_angles(text: str) -> str:
+    """Escape literal angle brackets in PDF text so Markdown does not strip <BOS>/<EOS>-style tokens as HTML tags."""
+    return text.replace("<", "&lt;").replace(">", "&gt;")
 
 _MD_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*#*\s*$")
@@ -1120,7 +1126,7 @@ def _extract_figures_and_icons(
                     merged = lines[0]
                     for nxt in lines[1:]:
                         merged = join_prose_lines(merged, nxt)
-                    return _WS_RE.sub(" ", merged).strip().replace("|", "\\|")
+                    return _escape_md_angles(_WS_RE.sub(" ", merged).strip().replace("|", "\\|"))
 
                 # Split unruled multi-row blocks (e.g. a 2-row table where Row 1 holds N parallel lines per column).
                 expanded_rows: list[list[str | None]] = []
@@ -1165,7 +1171,7 @@ def _extract_figures_and_icons(
                                 if col_bounds[ci][0] - 4.0 <= scx <= col_bounds[ci][1] + 4.0
                                 else min(abs(scx - col_bounds[ci][0]), abs(scx - col_bounds[ci][1])),
                             )
-                            tok = _WS_RE.sub(" ", s[4]).strip().replace("|", "\\|")
+                            tok = _escape_md_angles(_WS_RE.sub(" ", s[4]).strip().replace("|", "\\|"))
                             if tok:
                                 hdr_cells[best_ci] = f"{hdr_cells[best_ci]} {tok}".strip() if hdr_cells[best_ci] else tok
                         if sum(1 for c in hdr_cells if c) >= 2:
@@ -1993,13 +1999,15 @@ def _extract_page_regions(
                 continue
             if is_mono:
                 core = f"`` {core} ``" if "`" in core else f"`{core}`"
-            elif (is_bold or is_italic) and any(ch.isalnum() for ch in core):
-                if is_bold and is_italic:
-                    core = f"***{core}***"
-                elif is_bold:
-                    core = f"**{core}**"
-                else:
-                    core = f"*{core}*"
+            else:
+                core = _escape_md_angles(core)
+                if (is_bold or is_italic) and any(ch.isalnum() for ch in core):
+                    if is_bold and is_italic:
+                        core = f"***{core}***"
+                    elif is_bold:
+                        core = f"**{core}**"
+                    else:
+                        core = f"*{core}*"
             parts.append(f"{lead_sp}{core}{trail_sp}")
         return "".join(parts).strip()
 
@@ -2312,16 +2320,17 @@ def _extract_page_regions(
             tiny_caps = sum(1 for t in toks if len(t) <= 2 and t.isalpha() and t.upper() == t)
             if len(toks) >= 5 and tiny_caps >= 3 and (tiny_caps / len(toks)) >= 0.40:
                 return _fallback("spaced-caps-heading")
+            safe_heading = _escape_md_angles(plain)
             if (
                 not intervening
                 and regions
                 and regions[-1].kind == f"heading:{heading_kind}"
                 and v_gap <= max(prev_h * 0.85, body_size * 1.0)
             ):
-                regions[-1].markdown = join_prose_lines(regions[-1].markdown, plain)
+                regions[-1].markdown = join_prose_lines(regions[-1].markdown, safe_heading)
                 regions[-1].y1 = y1
             else:
-                regions.append(PageRegion(kind=f"heading:{heading_kind}", y0=y0, y1=y1, markdown=f"{heading_prefix}{plain}"))
+                regions.append(PageRegion(kind=f"heading:{heading_kind}", y0=y0, y1=y1, markdown=f"{heading_prefix}{safe_heading}"))
             prev_y1, prev_x0, prev_x1, prev_plain, prev_h = y1, x0, x1, plain, line_h
             idx += 1
             continue

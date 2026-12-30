@@ -1715,6 +1715,42 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertNotIn("1, 2", spoken)
                 storage.delete_cached_book(book.book_id)
 
+    def test_angle_bracket_tokens_preserved_in_prose_and_tables(self) -> None:
+        """Literal <BOS>/<EOS> tokens in PDF prose and tables survive Markdown -> HTML without disappearing."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        # Draw a simple 2-column ruled table containing <BOS> and <EOS>
+        x0, x1, x2 = 72, 280, 460
+        ys = [100, 122, 144, 166]
+        for y in ys:
+            p.draw_line((x0, y), (x2, y), color=(0.3, 0.3, 0.3), width=0.6)
+        for x in (x0, x1, x2):
+            p.draw_line((x, ys[0]), (x, ys[-1]), color=(0.3, 0.3, 0.3), width=0.6)
+        p.insert_text((78, 115), "Input (context)", fontsize=9.5, fontname="helv")
+        p.insert_text((286, 115), "Output (next token)", fontsize=9.5, fontname="helv")
+        p.insert_text((78, 137), "<BOS>", fontsize=9.5, fontname="helv")
+        p.insert_text((286, 137), "I", fontsize=9.5, fontname="helv")
+        p.insert_text((78, 159), "<BOS>, I, love", fontsize=9.5, fontname="helv")
+        p.insert_text((286, 159), "<EOS>", fontsize=9.5, fontname="helv")
+        # Body prose with <BOS>, <EOS>, and wrapped end-of-sequence
+        p.insert_text((72, 210), "In Table 1-1, <BOS> and <EOS> mark the beginning and end of a sequence.", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 224), "Each marker is treated as one special token by the model. The end-of-", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 238), "sequence marker helps language models know when to end responses.", fontsize=10.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "angle_tokens.pdf")
+                ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
+                self.assertIn("&lt;BOS&gt;", ch.rendered_html)
+                self.assertIn("&lt;EOS&gt;", ch.rendered_html)
+                spoken = " ".join(s.text for s in ch.sentences)
+                self.assertIn("<BOS>", spoken)
+                self.assertIn("<EOS>", spoken)
+                self.assertIn("end-of-sequence", spoken)
+                storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()
