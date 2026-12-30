@@ -319,6 +319,35 @@ def group_spans_into_rows(
     return rows
 
 
+def iter_horizontal_rule_rects(
+    drawings: list[dict],
+    pw: float,
+    ph: float,
+    *,
+    max_height: float = 3.0,
+) -> list[tuple[float, float, float, float]]:
+    """Yield (x0, y0, x1, y1) for visible horizontal rules, unpacking batched multi-line PyMuPDF drawings."""
+    out: list[tuple[float, float, float, float]] = []
+    for d in drawings:
+        dr = d.get("rect")
+        if dr is None or not is_visible_drawing(d, pw, ph):
+            continue
+        if dr.height <= max_height:
+            out.append((dr.x0, dr.y0, dr.x1, dr.y1))
+            continue
+        for it in d.get("items") or ():
+            op = it[0] if it else ""
+            if op == "l" and len(it) >= 3:
+                p1, p2 = it[1], it[2]
+                if abs(p1.y - p2.y) <= 1.5:
+                    out.append((min(p1.x, p2.x), min(p1.y, p2.y), max(p1.x, p2.x), max(p1.y, p2.y)))
+            elif op == "re" and len(it) >= 2:
+                rr = it[1]
+                if rr.height <= max_height:
+                    out.append((rr.x0, rr.y0, rr.x1, rr.y1))
+    return out
+
+
 def detect_pdf_margin_rules(
     drawings: list[dict],
     row_bounds: list[tuple[float, float, str, float]],
@@ -329,11 +358,10 @@ def detect_pdf_margin_rules(
     """Detect wide horizontal header/footer rules in outer margins (e.g. O'Reilly '68 | Chapter 5: Runners')."""
     top_rule_y: float | None = None
     bot_rule_y: float | None = None
-    for d in drawings:
-        dr = d.get("rect")
-        if dr is None or dr.width < pw * 0.45 or dr.height > 3.0:
+    for rx0, ry0, rx1, ry1 in iter_horizontal_rule_rects(drawings, pw, ph, max_height=3.0):
+        if (rx1 - rx0) < pw * 0.45:
             continue
-        ry = (dr.y0 + dr.y1) * 0.5
+        ry = (ry0 + ry1) * 0.5
         if 0.02 * ph <= ry <= 0.16 * ph:
             above = [r for r in row_bounds if r[1] <= ry + 3.0]
             if 1 <= len(above) <= 2 and all(len(r[2]) <= 95 and r[3] <= body_size * 1.2 for r in above):

@@ -24,6 +24,7 @@ from pdf_profile import (
     is_mono_font,
     is_running_margin_row,
     is_visible_drawing,
+    iter_horizontal_rule_rects,
     iter_page_image_rects,
 )
 from storage import cache_write_lock, get_cached_pdf_doc, pdf_doc_lock
@@ -90,7 +91,7 @@ _GARBLED_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8
 _BULLET_PREFIX_RE = re.compile(r"^([•▪▸◦‣●○■□❖➤➢✓✔]\s*|[–—\-*]\s+)(.+)$")
 _ORDERED_PREFIX_RE = re.compile(r"^(?:\((\d+)\)|(\d+)[.)])\s+(.*)$")
 _SUP_FOOTNOTE_RE = re.compile(r"^[\d,\s\-–—†‡*]+$")
-_TRAILING_FN_RE = re.compile(r"(?<=[.?!:”\"'’)\]])[\d,\s\-–—†‡*]+$")
+_TRAILING_FN_SUP_RE = re.compile(r'(?:<sup class="fn-ref">[^<]*</sup>\s*)+$')
 _FOOTNOTE_ITEM_RE = re.compile(r"^(\d{1,3}|[†‡*])\s+(.+)$")
 _TRAILING_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})[-\u2010\u2011]$")
 _LINE_BREAK_HYPHENS = ("-", "\u2010", "\u2011")
@@ -210,7 +211,10 @@ def purge_page_media(book: Book, page_idx: int, keep_ids: set[str] | None = None
 
 def join_prose_lines(prev_md: str, next_md: str) -> str:
     """Join two wrapped prose lines into one paragraph, inspecting only the trailing token (O(1) regex scan)."""
+    next_ends_soft = next_md.endswith("\u00ad")
     next_clean = next_md.replace("\u00ad", "") if "\u00ad" in next_md else next_md
+    if next_ends_soft:
+        next_clean = f"{next_clean}\u00ad"
     if not prev_md:
         return next_clean
     sp_idx = prev_md.rfind(" ")
@@ -2130,34 +2134,13 @@ def _extract_page_regions(
     footnote_rule_y: float | None = None
     if drawings and merged:
         rule_ys: list[float] = []
-        for d in drawings:
-            dr = d.get("rect")
-            if dr is None or not is_visible_drawing(d, pw, ph):
-                continue
-            cand_rects: list[tuple[float, float, float, float]] = [(dr.x0, dr.y0, dr.x1, dr.y1)]
-            # PyMuPDF often batches multiple stroked lines (e.g. callout box + footnote rule + footer rule)
-            # into a single drawing dict; inspect individual horizontal segments as well.
-            if dr.height > 2.5:
-                for it in d.get("items") or ():
-                    op = it[0] if it else ""
-                    if op == "l" and len(it) >= 3:
-                        p1, p2 = it[1], it[2]
-                        if abs(p1.y - p2.y) <= 1.5:
-                            cand_rects.append((min(p1.x, p2.x), min(p1.y, p2.y), max(p1.x, p2.x), max(p1.y, p2.y)))
-                    elif op == "re" and len(it) >= 2:
-                        rr = it[1]
-                        if rr.height <= 2.5:
-                            cand_rects.append((rr.x0, rr.y0, rr.x1, rr.y1))
-            for rx0, ry0, rx1, ry1 in cand_rects:
-                rw = rx1 - rx0
-                rh = ry1 - ry0
-                if (
-                    pw * 0.06 <= rw <= pw * 0.55
-                    and rh <= 2.5
-                    and ph * 0.40 <= ry0 <= ph * 0.95
-                    and rx0 <= body_left_x + 36.0
-                ):
-                    rule_ys.append(ry0)
+        for rx0, ry0, rx1, ry1 in iter_horizontal_rule_rects(drawings, pw, ph, max_height=2.5):
+            if (
+                pw * 0.06 <= (rx1 - rx0) <= pw * 0.55
+                and ph * 0.40 <= ry0 <= ph * 0.95
+                and rx0 <= body_left_x + 36.0
+            ):
+                rule_ys.append(ry0)
         for ry in sorted(rule_ys):
             below = [ln for ln, is_c in zip(merged, line_is_code) if not is_c and ln[1] >= ry - 2.0]
             if not below:
@@ -2388,7 +2371,12 @@ def _extract_page_regions(
 
         gap_thresh = min(max(prev_h * 0.52, body_size * 0.62), max(median_gap * 1.65 + 1.5, body_size * 0.45))
         large_gap = prev_y1 is not None and (v_gap > gap_thresh or intervening)
-        prev_ends_sentence = _TRAILING_FN_RE.sub("", prev_plain).rstrip().endswith((".", "?", "!", ":", "”", '"'))
+        prev_md_tail = _TRAILING_FN_SUP_RE.sub("", regions[-1].markdown).rstrip() if regions else ""
+        prev_ends_sentence = prev_plain.endswith((".", "?", "!", ":", "”", '"')) or (
+            bool(prev_md_tail)
+            and prev_md_tail != (regions[-1].markdown.rstrip() if regions else "")
+            and prev_md_tail.endswith((".", "?", "!", ":", "”", '"'))
+        )
         in_mid_sentence = (
             bool(regions)
             and regions[-1].kind in ("prose", "callout")

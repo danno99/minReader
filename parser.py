@@ -398,7 +398,7 @@ def _decorate_soup(soup: BeautifulSoup) -> None:
 
 
 _SUP_FN_CLASS_TOKENS = ("fn-ref", "fnref", "footnote", "endnote", "noteref")
-_SUP_PRECEDING_PUNCT = frozenset(".!?,;:”\"’')]}—–")
+_SUP_PRECEDING_PUNCT = frozenset(".!?,;:”\"’'—–")
 
 
 def _is_footnote_sup(child, prev_nodes: list[NavigableString]) -> bool:

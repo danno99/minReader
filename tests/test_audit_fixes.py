@@ -1767,11 +1767,14 @@ class TestAuditFixes(unittest.TestCase):
         p.insert_text((72, 120), "A language model encodes statistical information about one or more languages.", fontsize=10.5, fontname="helv")
         p.insert_text((72, 134), "Intuitively, this information tells us how likely a word is to appear in a context.", fontsize=10.5, fontname="helv")
         p.insert_text((72, 148), "For example, given the context My favorite color is blank, it predicts blue.", fontsize=10.5, fontname="helv")
-        # Short footnote rule + footnote ABOVE full-width footer rule + running footer
-        p.draw_line((72, 745), (170, 745), color=(0.3, 0.3, 0.3), width=0.6)
+        # Short footnote rule + full-width footer rule batched into ONE PDF drawing path
+        shape = p.new_shape()
+        shape.draw_line((72, 745), (170, 745))
+        shape.draw_line((72, 785), (520, 785))
+        shape.finish(color=(0.3, 0.3, 0.3), width=0.6)
+        shape.commit()
         p.insert_text((72, 760), "1", fontsize=8.0, fontname="helv")
-        p.insert_text((80, 760), "In this book, I use traditional ML to refer to all ML before foundation models.", fontsize=8.5, fontname="helv")
-        p.draw_line((72, 785), (520, 785), color=(0.3, 0.3, 0.3), width=0.6)
+        p.insert_text((80, 760), "Short note.", fontsize=8.5, fontname="helv")
         p.insert_text((72, 800), "2 | Chapter 1: Introduction to Building AI Applications", fontsize=8.5, fontname="helv")
         pdf_bytes = doc.tobytes()
         doc.close()
@@ -1782,7 +1785,7 @@ class TestAuditFixes(unittest.TestCase):
                 plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
                 md = pdf_layout.assemble_regions_markdown(plan.regions)
                 self.assertIn("---", md)
-                self.assertIn("<sup>1</sup> In this book, I use traditional ML", md)
+                self.assertIn("<sup>1</sup> Short note.", md)
                 self.assertNotIn("Chapter 1: Introduction", md)
                 storage.delete_cached_book(book.book_id)
 
@@ -1792,7 +1795,7 @@ class TestAuditFixes(unittest.TestCase):
 
         html = (
             '<p>The room is 30 m<sup>2</sup> and holds 2 m<sup>3</sup> of air'
-            '<sup><a href="#fn1">1</a></sup> and 10<sup>6</sup> particles'
+            '<sup><a href="#fn1">1</a></sup> with (x+1)<sup>2</sup> and 10<sup>6</sup> particles'
             '<sup class="fn-ref">2</sup>.</p>'
         )
         soup = BeautifulSoup(html, "html.parser")
@@ -1800,6 +1803,7 @@ class TestAuditFixes(unittest.TestCase):
         spoken = " ".join(s.text for s in ch.sentences)
         self.assertIn("30 m 2", spoken)
         self.assertIn("2 m 3", spoken)
+        self.assertIn("(x+1) 2", spoken)
         self.assertIn("10 6", spoken)
         self.assertNotIn("air 1", spoken)
         self.assertNotIn("particles 2", spoken)
@@ -1859,11 +1863,13 @@ class TestAuditFixes(unittest.TestCase):
                 asyncio.run(_run())
 
     def test_soft_hyphen_line_break_in_pdf_extraction(self) -> None:
-        """End-of-line soft hyphens (U+00AD) in actual PDF extraction join cleanly into 'expensive'."""
+        """End-of-line soft hyphens (U+00AD) join cleanly on both first and subsequent paragraph lines."""
         doc = pymupdf.open()
         p = doc.new_page(width=595, height=842)
-        p.insert_text((72, 120), "A drawback of supervision is that data labeling is expen\u00ad", fontsize=10.5, fontname="helv")
-        p.insert_text((72, 134), "sive and time-consuming for large datasets.", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 120), "Data labeling is a major bottleneck for modern machine learning teams.", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 134), "A drawback of supervision is that data labeling is expen\u00ad", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 148), "sive and time-consuming for large datasets in Python 3.14", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 162), "Deployments across production systems.", fontsize=10.5, fontname="helv")
         pdf_bytes = doc.tobytes()
         doc.close()
 
@@ -1875,6 +1881,8 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertIn("expensive", md)
                 self.assertNotIn("expen sive", md)
                 self.assertNotIn("\u00ad", md)
+                # Version number "3.14" at end of line must NOT trigger a false paragraph break
+                self.assertIn("Python 3.14 Deployments", md)
                 storage.delete_cached_book(book.book_id)
 
     def test_rapid_library_language_changes_ignore_stale_refresh(self) -> None:
@@ -1940,10 +1948,11 @@ class TestAuditFixes(unittest.TestCase):
                 storage.save_cached_book(b_orig, target_language="Original")
                 storage.save_cached_book(b_es, target_language="Spanish")
                 # Strip parsed_by_lang from meta.json to simulate a pre-existing multi-language cache
+                # whose legacy parsed_chapters reflects Spanish (1) rather than Original (2).
                 meta_path = storage.book_cache_dir(book_id) / "meta.json"
                 meta = storage.read_json_dict(meta_path)
                 meta.pop("parsed_by_lang", None)
-                meta["parsed_chapters"] = 2
+                meta["parsed_chapters"] = 1
                 storage.atomic_write_json(meta_path, meta)
 
                 orig_list = storage.list_cached_books("Original")
@@ -1952,6 +1961,13 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertEqual(orig_list[0]["parsed_chapters"], 2)
                 self.assertEqual(es_list[0]["parsed_chapters"], 1)
                 self.assertEqual(fr_list[0]["parsed_chapters"], 0)
+
+                # Saving a newly parsed Spanish page must reconstruct Original=2 (not overwrite it with legacy 1)
+                b_es.chapters[1].is_parsed = True
+                storage.save_cached_chapter(b_es, 1, target_language="Spanish")
+                storage.flush_pending_saves()
+                self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 2)
+                self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 2)
 
 
 if __name__ == "__main__":

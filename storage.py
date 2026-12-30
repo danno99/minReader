@@ -323,8 +323,16 @@ def _write_book_meta(
         if isinstance(raw_by_lang, dict)
         else {}
     )
-    if not parsed_by_lang and isinstance(existing.get("parsed_chapters"), int):
-        parsed_by_lang[_lang_slug(DEFAULT_LANGUAGE)] = int(existing["parsed_chapters"])
+    if not parsed_by_lang:
+        folder = book_cache_dir(book.book_id)
+        if folder.is_dir():
+            for jf in folder.iterdir():
+                if jf.suffix != ".json" or jf.stem in ("meta", "annotations", "profile", "hardcover"):
+                    continue
+                if jf.stem != slug:
+                    parsed_by_lang[jf.stem] = _count_parsed_pages_on_disk(folder, jf.stem)
+        if not parsed_by_lang and isinstance(existing.get("parsed_chapters"), int):
+            parsed_by_lang[_lang_slug(DEFAULT_LANGUAGE)] = int(existing["parsed_chapters"])
     parsed_by_lang[slug] = int(parsed_count)
     orig_slug = _lang_slug(DEFAULT_LANGUAGE)
     default_parsed = parsed_by_lang.get(orig_slug, parsed_count)
