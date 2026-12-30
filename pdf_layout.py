@@ -1677,12 +1677,14 @@ def _extract_page_regions(
         and dr.y0 < bot_cut_y - 4.0
     ]
     direct_shaded_callouts: list[tuple[pymupdf.Rect, str]] = []
+    callout_top_guard = max(top_cut_y + 6.0, ph * 0.065)
+    callout_bot_guard = min(bot_cut_y - 6.0, ph * 0.935)
     for base_cr in merged_callouts:
         prose_in_box = sum(
             len(txt.strip())
             for x0, y0, x1, y1, sp_list in raw_lines
-            if (y0 + y1) * 0.5 > top_cut_y + 4.0
-            and (y0 + y1) * 0.5 < bot_cut_y - 4.0
+            if (y0 + y1) * 0.5 > callout_top_guard
+            and (y0 + y1) * 0.5 < callout_bot_guard
             and base_cr.x0 <= (x0 + x1) * 0.5 <= base_cr.x1
             and base_cr.y0 <= (y0 + y1) * 0.5 <= base_cr.y1
             for txt, _sz, is_mono, *_r in sp_list
