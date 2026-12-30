@@ -2238,6 +2238,29 @@ class TestAuditFixes(unittest.TestCase):
             self.assertLessEqual(spy.call_count, 40)
         doc_d.close()
 
+    def test_wrapped_prose_line_with_long_inline_code_not_fenced_code_block(self) -> None:
+        """A wrapped prose line like 'than `length_of_persons_name`.' (>80% mono chars) stays prose, not a code block."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 120), "• Variable names should be short but descriptive. For example, name is better", fontsize=10.5, fontname="helv")
+        p.insert_text((82, 134), "than", fontsize=10.5, fontname="helv")
+        p.insert_text((106, 134), "length_of_persons_name", fontsize=9.5, fontname="cour")
+        p.insert_text((232, 134), ".", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 152), "• Be careful when using the lowercase letter l and the uppercase letter O.", fontsize=10.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "inline_code_wrap.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                self.assertFalse(any(r.kind == "code" for r in plan.regions))
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("than `length_of_persons_name`.", md)
+                self.assertNotIn("```", md)
+                storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

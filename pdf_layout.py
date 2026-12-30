@@ -2021,6 +2021,10 @@ def _extract_page_regions(
             return False
         ratio = mono_c / all_c
         if ratio >= 0.80:
+            if not continuing:
+                non_ws_spans = [s for s in sp_list if s[0].strip()]
+                if non_ws_spans and not non_ws_spans[0][2] and any(ch.isalpha() for ch in non_ws_spans[0][0]):
+                    return False
             return True
         if continuing:
             if plain_s.startswith(("# ", "#!", "//", "/*")) and len(plain_s) <= 100:
