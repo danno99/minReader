@@ -760,7 +760,23 @@ def list_cached_books(target_language: str | None = None) -> list[dict]:
             if isinstance(by_lang, dict) and lang_slug in by_lang:
                 meta["parsed_chapters"] = int(by_lang[lang_slug])
             else:
-                meta["parsed_chapters"] = _count_parsed_pages_on_disk(folder, lang_slug)
+                reconstructed = _count_parsed_pages_on_disk(folder, lang_slug)
+                meta["parsed_chapters"] = reconstructed
+                # Persist reconstructed count once so subsequent library refreshes skip rescanning chapters.
+                meta_path = folder / "meta.json"
+                try:
+                    with cache_write_lock:
+                        disk_meta = read_json_dict(meta_path)
+                        if disk_meta is not None:
+                            disk_by_lang = disk_meta.get("parsed_by_lang")
+                            if not isinstance(disk_by_lang, dict):
+                                disk_by_lang = {}
+                            if lang_slug not in disk_by_lang:
+                                disk_by_lang[lang_slug] = reconstructed
+                                disk_meta["parsed_by_lang"] = disk_by_lang
+                                atomic_write_json(meta_path, disk_meta)
+                except Exception:
+                    pass
         hc = read_json_dict(folder / "hardcover.json")
         if hc is not None:
             meta["authors"] = str(hc.get("authors") or "")

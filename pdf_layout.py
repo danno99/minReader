@@ -93,6 +93,12 @@ _ORDERED_PREFIX_RE = re.compile(r"^(?:\((\d+)\)|(\d+)[.)])\s+(.*)$")
 _SUP_FOOTNOTE_RE = re.compile(r"^[\d,\s\-–—†‡*]+$")
 _TRAILING_FN_SUP_RE = re.compile(r'(?:\s*<sup class="fn-ref">[^<]*</sup>)+$')
 _FOOTNOTE_ITEM_RE = re.compile(r"^(\d{1,3}|[†‡*])\s+(.+)$")
+_MATH_FUNC_NAMES = frozenset({
+    "sin", "cos", "tan", "csc", "sec", "cot",
+    "sinh", "cosh", "tanh", "arcsin", "arccos", "arctan",
+    "log", "exp", "det", "lim", "min", "max", "arg", "sup", "inf",
+    "mod", "deg", "dim", "ker", "gcd", "lcm", "rms", "var", "cov", "std",
+})
 _TRAILING_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})[-\u2010\u2011]$")
 _LINE_BREAK_HYPHENS = ("-", "\u2010", "\u2011")
 _URL_WRAP_ITALIC_RE = re.compile(r"https?://(?:\S*[/-])?\*$")
@@ -2013,12 +2019,16 @@ def _extract_page_regions(
                 prev_joined = "".join(parts).rstrip()
                 prev_clean = prev_joined.rstrip("*_`")
                 prev_ch = prev_clean[-1:] if prev_clean else ""
-                prev_tok = prev_clean.split()[-1] if prev_clean else ""
+                prev_tok = prev_clean.split()[-1].strip("*_`\"'“”‘’") if prev_clean else ""
                 is_fn_ref = prev_was_fn_ref or (
                     bool(prev_ch)
                     and (
                         prev_ch in ".!?,;:”\"’'—–"
-                        or (len(prev_tok) >= 3 and prev_tok.isalpha())
+                        or (
+                            len(prev_tok) >= 3
+                            and prev_tok.isalpha()
+                            and prev_tok.lower() not in _MATH_FUNC_NAMES
+                        )
                     )
                 )
                 sup_tag = f'<sup class="fn-ref">{core}</sup>' if is_fn_ref else f"<sup>{core}</sup>"
@@ -2382,12 +2392,15 @@ def _extract_page_regions(
 
         gap_thresh = min(max(prev_h * 0.52, body_size * 0.62), max(median_gap * 1.65 + 1.5, body_size * 0.45))
         large_gap = prev_y1 is not None and (v_gap > gap_thresh or intervening)
-        prev_md_tail = _TRAILING_FN_SUP_RE.sub("", regions[-1].markdown).rstrip() if regions else ""
-        prev_ends_sentence = prev_plain.endswith((".", "?", "!", ":", "”", '"')) or (
-            bool(prev_md_tail)
-            and prev_md_tail != (regions[-1].markdown.rstrip() if regions else "")
-            and prev_md_tail.rstrip("*_`").endswith((".", "?", "!", ":", "”", '"'))
-        )
+        prev_ends_sentence = prev_plain.endswith((".", "?", "!", ":", "”", '"'))
+        if not prev_ends_sentence and regions:
+            prev_md_r = regions[-1].markdown.rstrip()
+            if prev_md_r.endswith("</sup>"):
+                prev_md_tail = _TRAILING_FN_SUP_RE.sub("", prev_md_r).rstrip()
+                prev_ends_sentence = (
+                    prev_md_tail != prev_md_r
+                    and prev_md_tail.rstrip("*_`").endswith((".", "?", "!", ":", "”", '"'))
+                )
         in_mid_sentence = (
             bool(regions)
             and regions[-1].kind in ("prose", "callout")

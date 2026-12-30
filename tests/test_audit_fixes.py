@@ -1963,6 +1963,10 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertEqual(orig_list[0]["parsed_chapters"], 2)
                 self.assertEqual(es_list[0]["parsed_chapters"], 1)
                 self.assertEqual(fr_list[0]["parsed_chapters"], 0)
+                # Subsequent refresh must use persisted parsed_by_lang without rescanning chapters
+                with mock.patch.object(storage, "_count_parsed_pages_on_disk", side_effect=AssertionError("should not rescan")):
+                    self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 2)
+                    self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 1)
 
                 # Saving a newly parsed Spanish page must reconstruct Original=2 (not overwrite it with legacy 1)
                 b_es.chapters[1].is_parsed = True
@@ -2005,6 +2009,16 @@ class TestAuditFixes(unittest.TestCase):
         p.insert_text((72, 134), "This italic remark ends here.", fontsize=10.5, fontname="hebo")
         p.insert_text((218, 130), "1", fontsize=6.5, fontname="helv")
         p.insert_text((72, 148), "Next paragraph starts cleanly after the bold sentence and footnote marker.", fontsize=10.5, fontname="helv")
+        p.insert_text((72, 162), "Verify sin", fontsize=10.5, fontname="helv")
+        p.insert_text((118, 158), "2", fontsize=6.5, fontname="helv")
+        p.insert_text((123, 162), "(x) + cos", fontsize=10.5, fontname="helv")
+        p.insert_text((168, 158), "2", fontsize=6.5, fontname="helv")
+        p.insert_text((173, 162), "(x) and tan", fontsize=10.5, fontname="helv")
+        p.insert_text((226, 158), "2", fontsize=6.5, fontname="helv")
+        p.insert_text((231, 162), "(x) on", fontsize=10.5, fontname="helv")
+        p.insert_text((264, 162), "ImageNet", fontsize=10.5, fontname="hebo")
+        p.insert_text((312, 158), "5", fontsize=6.5, fontname="helv")
+        p.insert_text((318, 162), "benchmarks.", fontsize=10.5, fontname="helv")
         pdf_bytes = doc.tobytes()
         doc.close()
 
@@ -2016,13 +2030,21 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertIn("(x+y)<sup>2</sup>", md)
                 self.assertIn("(a-b)<sup>2</sup>", md)
                 self.assertIn("30m<sup>2</sup>", md)
+                self.assertIn("sin<sup>2</sup>(x)", md)
+                self.assertIn("cos<sup>2</sup>(x)", md)
+                self.assertIn("tan<sup>2</sup>(x)", md)
+                self.assertIn('**ImageNet**<sup class="fn-ref">5</sup>', md)
                 self.assertIn('<sup class="fn-ref">1</sup>\n\nNext paragraph', md)
                 ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
                 spoken = " ".join(s.text for s in ch.sentences)
                 self.assertIn("(x+y) 2", spoken)
                 self.assertIn("(a-b) 2", spoken)
                 self.assertIn("30m 2", spoken)
+                self.assertIn("sin 2 (x)", spoken)
+                self.assertIn("cos 2 (x)", spoken)
+                self.assertIn("tan 2 (x)", spoken)
                 self.assertNotIn("here. 1", spoken)
+                self.assertNotIn("ImageNet 5", spoken)
                 storage.delete_cached_book(book.book_id)
 
 
