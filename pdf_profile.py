@@ -646,6 +646,7 @@ class BookProfile:
     conventions_pages: list[int] = field(default_factory=list)
     conventions_vision_checked: bool = False
     primary_code_langs: list[str] = field(default_factory=list)
+    structured_pages: dict[str, list[int]] | None = None
 
     def margin_band_for(self, page_idx: int) -> MarginBand:
         return self.even_margins if (page_idx % 2 == 0) else self.odd_margins
@@ -707,12 +708,20 @@ class BookProfile:
             "conventions_pages": self.conventions_pages,
             "conventions_vision_checked": self.conventions_vision_checked,
             "primary_code_langs": self.primary_code_langs,
+            "structured_pages": self.structured_pages,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> BookProfile | None:
         if int(data.get("version") or 0) != PROFILE_VERSION:
             return None
+        raw_sp = data.get("structured_pages")
+        sp_clean: dict[str, list[int]] | None = None
+        if isinstance(raw_sp, dict):
+            sp_clean = {
+                k: [int(p) for p in (raw_sp.get(k) or ())]
+                for k in ("toc", "index", "glossary")
+            }
         return cls(
             version=PROFILE_VERSION,
             book_id=str(data.get("book_id") or ""),
@@ -727,6 +736,7 @@ class BookProfile:
             conventions_pages=[int(p) for p in (data.get("conventions_pages") or ())],
             conventions_vision_checked=bool(data.get("conventions_vision_checked", False)),
             primary_code_langs=[str(lang) for lang in (data.get("primary_code_langs") or ())],
+            structured_pages=sp_clean,
         )
 
 

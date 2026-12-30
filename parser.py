@@ -49,9 +49,15 @@ from pdf_layout import (
     reconcile_vision_callouts,
     strip_vision_margin_lines,
 )
-from pdf_profile import get_or_build_book_profile, maybe_verify_conventions_with_vision_async
+from pdf_profile import (
+    get_or_build_book_profile,
+    load_book_profile,
+    maybe_verify_conventions_with_vision_async,
+    save_book_profile,
+)
 from storage import (
     atomic_write_bytes,
+    book_cache_dir,
     book_source_pdf_path,
     get_book_generation,
     get_cached_pdf_doc,
@@ -771,11 +777,38 @@ def open_pdf_lazy(
         doc.close()
 
 
+_STRUCTURED_GROUP_HINT_RE = re.compile(
+    r"^(?:(?:brief\s+|table\s+of\s+)?contents|index|glossary(?:\s+of\s+(?:terms|key\s+terms))?|key\s+terms)\s*$",
+    re.IGNORECASE,
+)
+_REFINED_TOC_CACHE_MAX = 64
+_refined_toc_cache: dict[tuple[str, int, str, str], tuple[str | None, list[TocItem]]] = {}
+
+
+def _cache_refined_toc(book_id: str, page_idx: int, cfg: LLMConfig, heading: str | None, items: list[TocItem]) -> None:
+    key = (book_id, page_idx, cfg.url.strip(), cfg.model.strip())
+    if len(_refined_toc_cache) >= _REFINED_TOC_CACHE_MAX and key not in _refined_toc_cache:
+        _refined_toc_cache.pop(next(iter(_refined_toc_cache)), None)
+    _refined_toc_cache[key] = (heading, list(items))
+
+
 def discover_structured_pdf_pages(book: Book) -> dict[str, list[int]]:
-    """Fast scan for TOC (front), Index, and Glossary pages in a PDF so they can be parsed first."""
+    """Fast cached scan for TOC (front), Index, and Glossary pages in a PDF so they can be parsed first."""
     found: dict[str, list[int]] = {"toc": [], "index": [], "glossary": []}
     if book.source_format != "pdf" or not book.chapters:
         return found
+
+    prof = load_book_profile(book.book_id)
+    if prof is not None and prof.structured_pages is not None:
+        return {k: list(prof.structured_pages.get(k) or ()) for k in ("toc", "index", "glossary")}
+
+    # Skip scanning completely when the entire book is already parsed and has a real sidebar TOC.
+    has_fallback_toc = not book.toc or all(
+        re.match(r"^Section\s+\d+\s+\(pp\.\s+\d+", t) for _l, t, _p in book.toc
+    )
+    if not has_fallback_toc and len(book.toc) >= 3 and all(ch.is_parsed for ch in book.chapters):
+        return found
+
     num_pages = len(book.chapters)
     front_indices = list(range(min(32, num_pages)))
     back_start = max(0, num_pages - 48)
@@ -783,8 +816,7 @@ def discover_structured_pdf_pages(book: Book) -> dict[str, list[int]]:
     hinted_indices = [
         i
         for i, ch in enumerate(book.chapters)
-        if ch.group_title
-        and any(k in ch.group_title.lower() for k in ("contents", "index", "glossary", "key terms"))
+        if ch.group_title and _STRUCTURED_GROUP_HINT_RE.match(ch.group_title.strip())
     ]
     seen_candidates: list[int] = []
     seen_set: set[int] = set()
@@ -793,30 +825,37 @@ def discover_structured_pdf_pages(book: Book) -> dict[str, list[int]]:
             seen_set.add(i)
             seen_candidates.append(i)
 
-    with pdf_doc_lock:
-        doc = get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
-        if doc is None:
-            return found
-        toc_seen = False
-        for p_idx in seen_candidates:
-            if p_idx >= len(doc):
-                continue
-            gt = book.chapters[p_idx].group_title
-            page = doc[p_idx]
-            spans = collect_page_spans(page)
-            kind = classify_pdf_page(
-                page,
-                gt,
-                allow_short_toc_continuation=(toc_seen and p_idx < 32),
-                spans=spans,
-            )
-            if kind in found:
-                found[kind].append(p_idx)
-                if kind == "toc":
-                    toc_seen = True
+    # Scan in small batches so pdf_doc_lock is released frequently for concurrent rendering/previews.
+    toc_seen = False
+    batch_size = 8
+    for start in range(0, len(seen_candidates), batch_size):
+        batch = seen_candidates[start : start + batch_size]
+        with pdf_doc_lock:
+            doc = get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
+            if doc is None:
+                return found
+            for p_idx in batch:
+                if p_idx >= len(doc):
+                    continue
+                gt = book.chapters[p_idx].group_title
+                page = doc[p_idx]
+                spans = collect_page_spans(page)
+                kind = classify_pdf_page(
+                    page,
+                    gt,
+                    allow_short_toc_continuation=(toc_seen and p_idx < 32),
+                    spans=spans,
+                )
+                if kind in found:
+                    found[kind].append(p_idx)
+                    if kind == "toc":
+                        toc_seen = True
 
     for k in found:
         found[k].sort()
+    if prof is not None and book_cache_dir(book.book_id).is_dir():
+        prof.structured_pages = {k: list(v) for k, v in found.items()}
+        save_book_profile(prof)
     return found
 
 
@@ -835,7 +874,7 @@ async def refine_book_toc_with_llm_async(
         return False
     book_gen = get_book_generation(book.book_id)
 
-    # 1. Parse and cache each discovered TOC page first (runs text-LLM refinement automatically).
+    # 1. Parse and cache each discovered TOC page first (populates _refined_toc_cache automatically).
     for p_idx in toc_pages:
         if get_book_generation(book.book_id) != book_gen:
             return False
@@ -858,39 +897,58 @@ async def refine_book_toc_with_llm_async(
     if not has_fallback_sections and len(book.toc) >= 3:
         return False
 
-    def _extract_raw_toc_pages() -> tuple[str | None, list[tuple[int, list[TocItem]]]]:
-        out: list[tuple[int, list[TocItem]]] = []
-        first_hd: str | None = None
-        with pdf_doc_lock:
-            doc = get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
-            if doc is None:
-                return None, out
-            for p_idx in toc_pages:
-                if not (0 <= p_idx < len(doc)):
-                    continue
-                hd, items = extract_toc_from_pdf_page(doc, doc[p_idx], book.book_id, outline_toc=book.toc)
-                if items:
-                    if first_hd is None and hd:
-                        first_hd = hd
-                    out.append((p_idx, items))
-        return first_hd, out
-
-    first_heading, raw_pages = await asyncio.to_thread(_extract_raw_toc_pages)
-    if not raw_pages:
-        return False
-
+    # Reuse already-refined TocItems from step 1 so we never call the TOC LLM twice for the same page.
     refined_pages: list[tuple[int, list[TocItem]]] = []
-    for p_idx, items in raw_pages:
-        toc_spec = [
-            (idx, it.level, it.title, str(it.pdf_page_idx + 1) if it.pdf_page_idx is not None else it.page_label)
-            for idx, it in enumerate(items)
-        ]
-        try:
-            decisions = await llm_refine_toc_items_async(toc_spec, page_heading=first_heading, llm_config=cfg)
-            refined = apply_toc_llm_refinement(items, decisions) if decisions else items
-        except Exception:
-            refined = items
-        refined_pages.append((p_idx, refined))
+    missing_pages: list[int] = []
+    first_heading: str | None = None
+    for p_idx in toc_pages:
+        cached_toc = _refined_toc_cache.get((book.book_id, p_idx, cfg.url.strip(), cfg.model.strip()))
+        if cached_toc is not None:
+            hd, items = cached_toc
+            if first_heading is None and hd:
+                first_heading = hd
+            if items:
+                refined_pages.append((p_idx, items))
+        else:
+            missing_pages.append(p_idx)
+
+    if missing_pages:
+        def _extract_raw_toc_pages() -> tuple[str | None, list[tuple[int, list[TocItem]]]]:
+            out: list[tuple[int, list[TocItem]]] = []
+            first_hd: str | None = None
+            with pdf_doc_lock:
+                doc = get_cached_pdf_doc(book.book_id, pdf_bytes=book.pdf_bytes)
+                if doc is None:
+                    return None, out
+                for p_idx in missing_pages:
+                    if not (0 <= p_idx < len(doc)):
+                        continue
+                    hd, items = extract_toc_from_pdf_page(doc, doc[p_idx], book.book_id, outline_toc=book.toc)
+                    if items:
+                        if first_hd is None and hd:
+                            first_hd = hd
+                        out.append((p_idx, items))
+            return first_hd, out
+
+        ext_hd, raw_pages = await asyncio.to_thread(_extract_raw_toc_pages)
+        if first_heading is None and ext_hd:
+            first_heading = ext_hd
+        for p_idx, items in raw_pages:
+            toc_spec = [
+                (idx, it.level, it.title, str(it.pdf_page_idx + 1) if it.pdf_page_idx is not None else it.page_label)
+                for idx, it in enumerate(items)
+            ]
+            try:
+                decisions = await llm_refine_toc_items_async(toc_spec, page_heading=first_heading, llm_config=cfg)
+                refined = apply_toc_llm_refinement(items, decisions) if decisions else items
+            except Exception:
+                refined = items
+            _cache_refined_toc(book.book_id, p_idx, cfg, first_heading, refined)
+            refined_pages.append((p_idx, refined))
+
+    if not refined_pages:
+        return False
+    refined_pages.sort(key=lambda item: item[0])
 
     new_sidebar = build_sidebar_toc_from_toc_pages(refined_pages, len(book.chapters), first_heading=first_heading)
     if len(new_sidebar) < 3 or get_book_generation(book.book_id) != book_gen:
@@ -1002,6 +1060,7 @@ async def _parse_pdf_page_impl(
                         )
                         if decisions:
                             refined_items = apply_toc_llm_refinement(plan.toc_items, decisions)
+                            _cache_refined_toc(book.book_id, page_idx, cfg, plan.toc_heading, refined_items)
                             chapter = render_toc_chapter(
                                 page_idx,
                                 existing.title,

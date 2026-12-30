@@ -91,6 +91,10 @@ class ParseQueueMixin:
         self.priority_structured_pages = set()
         self._queue_heap = []
         self._queue_heap_anchor = None
+        boot_task = getattr(self, "_bootstrap_task", None)
+        if boot_task is not None and not boot_task.done():
+            boot_task.cancel()
+        self._bootstrap_task = None
         for task in list(self.active_workers.values()):
             if not task.done():
                 task.cancel()

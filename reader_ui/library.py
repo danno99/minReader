@@ -353,8 +353,12 @@ class LibraryMixin:
             elif self.state.hardcover_auto_sync:
                 asyncio.create_task(self._auto_link_hc_bg(book.book_id, book.title))
 
+        prev_boot = getattr(self, "_bootstrap_task", None)
+        if prev_boot is not None and not prev_boot.done():
+            prev_boot.cancel()
+        self._bootstrap_task = None
         if book.source_format == "pdf" and has_pdf_source(book):
-            asyncio.create_task(self._bootstrap_structured_pages_bg(book))
+            self._bootstrap_task = asyncio.create_task(self._bootstrap_structured_pages_bg(book))
 
         tts_engine.warmup_in_background(self.state.voice)
 
@@ -391,7 +395,7 @@ class LibraryMixin:
                 len(index_pages),
             )
             self._set_priority_structured_pages(book, priority)
-            if toc_pages and self.state.llm_config.url:
+            if toc_pages and self.state.llm_config.url and not self.parse_paused:
                 updated = await refine_book_toc_with_llm_async(
                     book,
                     toc_pages,
@@ -404,6 +408,9 @@ class LibraryMixin:
             raise
         except Exception as exc:
             logger.debug("Structured page bootstrap skipped for %r: %s", book.title, exc)
+        finally:
+            if getattr(self, "_bootstrap_task", None) is asyncio.current_task():
+                self._bootstrap_task = None
 
     async def open_cached_book(self, book_id: str) -> None:
         self.book_generation += 1

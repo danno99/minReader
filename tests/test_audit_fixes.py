@@ -7,6 +7,8 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -887,6 +889,7 @@ class TestAuditFixes(unittest.TestCase):
 
                 # #2: Deleting book during TOC refinement must NOT recreate it on disk.
                 book_a.toc = []
+                parser._refined_toc_cache.clear()
 
                 async def _deleting_toc_llm(rows_spec, **_kw):
                     storage.delete_cached_book(book_a.book_id)
@@ -1060,6 +1063,105 @@ class TestAuditFixes(unittest.TestCase):
                         )
                 self.assertFalse(g_book.chapters[0].is_parsed)
                 storage.delete_cached_book(g_book.book_id)
+
+    def test_perf_optimizations_discovery_cache_single_toc_llm_bootstrap_cancel_and_lockfree_gen(self) -> None:
+        """#10, #11, #13, #14: Cached discovery, single TOC LLM call, tracked bootstrap cancel, non-blocking generation."""
+        # #14: get_book_generation() must not block when cache_write_lock is held by another thread.
+        acquired = threading.Event()
+        release = threading.Event()
+
+        def _hold_write_lock() -> None:
+            with storage.cache_write_lock:
+                acquired.set()
+                release.wait(timeout=3.0)
+
+        holder = threading.Thread(target=_hold_write_lock, daemon=True)
+        holder.start()
+        self.assertTrue(acquired.wait(timeout=2.0))
+        try:
+            t0 = time.perf_counter()
+            gen = storage.get_book_generation("nonexistent_book")
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(gen, 0)
+            self.assertLess(elapsed, 0.25)
+        finally:
+            release.set()
+            holder.join(timeout=2.0)
+
+        # #10 & #11: Strict heading hint ('Database indexing' ignored), cached discovery, and 1 TOC LLM call (not 2).
+        self.assertIsNone(parser._STRUCTURED_GROUP_HINT_RE.match("Database indexing"))
+        self.assertIsNotNone(parser._STRUCTURED_GROUP_HINT_RE.match("Index"))
+        self.assertIsNotNone(parser._STRUCTURED_GROUP_HINT_RE.match("Table of Contents"))
+        self.assertIsNotNone(parser._STRUCTURED_GROUP_HINT_RE.match("Glossary"))
+
+        doc = pymupdf.open()
+        for i in range(8):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((50, 70), f"Body page {i + 1}", fontsize=11)
+        p0 = doc[0]
+        p0.insert_text((50, 50), "Table of Contents", fontsize=14, fontname="hebo")
+        for idx, (title, dest) in enumerate([("Chapter 1", 2), ("Chapter 2", 4), ("Chapter 3", 6), ("Chapter 4", 7)]):
+            y = 90 + idx * 20
+            p0.insert_text((60, y), title, fontsize=10)
+            p0.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(60, y - 10, 220, y + 3), "page": dest})
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "perf_toc.pdf", save_cover=True)
+                book.toc = []
+                storage.save_cached_book(book)
+
+                # First discovery scans and persists into BookProfile.structured_pages; second call uses cache (0 classify calls).
+                found1 = parser.discover_structured_pdf_pages(book)
+                self.assertIn(0, found1["toc"])
+                with mock.patch.object(parser, "classify_pdf_page", side_effect=AssertionError("should use cached discovery")):
+                    found2 = parser.discover_structured_pdf_pages(book)
+                self.assertEqual(found1, found2)
+
+                # #11: refine_book_toc_with_llm_async invokes llm_refine_toc_items_async only ONCE per TOC page.
+                llm_calls = 0
+
+                async def _counting_toc_llm(rows_spec, **_kw):
+                    nonlocal llm_calls
+                    llm_calls += 1
+                    return {idx: (0, "H") for idx, *_ in rows_spec}
+
+                parser._refined_toc_cache.clear()
+                with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_counting_toc_llm):
+                    updated = asyncio.run(
+                        parser.refine_book_toc_with_llm_async(
+                            book,
+                            [0],
+                            llm_config=config.LLMConfig(url="http://mock:8080"),
+                        )
+                    )
+                self.assertTrue(updated)
+                self.assertEqual(llm_calls, 1)
+                storage.delete_cached_book(book.book_id)
+
+        # #13: _cancel_parse_tasks cancels and clears tracked _bootstrap_task.
+        async def _verify_bootstrap_cancel() -> None:
+            class _Q(ParseQueueMixin):
+                def __init__(self) -> None:
+                    self.pending_pages = set()
+                    self.force_vision_pages = set()
+                    self.active_workers = {}
+                    self.page_waiters = {}
+                    self._bootstrap_task = asyncio.create_task(asyncio.sleep(60))
+
+                def _update_header_status(self, **_kw) -> None:
+                    pass
+
+            q = _Q()
+            t = q._bootstrap_task
+            q._cancel_parse_tasks()
+            self.assertIsNone(q._bootstrap_task)
+            with self.assertRaises(asyncio.CancelledError):
+                await t
+
+        asyncio.run(_verify_bootstrap_cancel())
 
 
 if __name__ == "__main__":

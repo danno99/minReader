@@ -40,6 +40,7 @@ _pending_compactions: dict[tuple[str, str], tuple[Book, int]] = {}  # (book_id, 
 _meta_debouncer_thread: threading.Thread | None = None
 _delta_counts: dict[tuple[str, str], int] = {}
 _parsed_page_sets: dict[tuple[str, str], set[int]] = {}
+_gen_lock = threading.Lock()
 _book_generations: dict[str, int] = {}
 _DELTA_COMPACT_THRESHOLD = 48
 
@@ -58,8 +59,8 @@ def _compact_threshold(total_chapters: int) -> int:
 
 
 def get_book_generation(book_id: str) -> int:
-    """Return the current deletion-generation token for book_id (incremented whenever deleted)."""
-    with cache_write_lock:
+    """Return the current deletion-generation token for book_id without acquiring cache_write_lock."""
+    with _gen_lock:
         return _book_generations.get(book_id, 0)
 
 
@@ -692,7 +693,8 @@ def delete_cached_book(sha256_hex: str) -> None:
     for key in [k for k in _page_locks if k[0] == sha256_hex]:
         _page_locks.pop(key, None)
     with cache_write_lock:
-        _book_generations[sha256_hex] = _book_generations.get(sha256_hex, 0) + 1
+        with _gen_lock:
+            _book_generations[sha256_hex] = _book_generations.get(sha256_hex, 0) + 1
         for key in [k for k in _delta_counts if k[0] == sha256_hex]:
             _delta_counts.pop(key, None)
         for key in [k for k in _parsed_page_sets if k[0] == sha256_hex]:
