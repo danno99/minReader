@@ -59,6 +59,7 @@ from storage import (
     load_cached_book,
     pdf_doc_lock,
     save_cached_book,
+    save_cached_book_toc,
     save_cached_chapter,
     save_cover_from_image_bytes,
     save_cover_from_pdf_doc,
@@ -832,9 +833,12 @@ async def refine_book_toc_with_llm_async(
     cfg = llm_config or LLMConfig()
     if not cfg.url:
         return False
+    book_gen = get_book_generation(book.book_id)
 
     # 1. Parse and cache each discovered TOC page first (runs text-LLM refinement automatically).
     for p_idx in toc_pages:
+        if get_book_generation(book.book_id) != book_gen:
+            return False
         if 0 <= p_idx < len(book.chapters) and not book.chapters[p_idx].is_parsed:
             try:
                 await parse_pdf_page_async(
@@ -889,14 +893,21 @@ async def refine_book_toc_with_llm_async(
         refined_pages.append((p_idx, refined))
 
     new_sidebar = build_sidebar_toc_from_toc_pages(refined_pages, len(book.chapters), first_heading=first_heading)
-    if len(new_sidebar) < 3:
+    if len(new_sidebar) < 3 or get_book_generation(book.book_id) != book_gen:
         return False
 
     book.toc = new_sidebar
     grouped = _build_pdf_chapter_groups(new_sidebar, len(book.chapters))
     for ch, grp in zip(book.chapters, grouped):
         ch.group_title = grp.group_title
-    await asyncio.to_thread(save_cached_book, book, target_language=target_language)
+    saved = await asyncio.to_thread(
+        save_cached_book_toc,
+        book,
+        target_language=target_language,
+        expected_generation=book_gen,
+    )
+    if not saved:
+        return False
     logger.info(
         "Refined sidebar TOC for %r via LLM (%d entries from %d TOC pages)",
         book.title,
@@ -1059,6 +1070,7 @@ async def _parse_pdf_page_impl(
                 md_text = plan.glossary_text
                 parse_kind = "direct-glossary"
                 parse_source = "glossary"
+                need_translation = not is_original_language(target_language)
                 if cfg.url and plan.glossary_text:
                     try:
                         formatted = await llm_format_glossary_page_async(
@@ -1070,8 +1082,14 @@ async def _parse_pdf_page_impl(
                             md_text = formatted.strip()
                             parse_kind = "llm-glossary"
                             parse_source = f"llm-glossary:{model_tag}" if model_tag else "llm-glossary"
+                        elif need_translation:
+                            raise RuntimeError("Glossary translation returned empty response")
                     except Exception as exc:
+                        if need_translation:
+                            raise
                         logger.info("Glossary text LLM formatting unavailable on page %d; using direct glossary (%s)", page_idx + 1, exc)
+                elif need_translation:
+                    raise RuntimeError("Glossary translation requires a configured LLM endpoint")
             elif plan.mode == "direct-regions":
                 parse_kind = "direct-regions"
                 parse_source = "text"
@@ -1219,22 +1237,24 @@ async def parse_pdf_page_async(
         )
         _inflight_page_parses[dedup_key] = entry
     entry.waiters += 1
+    cancelled = False
     try:
         chapter, page_media = await asyncio.shield(entry.task)
     except asyncio.CancelledError:
-        entry.waiters -= 1
-        if entry.waiters <= 0 and not entry.task.done():
-            entry.task.cancel()
+        cancelled = True
         raise
     else:
-        entry.waiters -= 1
         if book.chapters[page_idx] is not chapter:
+            chapter = Chapter.from_dict(chapter.to_dict())
             book.chapters[page_idx] = chapter
         if page_media:
             for _mid, item in page_media:
                 book.add_page_media(page_idx, item)
         return chapter
     finally:
+        entry.waiters -= 1
+        if cancelled and entry.waiters <= 0 and not entry.task.done():
+            entry.task.cancel()
         if entry.waiters <= 0 and _inflight_page_parses.get(dedup_key) is entry:
             _inflight_page_parses.pop(dedup_key, None)
 

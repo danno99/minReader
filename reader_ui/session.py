@@ -274,11 +274,12 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         if self._is_synth_loaded(ch, sent_id):
             start_sec = self._word_start_sec(self.state.loaded_synth, word_id)
             self.state.sentence_idx = sent_id
+            self.is_synthesizing = False
             self.state.is_playing = should_play
             self.update_play_button()
             self.js(
                 f"window.minReader.seekWithinCurrent("
-                f"{start_sec:.4f}, {self.state.chapter_idx}, {word_id}, {'true' if should_play else 'false'});"
+                f"{start_sec:.4f}, {self.state.chapter_idx}, {word_id}, {'true' if should_play else 'false'}, {self.state.synth_generation});"
             )
             return
 
@@ -338,9 +339,10 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             return
 
         if self._is_synth_loaded(ch, self.state.sentence_idx):
+            self.is_synthesizing = False
             self.state.is_playing = True
             self.update_play_button()
-            self.js("window.minReader.play();")
+            self.js(f"window.minReader.play({self.state.synth_generation});")
             self.prefetch_next()
         else:
             await self.load_and_play_sentence(self.state.sentence_idx, target_word_id=self.state.word_id, auto_play=True)
@@ -498,12 +500,15 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.state.sentence_idx = 0
         self.state.word_id = 0
         self.state.loaded_synth = None
+        self.is_synthesizing = False
         self.state.synth_generation += 1
         gen = self.state.synth_generation
         if not (seamless and ch.is_parsed):
             self.state.is_playing = False
             self.update_play_button()
             self.js("window.minReader.stop();")
+        else:
+            self.update_play_button()
 
         self.book_title_label.set_text(self.state.book.title)
         self._sync_canvas_format()

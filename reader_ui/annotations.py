@@ -252,18 +252,30 @@ class AnnotationsMixin:
         self.state.word_id = target_wid
         self.js(f"window.minReader.jumpToWord({ch_idx}, {target_wid});")
 
+    def invalidate_search_cache(self, ch_idx: int | None = None) -> None:
+        """Invalidate cached normalized search text for one chapter or the entire book."""
+        cache = getattr(self, "_search_text_cache", None)
+        if cache is None:
+            return
+        if ch_idx is None:
+            cache.clear()
+        else:
+            cache.pop(ch_idx, None)
+
     def _get_chapter_search_entry(self, book_id: str, ch_idx: int, ch) -> tuple[str, list[tuple[object, str]]]:
-        """Return cached (joined_lower, [(sent, sent_lower), ...]) for a parsed chapter."""
-        if getattr(self, "_search_cache_book_id", None) != book_id:
-            self._search_cache_book_id = book_id
-            self._search_text_cache: dict[tuple[int, int], tuple[str, list[tuple[object, str]]]] = {}
-        cache_key = (ch_idx, id(ch))
-        entry = self._search_text_cache.get(cache_key)
-        if entry is None:
-            pairs = [(sent, sent.text.lower()) for sent in ch.sentences]
-            entry = ("\n".join(s_lo for _, s_lo in pairs), pairs)
-            self._search_text_cache[cache_key] = entry
-        return entry
+        """Return cached (joined_lower, [(sent, sent_lower), ...]) for a parsed chapter, safe against object ID reuse."""
+        lang = getattr(self.state, "target_language", "")
+        scope = (book_id, lang)
+        if getattr(self, "_search_cache_scope", None) != scope:
+            self._search_cache_scope = scope
+            self._search_text_cache: dict[int, tuple[object, str, list[tuple[object, str]]]] = {}
+        cached = self._search_text_cache.get(ch_idx)
+        if cached is not None and cached[0] is ch:
+            return cached[1], cached[2]
+        pairs = [(sent, sent.text.lower()) for sent in ch.sentences]
+        joined = "\n".join(s_lo for _, s_lo in pairs)
+        self._search_text_cache[ch_idx] = (ch, joined, pairs)
+        return joined, pairs
 
     def on_search_change(self, e) -> None:
         query = (e.value or "").strip()
@@ -377,15 +389,26 @@ class AnnotationsMixin:
                 self._refresh_notes_panel(force=True)
 
     async def _flush_annotations_saves(self) -> None:
-        """Persist queued annotation snapshots sequentially so concurrent edits never complete out of order."""
+        """Persist queued annotation snapshots sequentially, 3-way merging against concurrent tab edits."""
         try:
             while True:
                 pending = getattr(self, "_pending_annotations_save", None)
                 if pending is None:
                     break
                 self._pending_annotations_save = None
-                book_id, snap, gen = pending
-                await asyncio.to_thread(save_annotations, book_id, snap, expected_generation=gen)
+                book_id, snap, base_snap, gen = pending
+                merged = await asyncio.to_thread(
+                    save_annotations,
+                    book_id,
+                    snap,
+                    base=base_snap,
+                    expected_generation=gen,
+                )
+                if self.state.book.book_id == book_id:
+                    self._annotations_base_snap = {
+                        "bookmarks": [dict(b) for b in merged.get("bookmarks", ())],
+                        "highlights": [dict(h) for h in merged.get("highlights", ())],
+                    }
         finally:
             self._annotations_save_task = None
 
@@ -397,7 +420,8 @@ class AnnotationsMixin:
                 "bookmarks": [dict(b) for b in self.book_annotations["bookmarks"]],
                 "highlights": [dict(h) for h in self.book_annotations["highlights"]],
             }
-            self._pending_annotations_save = (book_id, snap, get_book_generation(book_id))
+            base_snap = getattr(self, "_annotations_base_snap", None)
+            self._pending_annotations_save = (book_id, snap, base_snap, get_book_generation(book_id))
             task = getattr(self, "_annotations_save_task", None)
             if task is None or task.done():
                 self._annotations_save_task = asyncio.create_task(self._flush_annotations_saves())

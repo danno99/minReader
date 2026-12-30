@@ -423,10 +423,11 @@
       } catch (e) {}
     },
 
-    seekWithinCurrent(startSec, chapterIdx, wordId, autoPlay) {
+    seekWithinCurrent(startSec, chapterIdx, wordId, autoPlay, gen) {
       const audio = getAudio();
       if (!audio) return;
       state.playingChapterIdx = chapterIdx;
+      if (typeof gen === 'number') state.audioGen = gen;
       const myAudioGen = state.audioGen;
       ensureChapterReady(chapterIdx, 3, 5).then(() => {
         if (state.audioGen === myAudioGen) setHighlight(chapterIdx, wordId, true);
@@ -437,7 +438,8 @@
       if (autoPlay && audio.paused) playAudioElement(audio, myAudioGen);
     },
 
-    play() {
+    play(gen) {
+      if (typeof gen === 'number') state.audioGen = gen;
       const audio = getAudio();
       if (audio && audio.src) playAudioElement(audio, state.audioGen);
     },

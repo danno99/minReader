@@ -264,6 +264,8 @@ class ParseQueueMixin:
         else:
             self.force_vision_pages.discard(idx)
         prev_chapter.is_parsed = False
+        if hasattr(self, "invalidate_search_cache"):
+            self.invalidate_search_cache(idx)
         try:
             await self.render_chapter(idx, preserve_scroll_dom=True)
         finally:

@@ -835,6 +835,232 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertIn("This book was set in Palatino", md)
                 storage.delete_cached_book(book.book_id)
 
+    def test_toc_refinement_preserves_other_tab_pages_and_respects_delete(self) -> None:
+        """#1 & #2: TOC refinement merges concurrent page deltas and never recreates a deleted book."""
+        doc = pymupdf.open()
+        for i in range(10):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((50, 70), f"Body page {i + 1}", fontsize=11)
+        p0 = doc[0]
+        p0.insert_text((50, 50), "Table of Contents", fontsize=14, fontname="hebo")
+        for idx, (title, dest) in enumerate([("Chapter 1", 2), ("Chapter 2", 5), ("Chapter 3", 8)]):
+            y = 90 + idx * 20
+            p0.insert_text((60, y), title, fontsize=10)
+            p0.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(60, y - 10, 220, y + 3), "page": dest})
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book_a = parser.open_pdf_lazy(pdf_bytes, "toc_race.pdf")
+                book_a.toc = []
+                storage.save_cached_book(book_a)
+
+                # Simulate Tab B saving page 6 while Tab A refines the TOC.
+                book_b = storage.load_cached_book(book_a.book_id)
+                assert book_b is not None
+                book_b.chapters[6] = Chapter(
+                    chapter_id=6,
+                    title="Page 7",
+                    sentences=[Sentence(0, "Tab B page six.", 0, 4)],
+                    is_parsed=True,
+                    rendered_html="<p>Tab B page six.</p>",
+                )
+                storage.save_cached_chapter(book_b, 6)
+
+                async def _fake_toc_llm(rows_spec, **_kw):
+                    return {idx: (0, "H") for idx, *_ in rows_spec}
+
+                with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_fake_toc_llm):
+                    updated = asyncio.run(
+                        parser.refine_book_toc_with_llm_async(
+                            book_a,
+                            [0],
+                            llm_config=config.LLMConfig(url="http://mock:8080"),
+                        )
+                    )
+                self.assertTrue(updated)
+                reloaded = storage.load_cached_book(book_a.book_id)
+                assert reloaded is not None
+                self.assertTrue(reloaded.chapters[6].is_parsed)
+                self.assertEqual(reloaded.chapters[6].sentences[0].text, "Tab B page six.")
+
+                # #2: Deleting book during TOC refinement must NOT recreate it on disk.
+                book_a.toc = []
+
+                async def _deleting_toc_llm(rows_spec, **_kw):
+                    storage.delete_cached_book(book_a.book_id)
+                    return {idx: (0, "H") for idx, *_ in rows_spec}
+
+                with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_deleting_toc_llm):
+                    updated2 = asyncio.run(
+                        parser.refine_book_toc_with_llm_async(
+                            book_a,
+                            [0],
+                            llm_config=config.LLMConfig(url="http://mock:8080"),
+                        )
+                    )
+                self.assertFalse(updated2)
+                self.assertFalse(storage.book_cache_dir(book_a.book_id).exists())
+
+    def test_failed_parse_tasks_do_not_leak_and_dedup_chapters_are_independent(self) -> None:
+        """#3 & #8: Failed parse tasks evict cleanly from _inflight_page_parses; deduped tabs get distinct Chapters."""
+        doc = pymupdf.open()
+        for i in range(2):
+            pg = doc.new_page(width=595, height=842)
+            pg.insert_text((50, 80), f"Sample body paragraph on page {i + 1} for deduplication testing.", fontsize=11)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book1 = parser.open_pdf_lazy(pdf_bytes, "leak_test.pdf")
+                book2 = parser.open_pdf_lazy(pdf_bytes, "leak_test.pdf")
+
+                async def _fail_impl(*_a, **_kw):
+                    raise RuntimeError("LLM down")
+
+                parser._inflight_page_parses.clear()
+                with mock.patch.object(parser, "_parse_pdf_page_impl", side_effect=_fail_impl):
+                    for _ in range(10):
+                        with self.assertRaises(RuntimeError):
+                            asyncio.run(parser.parse_pdf_page_async(book1, 0))
+                self.assertEqual(len(parser._inflight_page_parses), 0)
+
+                # #8: Two tabs deduplicating page 0 get independent mutable Chapter instances.
+                async def _run_dedup():
+                    return await asyncio.gather(
+                        parser.parse_pdf_page_async(book1, 0, llm_config=config.LLMConfig(url="")),
+                        parser.parse_pdf_page_async(book2, 0, llm_config=config.LLMConfig(url="")),
+                    )
+
+                ch1, ch2 = asyncio.run(_run_dedup())
+                self.assertIsNot(ch1, ch2)
+                ch1.is_parsed = False
+                self.assertTrue(ch2.is_parsed)
+                storage.delete_cached_book(book1.book_id)
+
+    def test_tts_generation_sync_loading_reset_search_cache_and_cross_tab_annotations(self) -> None:
+        """#4, #5, #6, #7, #9: TTS sync/loading, search cache identity, annotation 3-way merge, and glossary translation."""
+        # #4 & #5: Verify play() receives synth_generation after pause, and render_chapter clears is_synthesizing.
+        from reader_ui.session import ReaderSession
+
+        js_calls: list[str] = []
+
+        class _DummyBtn:
+            def props(self, *_a, **_kw):
+                pass
+
+        class _DummySession(ReaderSession):
+            def __init__(self) -> None:
+                self.state = config.ReaderState()
+                self.state.book = Book(
+                    book_id="b1",
+                    title="T",
+                    source_format="epub",
+                    chapters=[
+                        Chapter(0, "C1", [Sentence(0, "Hello world.", 0, 2)], is_parsed=True),
+                        Chapter(1, "C2", [Sentence(0, "Second chapter.", 0, 2)], is_parsed=True),
+                    ],
+                )
+                self.state.loaded_synth = type(
+                    "Synth", (), {"book_id": "b1", "chapter_id": 0, "sentence_id": 0, "voice": self.state.voice}
+                )()
+                self.state.is_playing = True
+                self.state.synth_generation = 5
+                self.is_synthesizing = True
+                self.play_btn = _DummyBtn()
+                self.nav_back = []
+                self.nav_forward = []
+                self.pending_pages = set()
+                self.active_workers = {}
+                self.book_title_label = type("L", (), {"set_text": lambda *_a: None})()
+
+            def js(self, code: str) -> None:
+                js_calls.append(code)
+
+            def _maybe_schedule_hc_sync(self) -> None:
+                pass
+
+            def prefetch_next(self, lookahead: int = 3) -> None:
+                pass
+
+            def _sync_canvas_format(self) -> None:
+                pass
+
+            def _set_active_chapter_button(self, _i: int) -> None:
+                pass
+
+            def update_page_nav(self) -> None:
+                pass
+
+        sess = _DummySession()
+        # Pause increments synth_generation to 6 and clears is_synthesizing
+        asyncio.run(sess.toggle_play())
+        self.assertEqual(sess.state.synth_generation, 6)
+        self.assertFalse(sess.is_synthesizing)
+        # Resume passes gen=6 to JS play(6) so audio-ended matches!
+        asyncio.run(sess.toggle_play())
+        self.assertTrue(any("window.minReader.play(6)" in c for c in js_calls))
+
+        # #5: Navigating to chapter 1 during synthesis clears is_synthesizing
+        sess.is_synthesizing = True
+        asyncio.run(sess.render_chapter(1, record_history=False))
+        self.assertFalse(sess.is_synthesizing)
+
+        # #6: Search cache returns fresh text when chapter is replaced at the same index
+        ann_mixin = AnnotationsMixin()
+        ann_mixin.state = config.ReaderState()
+        ch_old = Chapter(0, "P1", [Sentence(0, "old alpha text", 0, 3)], is_parsed=True)
+        ch_new = Chapter(0, "P1", [Sentence(0, "new beta text", 0, 3)], is_parsed=True)
+        joined_old, _ = ann_mixin._get_chapter_search_entry("b1", 0, ch_old)
+        self.assertIn("alpha", joined_old)
+        joined_new, _ = ann_mixin._get_chapter_search_entry("b1", 0, ch_new)
+        self.assertIn("beta", joined_new)
+        self.assertNotIn("alpha", joined_new)
+
+        # #7: Cross-tab 3-way annotation merge retains bookmarks from both tabs & honors deletes
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                bid = "a" * 64
+                base = {"bookmarks": [], "highlights": []}
+                storage.save_annotations(bid, {"bookmarks": [{"chapter_idx": 5, "label": "P6"}], "highlights": []}, base=base)
+                storage.save_annotations(bid, {"bookmarks": [{"chapter_idx": 10, "label": "P11"}], "highlights": []}, base=base)
+                loaded = storage.load_annotations(bid)
+                bm_idxs = {b["chapter_idx"] for b in loaded["bookmarks"]}
+                self.assertEqual(bm_idxs, {5, 10})
+                # Deleting bookmark 5 with base containing {5} removes 5 while keeping 10
+                storage.save_annotations(bid, {"bookmarks": [], "highlights": []}, base={"bookmarks": [{"chapter_idx": 5}], "highlights": []})
+                loaded2 = storage.load_annotations(bid)
+                self.assertEqual({b["chapter_idx"] for b in loaded2["bookmarks"]}, {10})
+
+        # #9: Failed glossary translation raises instead of caching English text under Spanish
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((50, 60), "Glossary", fontsize=16, fontname="hebo")
+        for idx, (term, dfn) in enumerate([("API", "Interface."), ("CPU", "Processor."), ("GPU", "Graphics."), ("RAM", "Memory.")]):
+            p.insert_text((50, 100 + idx * 20), f"{term}  {dfn}", fontsize=10)
+        g_bytes = doc.tobytes()
+        doc.close()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                g_book = parser.open_pdf_lazy(g_bytes, "gloss_es.pdf")
+
+                async def _fail_es(*_a, **_kw):
+                    raise RuntimeError("LLM offline")
+
+                with mock.patch.object(parser, "llm_format_glossary_page_async", side_effect=_fail_es):
+                    with self.assertRaises(RuntimeError):
+                        asyncio.run(
+                            parser.parse_pdf_page_async(
+                                g_book,
+                                0,
+                                llm_config=config.LLMConfig(url="http://mock:8080"),
+                                target_language="Spanish",
+                            )
+                        )
+                self.assertFalse(g_book.chapters[0].is_parsed)
+                storage.delete_cached_book(g_book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

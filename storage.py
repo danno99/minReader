@@ -363,6 +363,44 @@ def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Pat
         return dest
 
 
+def save_cached_book_toc(
+    book: Book,
+    target_language: str = DEFAULT_LANGUAGE,
+    *,
+    expected_generation: int | None = None,
+) -> bool:
+    """Update a cached book's TOC and chapter group_titles without losing concurrent page deltas or recreating deleted books."""
+    lang_key = (book.book_id, _lang_slug(target_language))
+    with cache_write_lock:
+        if expected_generation is not None and _book_generations.get(book.book_id, 0) != expected_generation:
+            return False
+        if not book_cache_dir(book.book_id).is_dir():
+            return False
+        media_dir = book_media_dir(book.book_id)
+        base_path = book_cache_path(book.book_id, target_language=target_language)
+        merged = _load_merged_book_dict_unlocked(book.book_id, target_language=target_language)
+        if merged is None:
+            merged = book.to_dict(media_dir=media_dir)
+        merged["toc"] = [list(item) for item in book.toc]
+        raw_chs = merged.get("chapters")
+        if isinstance(raw_chs, list):
+            for idx, ch in enumerate(book.chapters):
+                if idx < len(raw_chs) and isinstance(raw_chs[idx], dict):
+                    raw_chs[idx]["group_title"] = ch.group_title
+            pset = {i for i, c in enumerate(raw_chs) if isinstance(c, dict) and c.get("is_parsed", True)}
+            _parsed_page_sets[lang_key] = pset
+            merged_parsed: int | None = len(pset)
+        else:
+            merged_parsed = None
+        atomic_write_json(base_path, merged)
+        pages_dir = book_pages_dir(book.book_id, target_language=target_language)
+        if pages_dir.is_dir():
+            shutil.rmtree(pages_dir, ignore_errors=True)
+        _delta_counts[lang_key] = 0
+        _write_book_meta(book, parsed_chapters=merged_parsed, target_language=target_language)
+        return True
+
+
 def save_cached_chapter(
     book: Book,
     page_idx: int,
@@ -531,25 +569,58 @@ def load_annotations(sha256_hex: str) -> dict:
     }
 
 
+def _bm_key(b: dict) -> int:
+    return int(b.get("chapter_idx", -1))
+
+
+def _hl_key(h: dict) -> str:
+    hid = str(h.get("id") or "").strip()
+    if hid:
+        return hid
+    return f"{h.get('chapter_idx', -1)}:{h.get('w0', -1)}:{h.get('w1', -1)}"
+
+
 def save_annotations(
     sha256_hex: str,
     data: dict,
     *,
+    base: dict | None = None,
     expected_generation: int | None = None,
-) -> None:
-    """Persist a book's bookmarks and highlights atomically."""
+) -> dict:
+    """Persist a book's bookmarks and highlights atomically, merging concurrent cross-tab edits when base is provided."""
+    cur_bms = [dict(b) for b in (data.get("bookmarks") or [])]
+    cur_hls = [dict(h) for h in (data.get("highlights") or [])]
     if not is_safe_book_id(sha256_hex):
-        return
+        return {"bookmarks": cur_bms, "highlights": cur_hls}
     with cache_write_lock:
         if expected_generation is not None and _book_generations.get(sha256_hex, 0) != expected_generation:
-            return
-        atomic_write_json(
-            book_annotations_path(sha256_hex),
-            {
-                "bookmarks": list(data.get("bookmarks") or []),
-                "highlights": list(data.get("highlights") or []),
-            },
-        )
+            return {"bookmarks": cur_bms, "highlights": cur_hls}
+        path = book_annotations_path(sha256_hex)
+        if base is not None:
+            disk = read_json_dict(path) or {"bookmarks": [], "highlights": []}
+            disk_bms = [dict(b) for b in (disk.get("bookmarks") or [])]
+            disk_hls = [dict(h) for h in (disk.get("highlights") or [])]
+
+            base_bm_keys = {_bm_key(b) for b in (base.get("bookmarks") or [])}
+            cur_bm_map = {_bm_key(b): b for b in cur_bms}
+            removed_bms = base_bm_keys - set(cur_bm_map.keys())
+            merged_bm_map = {_bm_key(b): b for b in disk_bms if _bm_key(b) not in removed_bms}
+            merged_bm_map.update(cur_bm_map)
+            final_bms = list(merged_bm_map.values())
+
+            base_hl_keys = {_hl_key(h) for h in (base.get("highlights") or [])}
+            cur_hl_map = {_hl_key(h): h for h in cur_hls}
+            removed_hls = base_hl_keys - set(cur_hl_map.keys())
+            merged_hl_map = {_hl_key(h): h for h in disk_hls if _hl_key(h) not in removed_hls}
+            merged_hl_map.update(cur_hl_map)
+            final_hls = list(merged_hl_map.values())
+        else:
+            final_bms = cur_bms
+            final_hls = cur_hls
+
+        payload = {"bookmarks": final_bms, "highlights": final_hls}
+        atomic_write_json(path, payload)
+        return payload
 
 
 def render_pdf_page_image(book_id: str, page_idx: int, dpi: int = 150) -> bytes | None:

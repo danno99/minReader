@@ -332,6 +332,11 @@ class LibraryMixin:
             from_cache,
         )
         self.book_annotations = load_annotations(book.book_id)
+        self._annotations_base_snap = {
+            "bookmarks": [dict(b) for b in self.book_annotations["bookmarks"]],
+            "highlights": [dict(h) for h in self.book_annotations["highlights"]],
+        }
+        self.invalidate_search_cache()
         self._rebuild_bookmark_index()
         self._hide_library()
         self.book_title_label.set_text(book.title)
