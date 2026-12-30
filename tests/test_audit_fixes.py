@@ -2116,6 +2116,31 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertIn("### Checking Whether Python 3 Is Installed\n\nOpen a terminal window", md)
                 storage.delete_cached_book(book.book_id)
 
+    def test_left_margin_dark_note_badge_renders_as_callout(self) -> None:
+        """A left-margin dark pill badge (e.g. No Starch Press [NOTE] beside italic text) renders as a callout."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((110, 120), "Python is not installed by default on the latest versions of macOS, so you will", fontsize=10.5, fontname="helv")
+        p.insert_text((110, 134), "need to install it if you have not already done so before starting this chapter.", fontsize=10.5, fontname="helv")
+        # Dark filled [NOTE] pill in left margin (vector glyph / no text layer) beside italic note paragraph
+        p.draw_rect(pymupdf.Rect(58, 152, 98, 165), color=(0, 0, 0), fill=(0, 0, 0))
+        p.insert_text((110, 162), "Python 2 was included on older versions of macOS, but it is an outdated", fontsize=10.0, fontname="heit")
+        p.insert_text((110, 175), "version that you should not use.", fontsize=10.0, fontname="heit")
+        p.insert_text((110, 200), "Checking Whether Python 3 Is Installed", fontsize=10.5, fontname="hebo")
+        p.insert_text((110, 214), "Open a terminal window by going to Applications and Utilities to launch Terminal.", fontsize=10.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "nostarch_note.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("> **Note**\n>\n> *Python 2 was included on older versions of macOS", md)
+                self.assertIn("version that you should not use.*", md)
+                storage.delete_cached_book(book.book_id)
+
     def test_visible_viewport_pages_prioritized_ahead_of_structured_pages(self) -> None:
         """Current page and next 2 visible pages parse ahead of background TOC/Index priority pages."""
         class _DummyQueue(ParseQueueMixin):

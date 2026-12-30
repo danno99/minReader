@@ -2123,6 +2123,52 @@ def _extract_page_regions(
     line_is_code = [_is_code_line(ln[4]) for ln in merged]
     all_prose_boxes = [(ln[0], ln[1], ln[2], ln[3]) for ln, is_c in zip(merged, line_is_code) if not is_c]
 
+    # Detect left-margin solid dark callout badges (e.g. No Starch Press black "[ NOTE ]" pill beside italic text)
+    # directly so they render consistently as callout blockquotes without needing a Conventions icon or Vision.
+    admonitions = list(admonitions)
+    all_icon_rects = list(all_icon_rects)
+    if drawings and all_prose_boxes:
+        est_left_x = min(b[0] for b in all_prose_boxes if (b[2] - b[0]) >= 60.0) if any((b[2] - b[0]) >= 60.0 for b in all_prose_boxes) else 0.0
+        for d in drawings:
+            dr = d.get("rect")
+            fill = d.get("fill")
+            if (
+                dr is None
+                or fill is None
+                or not all(float(c) <= 0.35 for c in fill)
+                or not (16.0 <= dr.width <= 76.0 and 8.0 <= dr.height <= 26.0)
+                or _inside_accounted(dr)
+                or any(not (dr & ir).is_empty for ir in all_icon_rects)
+            ):
+                continue
+            if est_left_x <= 0.0 or not ((est_left_x - 96.0) <= dr.x0 and dr.x1 <= (est_left_x - 2.0)):
+                continue
+            adj_line = next(
+                (
+                    ln
+                    for ln, is_c in zip(merged, line_is_code)
+                    if not is_c
+                    and (dr.x1 - 4.0) <= ln[0] <= (dr.x1 + 52.0)
+                    and (dr.y0 - 8.0) <= ln[1] <= (dr.y1 + 8.0)
+                ),
+                None,
+            )
+            if adj_line is None:
+                continue
+            badge_txt = ""
+            try:
+                badge_txt = "".join(page.get_text("text", clip=dr + (-2, -2, 2, 2)).split()).rstrip(":!").lower()
+            except Exception:
+                pass
+            if badge_txt in ("note", "tip", "warning", "caution", "important"):
+                badge_lbl = badge_txt.title()
+            elif not badge_txt and all(s[4] or not s[0].strip() for s in adj_line[4]):
+                badge_lbl = "Note"
+            else:
+                continue
+            admonitions.append((dr, badge_lbl))
+            all_icon_rects.append(dr)
+
     def _beside_icon(lx0: float, ly0: float, ly1: float) -> bool:
         return bool(all_icon_rects) and any(
             (ir.x1 - 8.0) <= lx0 <= (ir.x1 + 96.0)
