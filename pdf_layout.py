@@ -91,7 +91,8 @@ _BULLET_PREFIX_RE = re.compile(r"^([•▪▸◦‣●○■□❖➤➢✓✔]\
 _ORDERED_PREFIX_RE = re.compile(r"^(?:\((\d+)\)|(\d+)[.)])\s+(.*)$")
 _SUP_FOOTNOTE_RE = re.compile(r"^[\d,\s\-–—†‡*]+$")
 _FOOTNOTE_ITEM_RE = re.compile(r"^(\d{1,3}|[†‡*])\s+(.+)$")
-_TRAILING_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})-$")
+_TRAILING_HYPHEN_RE = re.compile(r"([A-Za-z]{2,})[-\u2010\u2011]$")
+_LINE_BREAK_HYPHENS = ("-", "\u2010", "\u2011")
 _URL_WRAP_ITALIC_RE = re.compile(r"https?://(?:\S*[/-])?\*$")
 _URL_WRAP_PLAIN_RE = re.compile(r"https?://(?:\S*[/-])?$")
 _KEEP_HYPHEN_PREFIXES = frozenset({
@@ -213,6 +214,7 @@ def join_prose_lines(prev_md: str, next_md: str) -> str:
         return next_clean
     sp_idx = prev_md.rfind(" ")
     tail_raw = prev_md[sp_idx + 1 :] if sp_idx >= 0 else prev_md
+    ends_with_soft_hyphen = tail_raw.endswith("\u00ad")
     if "\u00ad" in tail_raw:
         tail = tail_raw.replace("\u00ad", "")
         prev_prefix = (prev_md[: sp_idx + 1] if sp_idx >= 0 else "") + tail
@@ -223,11 +225,13 @@ def join_prose_lines(prev_md: str, next_md: str) -> str:
         return prev_prefix[:-1] + next_clean[1:]
     if "://" in tail and _URL_WRAP_PLAIN_RE.search(tail):
         return prev_prefix + next_clean
-    if tail.endswith("-") and next_clean and next_clean[0].islower():
+    if ends_with_soft_hyphen and next_clean and next_clean[0].islower():
+        return prev_prefix + next_clean
+    if tail.endswith(_LINE_BREAK_HYPHENS) and next_clean and next_clean[0].islower():
         m = _TRAILING_HYPHEN_RE.search(tail)
         if m:
             if m.group(1).lower() in _KEEP_HYPHEN_PREFIXES:
-                return prev_prefix + next_clean
+                return prev_prefix[:-1] + "-" + next_clean
             return prev_prefix[:-1] + next_clean
     return f"{prev_prefix} {next_clean}"
 

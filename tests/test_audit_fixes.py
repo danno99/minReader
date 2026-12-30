@@ -1751,6 +1751,13 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertIn("end-of-sequence", spoken)
                 storage.delete_cached_book(book.book_id)
 
+    def test_join_prose_lines_unicode_hyphens(self) -> None:
+        """Unicode hyphens (U+2010/U+2011) and soft hyphens (U+00AD) at line breaks dehyphenate cleanly."""
+        self.assertEqual(pdf_layout.join_prose_lines("data labeling is expen\u2010", "sive."), "data labeling is expensive.")
+        self.assertEqual(pdf_layout.join_prose_lines("data labeling is expen\u2011", "sive."), "data labeling is expensive.")
+        self.assertEqual(pdf_layout.join_prose_lines("data labeling is expen\u00ad", "sive."), "data labeling is expensive.")
+        self.assertEqual(pdf_layout.join_prose_lines("the end-of\u2010", "sequence marker"), "the end-of-sequence marker")
+
 
 if __name__ == "__main__":
     unittest.main()
