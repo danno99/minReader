@@ -510,8 +510,9 @@ class AnnotationsMixin:
             if pending_map is None:
                 pending_map = {}
                 self._pending_annotations_saves = pending_map
+            cur_gen = get_book_generation(book_id)
             existing = pending_map.get(book_id)
-            if existing is not None:
+            if existing is not None and existing[4] == cur_gen:
                 up_bms, del_bms, up_hls, del_hls, _ = existing
             else:
                 up_bms, del_bms, up_hls, del_hls = {}, set(), {}, set()
@@ -529,7 +530,7 @@ class AnnotationsMixin:
                 del_hls.discard(k)
                 up_hls[k] = v
 
-            pending_map[book_id] = (up_bms, del_bms, up_hls, del_hls, get_book_generation(book_id))
+            pending_map[book_id] = (up_bms, del_bms, up_hls, del_hls, cur_gen)
             task = getattr(self, "_annotations_save_task", None)
             if task is None or task.done():
                 self._annotations_save_task = asyncio.create_task(self._flush_annotations_saves())

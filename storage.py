@@ -709,6 +709,34 @@ def render_pdf_page_image(book_id: str, page_idx: int, dpi: int = 150) -> bytes 
     return jpg
 
 
+def _count_parsed_pages_on_disk(folder: Path, lang_slug: str) -> int:
+    """Count parsed chapters for one language from {lang}.json and its pending page deltas."""
+    data = read_json_dict(folder / f"{lang_slug}.json")
+    if data is None:
+        return 0
+    raw_chapters = data.get("chapters")
+    if not isinstance(raw_chapters, list):
+        return 0
+    parsed = {i for i, ch in enumerate(raw_chapters) if isinstance(ch, dict) and ch.get("is_parsed", True)}
+    pages_dir = folder / "pages" / lang_slug
+    if pages_dir.is_dir():
+        for p_file in pages_dir.iterdir():
+            if p_file.suffix != ".json":
+                continue
+            try:
+                p_idx = int(p_file.stem)
+            except ValueError:
+                continue
+            if 0 <= p_idx < len(raw_chapters):
+                delta = read_json_dict(p_file)
+                if isinstance(delta, dict) and isinstance(delta.get("chapter"), dict):
+                    if delta["chapter"].get("is_parsed", True):
+                        parsed.add(p_idx)
+                    else:
+                        parsed.discard(p_idx)
+    return len(parsed)
+
+
 def list_cached_books(target_language: str | None = None) -> list[dict]:
     """Return lightweight metadata for all cached books, sorted by most recently updated."""
     if not CACHE_BOOKS_DIR.exists():
@@ -723,15 +751,10 @@ def list_cached_books(target_language: str | None = None) -> list[dict]:
             continue
         by_lang = meta.get("parsed_by_lang")
         if lang_slug is not None and meta.get("source_format") == "pdf":
-            if isinstance(by_lang, dict):
-                if lang_slug in by_lang:
-                    meta["parsed_chapters"] = int(by_lang[lang_slug])
-                elif lang_slug != _lang_slug(DEFAULT_LANGUAGE):
-                    meta["parsed_chapters"] = 0
-            elif lang_slug != _lang_slug(DEFAULT_LANGUAGE):
-                # Legacy meta.json without parsed_by_lang: show 0 for uncached non-Original languages.
-                if not (folder / f"{lang_slug}.json").exists():
-                    meta["parsed_chapters"] = 0
+            if isinstance(by_lang, dict) and lang_slug in by_lang:
+                meta["parsed_chapters"] = int(by_lang[lang_slug])
+            else:
+                meta["parsed_chapters"] = _count_parsed_pages_on_disk(folder, lang_slug)
         hc = read_json_dict(folder / "hardcover.json")
         if hc is not None:
             meta["authors"] = str(hc.get("authors") or "")

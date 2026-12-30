@@ -1952,6 +1952,8 @@ def _extract_page_regions(
         return False
 
     def _format_prose_line(sp_list: list[tuple[str, float, bool, bool, bool, float, float]]) -> str:
+        raw_joined = "".join(s[0] for s in sp_list).rstrip()
+        ends_soft_hyphen = raw_joined.endswith("\u00ad")
         runs: list[tuple[bool, bool, bool, bool, str]] = []
         prev_sx1: float | None = None
         has_prior_text = False
@@ -2020,7 +2022,8 @@ def _extract_page_regions(
                     else:
                         core = f"*{core}*"
             parts.append(f"{lead_sp}{core}{trail_sp}")
-        return "".join(parts).strip()
+        out_line = "".join(parts).strip()
+        return f"{out_line}\u00ad" if (ends_soft_hyphen and out_line) else out_line
 
     line_is_code = [_is_code_line(ln[4]) for ln in merged]
     all_prose_boxes = [(ln[0], ln[1], ln[2], ln[3]) for ln, is_c in zip(merged, line_is_code) if not is_c]
@@ -2556,7 +2559,7 @@ def assemble_regions_markdown(regions: list[PageRegion], table_markdowns: dict[i
             continue
         if out_parts:
             out_parts.append("\n" if (reg.kind == "list" and prev_kind == "list") else "\n\n")
-        out_parts.append(md)
+        out_parts.append(md.replace("\u00ad", "") if "\u00ad" in md else md)
         prev_kind = reg.kind
     return "".join(out_parts).strip()
 

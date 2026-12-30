@@ -69,6 +69,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self._bootstrap_task: asyncio.Task | None = None
         self.is_synthesizing = False
         self._lang_change_gen = 0
+        self._lib_refresh_gen = 0
         self.inflight_llm_count = 0
         self.lookup_inflight = 0
         self.parse_paused = False
