@@ -1962,11 +1962,11 @@ def _extract_page_regions(
                 not is_mono
                 and has_prior_text
                 and bool(s_clean)
-                and sz <= body_size * 0.82
+                and sz <= body_size * 0.86
                 and bool(_SUP_FOOTNOTE_RE.match(s_clean))
                 and any(ch.isdigit() or ch in "†‡*" for ch in s_clean)
             )
-            if not is_sup and not is_mono and runs and runs[-1][3] and sz <= body_size * 0.82 and _SUP_FOOTNOTE_RE.match(clean_txt):
+            if not is_sup and not is_mono and runs and runs[-1][3] and sz <= body_size * 0.86 and _SUP_FOOTNOTE_RE.match(clean_txt):
                 is_sup = True
             if (
                 prev_sx1 is not None
@@ -2098,6 +2098,24 @@ def _extract_page_regions(
             for br in vec_bullet_rects
         )
 
+    def _plain_with_gaps(sp_list: list[tuple[str, float, bool, bool, bool, float, float]]) -> str:
+        out: list[str] = []
+        prev_x1: float | None = None
+        for txt, sz, _m, _b, _it, sx0, sx1 in sp_list:
+            if not txt:
+                continue
+            if (
+                prev_x1 is not None
+                and (sx0 - prev_x1) > max(1.8, sz * 0.18)
+                and out
+                and not out[-1][-1:].isspace()
+                and not txt[:1].isspace()
+            ):
+                out.append(" ")
+            out.append(txt)
+            prev_x1 = max(prev_x1, sx1) if prev_x1 is not None else sx1
+        return "".join(out).strip()
+
     footnote_rule_y: float | None = None
     if drawings and merged:
         rule_ys: list[float] = []
@@ -2106,19 +2124,19 @@ def _extract_page_regions(
             if dr is None or not is_visible_drawing(d, pw, ph):
                 continue
             if (
-                pw * 0.08 <= dr.width <= pw * 0.48
+                pw * 0.06 <= dr.width <= pw * 0.55
                 and dr.height <= 2.5
-                and ph * 0.42 <= dr.y0 < (bot_cut_y - 4.0)
-                and dr.x0 <= body_left_x + 28.0
+                and ph * 0.40 <= dr.y0 <= ph * 0.95
+                and dr.x0 <= body_left_x + 36.0
             ):
                 rule_ys.append(dr.y0)
         for ry in sorted(rule_ys):
             below = [ln for ln, is_c in zip(merged, line_is_code) if not is_c and ln[1] >= ry - 2.0]
             if not below:
                 continue
-            first_plain = "".join(s[0] for s in below[0][4]).strip()
+            first_plain = _plain_with_gaps(below[0][4])
             below_max_sz = max(s[1] for ln in below for s in ln[4] if s[0].strip())
-            if _FOOTNOTE_ITEM_RE.match(first_plain) and below_max_sz <= body_size * 0.94:
+            if _FOOTNOTE_ITEM_RE.match(first_plain) and below_max_sz <= body_size * 0.96:
                 footnote_rule_y = ry
                 break
 
@@ -2262,7 +2280,8 @@ def _extract_page_regions(
             if not footnote_hr_emitted:
                 regions.append(PageRegion(kind="hr", y0=footnote_rule_y, y1=footnote_rule_y + 1.0, markdown="---"))
                 footnote_hr_emitted = True
-            fn_m = _FOOTNOTE_ITEM_RE.match(plain)
+            fn_plain = _plain_with_gaps(sp_list)
+            fn_m = _FOOTNOTE_ITEM_RE.match(fn_plain)
             if fn_m:
                 fn_num = fn_m.group(1)
                 fn_body = _format_prose_line(_strip_span_prefix(sp_list, len(fn_num))) or fn_m.group(2).strip()

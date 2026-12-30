@@ -1692,7 +1692,9 @@ class TestAuditFixes(unittest.TestCase):
         p.draw_line((72, 680), (210, 680), color=(0.3, 0.3, 0.3), width=0.8)
         p.insert_text((72, 700), "1 An author of the AlexNet paper, Ilya Sutskever, went on to cofound OpenAI,", fontsize=8.5, fontname="helv")
         p.insert_text((82, 712), "turning this lesson into reality with GPT models.", fontsize=8.5, fontname="helv")
-        p.insert_text((72, 730), "2 Even my small project in 2017 used a language model to evaluate quality.", fontsize=8.5, fontname="helv")
+        # Separate number span with spatial gap (no literal space char, like O'Reilly PDFs)
+        p.insert_text((72, 730), "2", fontsize=8.0, fontname="helv")
+        p.insert_text((82, 730), "Even my small project in 2017 used a language model to evaluate quality.", fontsize=8.5, fontname="helv")
         pdf_bytes = doc.tobytes()
         doc.close()
 
