@@ -2047,6 +2047,60 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertNotIn("ImageNet 5", spoken)
                 storage.delete_cached_book(book.book_id)
 
+    def test_horizontal_ruled_terminal_blocks_not_sliced_as_table(self) -> None:
+        """Code/terminal listings framed by horizontal rules (e.g. No Starch Press) must not be sliced into a fake table."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 120), "Open a new command window and enter python in lowercase.", fontsize=10.5, fontname="helv")
+        # Terminal block 1 framed by top & bottom horizontal rules
+        p.draw_line((72, 140), (500, 140), color=(0.2, 0.2, 0.2), width=0.6)
+        p.insert_text((72, 155), "C:\\> python", fontsize=9.5, fontname="cour")
+        p.insert_text((72, 168), 'Python 3.x.x (main, Jun 13:29:14) [MSC v.1932 64 bit (AMD64)] on win32', fontsize=9.5, fontname="cour")
+        p.insert_text((72, 181), 'Type "help", "copyright", "credits" or "license" for more information.', fontsize=9.5, fontname="cour")
+        p.insert_text((72, 194), ">>>", fontsize=9.5, fontname="cour")
+        p.draw_line((72, 204), (500, 204), color=(0.2, 0.2, 0.2), width=0.6)
+        # Prose note between two ruled terminal blocks
+        p.insert_text((72, 224), "If you don't see this output or something similar, see the detailed setup instructions.", fontsize=10.0, fontname="hebo")
+        p.insert_text((72, 244), "Enter the following line in your Python session:", fontsize=10.5, fontname="helv")
+        # Terminal block 2 framed by top & bottom horizontal rules
+        p.draw_line((72, 260), (500, 260), color=(0.2, 0.2, 0.2), width=0.6)
+        p.insert_text((72, 275), '>>> print("Hello Python interpreter!")', fontsize=9.5, fontname="cour")
+        p.insert_text((72, 288), "Hello Python interpreter!", fontsize=9.5, fontname="cour")
+        p.insert_text((72, 301), ">>>", fontsize=9.5, fontname="cour")
+        p.draw_line((72, 311), (500, 311), color=(0.2, 0.2, 0.2), width=0.6)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "ruled_code.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                # Must NEVER slice the horizontal-ruled terminal listings into a fake multi-column table.
+                self.assertEqual(plan.table_crops, [])
+                self.assertFalse(any(r.kind == "table" for r in plan.regions))
+                storage.delete_cached_book(book.book_id)
+
+        # Single horizontal-ruled terminal block (2 rules) stays direct-regions as a clean code block.
+        doc2 = pymupdf.open()
+        p2 = doc2.new_page(width=595, height=842)
+        p2.insert_text((72, 120), "Enter the following line in your Python session:", fontsize=10.5, fontname="helv")
+        p2.draw_line((72, 140), (500, 140), color=(0.2, 0.2, 0.2), width=0.6)
+        p2.insert_text((72, 155), '>>> print("Hello Python interpreter!")', fontsize=9.5, fontname="cour")
+        p2.insert_text((72, 168), "Hello Python interpreter!", fontsize=9.5, fontname="cour")
+        p2.insert_text((72, 181), ">>>", fontsize=9.5, fontname="cour")
+        p2.draw_line((72, 191), (500, 191), color=(0.2, 0.2, 0.2), width=0.6)
+        pdf_bytes2 = doc2.tobytes()
+        doc2.close()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book2 = parser.open_pdf_lazy(pdf_bytes2, "ruled_code_single.pdf")
+                plan2 = pdf_layout.prepare_pdf_page_plan(book2, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan2.mode, "direct-regions")
+                self.assertFalse(any(r.kind == "table" for r in plan2.regions))
+                md2 = pdf_layout.assemble_regions_markdown(plan2.regions)
+                self.assertIn('>>> print("Hello Python interpreter!")', md2)
+                storage.delete_cached_book(book2.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

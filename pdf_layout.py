@@ -1259,8 +1259,29 @@ def _extract_figures_and_icons(
                     if h_tables and h_tables.tables:
                         for t in h_tables.tables:
                             rows_ok = _extract_genuine_rows(t)
-                            if rows_ok is not None:
-                                found_tables.append((t, rows_ok))
+                            if rows_ok is None:
+                                continue
+                            # Reject horizontal-rule 'tables' whose text-inferred columns slice through continuous prose/code spans
+                            # (e.g. No Starch Press terminal listings framed by top & bottom horizontal rules).
+                            tbl_rows = getattr(t, "rows", None) or ()
+                            cells0 = [c for c in (getattr(tbl_rows[0], "cells", ()) or ()) if c is not None] if tbl_rows else []
+                            col_cuts = sorted(float(c[2]) for c in cells0[:-1])
+                            tb_rect = pymupdf.Rect(t.bbox)  # type: ignore[attr-defined]
+                            inner_spans = [
+                                s
+                                for s in spans
+                                if s[4].strip()
+                                and tb_rect.x0 - 2.0 <= (s[0] + s[2]) * 0.5 <= tb_rect.x1 + 2.0
+                                and tb_rect.y0 - 2.0 <= (s[1] + s[3]) * 0.5 <= tb_rect.y1 + 2.0
+                            ]
+                            if not col_cuts or not inner_spans:
+                                continue
+                            straddling = sum(
+                                1 for s in inner_spans if any(s[0] < vx - 2.0 and s[2] > vx + 2.0 for vx in col_cuts)
+                            )
+                            if (straddling / len(inner_spans)) >= 0.25:
+                                continue
+                            found_tables.append((t, rows_ok))
                 for t, rows_ok in found_tables:
                     tr = pymupdf.Rect(t.bbox) & page.rect  # type: ignore[attr-defined]
                     if not tr.is_empty and tr.width >= pw * 0.25 and tr.height >= 24.0:
@@ -1678,7 +1699,7 @@ def _extract_page_regions(
             if has_shaded_fill or (has_stroke and cr.width >= 120 and cr.height >= 40):
                 callout_rects.append(cr)
     if body_h_rules >= 4:
-        return None
+        return _fallback(f"body-h-rules({body_h_rules})")
     if len(tiny_inline_rules) >= 2:
         inline_hits = 0
         for cr in tiny_inline_rules:
