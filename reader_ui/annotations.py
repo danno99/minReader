@@ -389,61 +389,92 @@ class AnnotationsMixin:
                 self._refresh_notes_panel(force=True)
 
     async def _flush_annotations_saves(self) -> None:
-        """Apply accumulated per-book bookmark/highlight deltas sequentially, retaining failed ops for retry."""
+        """Apply accumulated per-book bookmark/highlight deltas with bounded automatic retries and failure isolation."""
+        retry_counts: dict[str, int] = {}
+        max_retries = 3
         try:
             while True:
                 pending_map: dict = getattr(self, "_pending_annotations_saves", None) or {}
                 if not pending_map:
                     break
-                book_id = next(iter(pending_map))
-                up_bms, del_bms, up_hls, del_hls, gen = pending_map.pop(book_id)
-                try:
-                    merged = await asyncio.to_thread(
-                        apply_annotation_deltas,
-                        book_id,
-                        upsert_bookmarks=up_bms,
-                        delete_bookmarks=del_bms,
-                        upsert_highlights=up_hls,
-                        delete_highlights=del_hls,
-                        expected_generation=gen,
-                    )
-                except Exception as exc:
-                    # Re-queue failed deltas underneath any newer edits so subsequent saves retry them.
-                    cur_entry = pending_map.get(book_id)
-                    if cur_entry is None:
-                        pending_map[book_id] = (up_bms, del_bms, up_hls, del_hls, gen)
-                    else:
-                        n_up_b, n_del_b, n_up_h, n_del_h, n_gen = cur_entry
-                        for k, v in up_bms.items():
-                            if k not in n_up_b and k not in n_del_b:
-                                n_up_b[k] = v
-                        for k in del_bms:
-                            if k not in n_up_b:
-                                n_del_b.add(k)
-                        for k, v in up_hls.items():
-                            if k not in n_up_h and k not in n_del_h:
-                                n_up_h[k] = v
-                        for k in del_hls:
-                            if k not in n_up_h:
-                                n_del_h.add(k)
-                        pending_map[book_id] = (n_up_b, n_del_b, n_up_h, n_del_h, n_gen)
+                retryable_books: list[str] = []
+                # Snapshot keys so one failing book never blocks other books in the same flush pass.
+                for book_id in list(pending_map.keys()):
+                    entry = pending_map.pop(book_id, None)
+                    if entry is None:
+                        continue
+                    up_bms, del_bms, up_hls, del_hls, gen = entry
+                    # Discard deltas from an obsolete book generation (e.g. deleted & reimported book).
+                    if get_book_generation(book_id) != gen:
+                        retry_counts.pop(book_id, None)
+                        continue
                     try:
-                        ui.notify(f"Could not save annotations ({exc}); will retry.", type="warning")
-                    except Exception:
-                        pass
-                    break
-                if self.state.book.book_id == book_id and book_id not in pending_map:
-                    merged_copy = {
-                        "bookmarks": [dict(b) for b in merged.get("bookmarks", ())],
-                        "highlights": [dict(h) for h in merged.get("highlights", ())],
-                    }
-                    self.book_annotations = merged_copy
-                    self._annotations_base_snap = {
-                        "bookmarks": [dict(b) for b in merged_copy["bookmarks"]],
-                        "highlights": [dict(h) for h in merged_copy["highlights"]],
-                    }
-                    self._annotations_base_book_id = book_id
-                    self._rebuild_bookmark_index()
+                        merged = await asyncio.to_thread(
+                            apply_annotation_deltas,
+                            book_id,
+                            upsert_bookmarks=up_bms,
+                            delete_bookmarks=del_bms,
+                            upsert_highlights=up_hls,
+                            delete_highlights=del_hls,
+                            expected_generation=gen,
+                        )
+                    except Exception as exc:
+                        # Only re-queue if this book generation is still current.
+                        if get_book_generation(book_id) != gen:
+                            retry_counts.pop(book_id, None)
+                            continue
+                        cur_entry = pending_map.get(book_id)
+                        if cur_entry is None:
+                            pending_map[book_id] = (up_bms, del_bms, up_hls, del_hls, gen)
+                        elif cur_entry[4] == gen:
+                            n_up_b, n_del_b, n_up_h, n_del_h, n_gen = cur_entry
+                            for k, v in up_bms.items():
+                                if k not in n_up_b and k not in n_del_b:
+                                    n_up_b[k] = v
+                            for k in del_bms:
+                                if k not in n_up_b:
+                                    n_del_b.add(k)
+                            for k, v in up_hls.items():
+                                if k not in n_up_h and k not in n_del_h:
+                                    n_up_h[k] = v
+                            for k in del_hls:
+                                if k not in n_up_h:
+                                    n_del_h.add(k)
+                            pending_map[book_id] = (n_up_b, n_del_b, n_up_h, n_del_h, n_gen)
+                        attempts = retry_counts.get(book_id, 0) + 1
+                        retry_counts[book_id] = attempts
+                        if attempts <= max_retries:
+                            retryable_books.append(book_id)
+                        else:
+                            try:
+                                ui.notify(f"Could not save annotations ({exc}); will retry on next edit.", type="warning")
+                            except Exception:
+                                pass
+                        continue
+
+                    retry_counts.pop(book_id, None)
+                    if self.state.book.book_id == book_id and book_id not in pending_map:
+                        merged_copy = {
+                            "bookmarks": [dict(b) for b in merged.get("bookmarks", ())],
+                            "highlights": [dict(h) for h in merged.get("highlights", ())],
+                        }
+                        self.book_annotations = merged_copy
+                        self._annotations_base_snap = {
+                            "bookmarks": [dict(b) for b in merged_copy["bookmarks"]],
+                            "highlights": [dict(h) for h in merged_copy["highlights"]],
+                        }
+                        self._annotations_base_book_id = book_id
+                        self._rebuild_bookmark_index()
+
+                # Check if any newly queued (non-exhausted) books remain; if only retryable failures remain, back off briefly.
+                has_fresh = any(bid not in retry_counts for bid in pending_map)
+                if has_fresh:
+                    continue
+                if retryable_books and any(bid in pending_map for bid in retryable_books):
+                    min_attempt = min(retry_counts.get(bid, 1) for bid in retryable_books if bid in pending_map)
+                    await asyncio.sleep(min(1.0, 0.05 * (2 ** (min_attempt - 1))))
+                    continue
+                break
         finally:
             self._annotations_save_task = None
 

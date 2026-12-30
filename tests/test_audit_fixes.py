@@ -1580,6 +1580,105 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertEqual(es_list[0]["parsed_chapters"], 0)
                 storage.delete_cached_book(orig_book.book_id)
 
+    def test_auto_retry_isolation_gen_discard_concurrent_lang_meta_and_library_lang_refresh(self) -> None:
+        """Final 5 edge cases: auto retry, per-book isolation, obsolete gen discard, per-lang meta queue, library lang refresh."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                # #1, #2, #3: Auto-retry succeeds after 1 transient error; failing book A doesn't block book B; deleted book gen discards stale deltas.
+                async def _test_ann_resilience() -> None:
+                    bid_retry = "3" * 64
+                    bid_fail = "4" * 64
+                    bid_ok = "5" * 64
+                    bid_del = "6" * 64
+                    ann = AnnotationsMixin()
+                    ann.in_library = False
+                    ann._last_bookmark_active = None
+                    ann.state = config.ReaderState()
+                    ann.state.book = Book(book_id=bid_retry, title="R", source_format="epub")
+                    ann.book_annotations = {"bookmarks": [], "highlights": []}
+                    ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                    ann._annotations_base_book_id = bid_retry
+                    ann._pending_annotations_saves = {}
+                    ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
+                    ann._push_highlights_to_client = lambda: None
+                    ann._refresh_notes_panel = lambda: None
+
+                    real_apply = storage.apply_annotation_deltas
+                    retry_attempts = 0
+
+                    def _flaky_apply(book_id: str, **kw):
+                        nonlocal retry_attempts
+                        if book_id == bid_fail:
+                            raise OSError("persistent error")
+                        if book_id == bid_retry:
+                            retry_attempts += 1
+                            if retry_attempts == 1:
+                                raise OSError("transient error")
+                        return real_apply(book_id, **kw)
+
+                    # Queue all 4 books: bid_fail (always fails), bid_ok (succeeds), bid_retry (fails once then auto-retries), bid_del (obsolete gen)
+                    ann._pending_annotations_saves[bid_fail] = ({1: {"chapter_idx": 1, "label": "P2", "note": ""}}, set(), {}, set(), storage.get_book_generation(bid_fail))
+                    ann._pending_annotations_saves[bid_ok] = ({2: {"chapter_idx": 2, "label": "P3", "note": ""}}, set(), {}, set(), storage.get_book_generation(bid_ok))
+                    ann._pending_annotations_saves[bid_retry] = ({3: {"chapter_idx": 3, "label": "P4", "note": ""}}, set(), {}, set(), storage.get_book_generation(bid_retry))
+                    stale_gen = storage.get_book_generation(bid_del)
+                    ann._pending_annotations_saves[bid_del] = ({9: {"chapter_idx": 9, "label": "P10", "note": ""}}, set(), {}, set(), stale_gen)
+                    storage.delete_cached_book(bid_del)  # Increments generation -> stale_gen is now obsolete!
+
+                    with mock.patch("reader_ui.annotations.apply_annotation_deltas", side_effect=_flaky_apply):
+                        await ann._flush_annotations_saves()
+
+                    # #1: bid_retry auto-retried and saved bm 3 without needing another user edit
+                    self.assertEqual({b["chapter_idx"] for b in storage.load_annotations(bid_retry)["bookmarks"]}, {3})
+                    # #2: bid_ok saved bm 2 even though bid_fail failed persistently
+                    self.assertEqual({b["chapter_idx"] for b in storage.load_annotations(bid_ok)["bookmarks"]}, {2})
+                    # #3: bid_del was discarded (not resurrected) and removed from pending queue
+                    self.assertEqual(storage.load_annotations(bid_del)["bookmarks"], [])
+                    self.assertNotIn(bid_del, ann._pending_annotations_saves)
+
+                asyncio.run(_test_ann_resilience())
+
+                # #4: Concurrent debounced meta saves for Original and Spanish do NOT overwrite each other.
+                doc = pymupdf.open()
+                for i in range(2):
+                    pg = doc.new_page(width=595, height=842)
+                    pg.insert_text((50, 80), f"Page {i + 1} text.", fontsize=11)
+                pdf_bytes = doc.tobytes()
+                doc.close()
+
+                b_orig, _ = parser.parse_book_bytes(pdf_bytes, "dual_lang.pdf", target_language="Original")
+                b_es, _ = parser.parse_book_bytes(pdf_bytes, "dual_lang.pdf", target_language="Spanish")
+                b_orig.chapters[0].is_parsed = True
+                b_es.chapters[0].is_parsed = True
+                storage.save_cached_chapter(b_orig, 0, "Original")
+                storage.save_cached_chapter(b_es, 0, "Spanish")
+                storage.flush_pending_saves()
+                self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 1)
+                self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 1)
+                storage.delete_cached_book(b_orig.book_id)
+
+        # #5: Changing language while in_library triggers _refresh_library_grid_async.
+        from reader_ui.session import ReaderSession
+
+        async def _test_lib_lang_refresh() -> None:
+            refreshed = asyncio.Event()
+
+            class _LibSess(ReaderSession):
+                def __init__(self) -> None:
+                    self.state = config.ReaderState()
+                    self.in_library = True
+                    self._lang_change_gen = 0
+
+                async def _refresh_library_grid_async(self) -> None:
+                    refreshed.set()
+
+            ls = _LibSess()
+            with mock.patch("reader_ui.session.save_settings", lambda _st: None):
+                await ls.on_language_change(type("E", (), {"value": "Spanish"})())
+            self.assertEqual(ls.state.target_language, "Spanish")
+            await asyncio.wait_for(refreshed.wait(), timeout=2.0)
+
+        asyncio.run(_test_lib_lang_refresh())
+
 
 if __name__ == "__main__":
     unittest.main()

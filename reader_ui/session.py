@@ -636,6 +636,8 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             return
         self.state.target_language = new_lang
         save_settings(self.state)
+        if self.in_library and hasattr(self, "_refresh_library_grid_async"):
+            asyncio.create_task(self._refresh_library_grid_async())
 
     def _sync_tts_bar_visibility(self) -> None:
         collapsed = self.state.tts_bar_collapsed

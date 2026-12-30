@@ -35,7 +35,7 @@ _preview_cache_lock = threading.Lock()
 _preview_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
 _PREVIEW_CACHE_MAX = 32
 _meta_debouncer_cond = threading.Condition()
-_pending_meta_saves: dict[str, tuple[Book, str, int, float]] = {}  # book_id -> (book, lang, gen, deadline)
+_pending_meta_saves: dict[tuple[str, str], tuple[Book, str, int, float]] = {}  # (book_id, lang_slug) -> (book, lang, gen, deadline)
 _pending_compactions: dict[tuple[str, str], tuple[Book, int]] = {}  # (book_id, lang) -> (book, gen)
 _meta_debouncer_thread: threading.Thread | None = None
 _delta_counts: dict[tuple[str, str], int] = {}
@@ -500,9 +500,10 @@ def _ensure_debouncer_thread_locked() -> None:
 
 def _schedule_background_compaction(book: Book, target_language: str, gen: int) -> None:
     """Queue a full-book delta compaction on the shared background worker thread."""
+    lang_slug = _lang_slug(target_language)
     with _meta_debouncer_cond:
         _pending_compactions[(book.book_id, target_language)] = (book, gen)
-        _pending_meta_saves.pop(book.book_id, None)
+        _pending_meta_saves.pop((book.book_id, lang_slug), None)
         _ensure_debouncer_thread_locked()
         _meta_debouncer_cond.notify()
 
@@ -554,8 +555,9 @@ def schedule_meta_update(
     """Debounce tiny meta.json progress updates via one shared background writer thread."""
     gen = get_book_generation(book.book_id) if expected_generation is None else expected_generation
     deadline = time.monotonic() + max(0.0, float(delay))
+    meta_key = (book.book_id, _lang_slug(target_language))
     with _meta_debouncer_cond:
-        _pending_meta_saves[book.book_id] = (book, target_language, gen, deadline)
+        _pending_meta_saves[meta_key] = (book, target_language, gen, deadline)
         _ensure_debouncer_thread_locked()
         _meta_debouncer_cond.notify()
 
@@ -720,11 +722,16 @@ def list_cached_books(target_language: str | None = None) -> list[dict]:
         if meta is None:
             continue
         by_lang = meta.get("parsed_by_lang")
-        if isinstance(by_lang, dict) and lang_slug is not None and meta.get("source_format") == "pdf":
-            if lang_slug in by_lang:
-                meta["parsed_chapters"] = int(by_lang[lang_slug])
+        if lang_slug is not None and meta.get("source_format") == "pdf":
+            if isinstance(by_lang, dict):
+                if lang_slug in by_lang:
+                    meta["parsed_chapters"] = int(by_lang[lang_slug])
+                elif lang_slug != _lang_slug(DEFAULT_LANGUAGE):
+                    meta["parsed_chapters"] = 0
             elif lang_slug != _lang_slug(DEFAULT_LANGUAGE):
-                meta["parsed_chapters"] = 0
+                # Legacy meta.json without parsed_by_lang: show 0 for uncached non-Original languages.
+                if not (folder / f"{lang_slug}.json").exists():
+                    meta["parsed_chapters"] = 0
         hc = read_json_dict(folder / "hardcover.json")
         if hc is not None:
             meta["authors"] = str(hc.get("authors") or "")
@@ -744,7 +751,8 @@ def delete_cached_book(sha256_hex: str) -> None:
     if not is_safe_book_id(sha256_hex):
         return
     with _meta_debouncer_cond:
-        _pending_meta_saves.pop(sha256_hex, None)
+        for key in [k for k in _pending_meta_saves if k[0] == sha256_hex]:
+            _pending_meta_saves.pop(key, None)
         for key in [k for k in _pending_compactions if k[0] == sha256_hex]:
             _pending_compactions.pop(key, None)
     close_cached_pdf_doc(sha256_hex)
