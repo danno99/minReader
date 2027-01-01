@@ -7,6 +7,8 @@
     activeChapterIdx: null,
     activeWordId: null,
     activeWordEl: null,
+    sentenceWordEls: [],
+    sentenceKey: '',
     playingChapterIdx: 0,
     rafId: null,
     lastScrollTime: 0,
@@ -286,6 +288,43 @@
     if (typeof emitEvent === 'function') emitEvent(name, payload);
   }
 
+  function clearSentenceReveal() {
+    const list = state.sentenceWordEls;
+    for (let i = 0; i < list.length; i++) {
+      list[i].el.classList.remove('tts-pending');
+    }
+    state.sentenceWordEls = [];
+    state.sentenceKey = '';
+  }
+
+  function ensureSentenceEls(chapterIdx, currentWordId) {
+    const timings = state.timings;
+    if (!timings || !timings.length) {
+      if (state.sentenceWordEls.length) clearSentenceReveal();
+      return;
+    }
+    const firstId = timings[0].word_id;
+    const lastId = timings[timings.length - 1].word_id;
+    if (currentWordId < firstId || currentWordId > lastId) {
+      if (state.sentenceWordEls.length) clearSentenceReveal();
+      return;
+    }
+    const key = chapterIdx + ':' + firstId + ':' + lastId;
+    const stale = state.sentenceKey !== key
+      || state.sentenceWordEls.length !== timings.length
+      || (state.sentenceWordEls.length > 0 && !state.sentenceWordEls[0].el.isConnected);
+    if (!stale) return;
+    clearSentenceReveal();
+    const els = [];
+    for (let i = 0; i < timings.length; i++) {
+      const wid = timings[i].word_id;
+      const el = document.getElementById('w' + chapterIdx + '-' + wid);
+      if (el) els.push({ wordId: wid, el });
+    }
+    state.sentenceWordEls = els;
+    state.sentenceKey = key;
+  }
+
   function setHighlight(chapterIdx, wordId, shouldScroll) {
     if (
       chapterIdx === state.activeChapterIdx &&
@@ -297,7 +336,7 @@
     const nextEl = (chapterIdx !== null && wordId !== null)
       ? document.getElementById('w' + chapterIdx + '-' + wordId)
       : null;
-    // Read layout geometry BEFORE mutating .active-word classes to avoid forced synchronous reflow.
+    // Read layout geometry BEFORE mutating classes to avoid forced synchronous reflow.
     let needScroll = false;
     if (shouldScroll && nextEl) {
       const now = performance.now();
@@ -310,11 +349,9 @@
         }
       }
     }
-    if (state.activeWordEl) {
-      state.activeWordEl.classList.remove('active-word');
-      state.activeWordEl = null;
-    }
     if (!nextEl) {
+      clearSentenceReveal();
+      state.activeWordEl = null;
       state.activeChapterIdx = null;
       state.activeWordId = null;
       return;
@@ -322,7 +359,15 @@
     state.activeChapterIdx = chapterIdx;
     state.activeWordId = wordId;
     state.activeWordEl = nextEl;
-    nextEl.classList.add('active-word');
+    ensureSentenceEls(chapterIdx, wordId);
+    const list = state.sentenceWordEls;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].wordId > wordId) {
+        list[i].el.classList.add('tts-pending');
+      } else {
+        list[i].el.classList.remove('tts-pending');
+      }
+    }
     if (needScroll) {
       nextEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }

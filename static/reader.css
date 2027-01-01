@@ -1032,6 +1032,14 @@ blockquote:hover > .block-copy-btn,
   box-shadow: 0 0 0 1px var(--highlight-ring);
 }
 
+.reader-canvas .w.tts-pending {
+  opacity: 0.34;
+}
+
+.reader-canvas .w {
+  transition: opacity 0.12s ease;
+}
+
 /* Saved study highlights */
 .reader-canvas .w.hl-mark {
   border-radius: 3px;
