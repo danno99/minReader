@@ -496,6 +496,10 @@
       const audio = getAudio();
       clearPendingMeta(audio);
       if (audio) audio.pause();
+      clearParaReveal();
+      state.activeChapterIdx = null;
+      state.activeWordId = null;
+      state.activeWordEl = null;
     },
 
     stop() {
