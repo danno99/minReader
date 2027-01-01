@@ -10,6 +10,7 @@ import logging
 from nicegui import ui
 
 from config import (
+    COLOR_OVERLAY_OPTIONS,
     DEFAULT_LLM_URL,
     FONT_PRESETS,
     LANGUAGE_OPTIONS,
@@ -542,6 +543,14 @@ class PanelsMixin:
             f"{json.dumps(s.text_align)});"
         )
         self.js(f"window.minReader.setTtsFollowStyle({json.dumps(s.tts_follow_style)});")
+        self.js(
+            f"window.minReader.applyReadingAssist("
+            f"{{bionic:{'true' if s.bionic_reading else 'false'},"
+            f"letterSpacing:{s.letter_spacing:.3f},"
+            f"wordSpacing:{s.word_spacing:.3f},"
+            f"cursorRuler:{'true' if s.cursor_ruler else 'false'},"
+            f"colorOverlay:{json.dumps(s.color_overlay)}}});"
+        )
 
     def on_tts_follow_change(self, e) -> None:
         if not e.value:
@@ -549,6 +558,11 @@ class PanelsMixin:
         self.state.tts_follow_style = str(e.value)
         save_settings(self.state)
         self.js(f"window.minReader.setTtsFollowStyle({json.dumps(self.state.tts_follow_style)});")
+
+    def on_assist_toggle(self, attr: str, value: bool) -> None:
+        setattr(self.state, attr, bool(value))
+        save_settings(self.state)
+        self._apply_typography()
 
     def on_font_change(self, e) -> None:
         if not e.value:
@@ -617,11 +631,12 @@ class PanelsMixin:
         ).tooltip("Appearance (Typography & Themes)"):
             with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu"):
                 def _set_aa_tab(which: str) -> None:
-                    is_text = which == "text"
-                    self._set_toggle_cls(aa_text_tab_btn, is_text)
-                    self._set_toggle_cls(aa_theme_tab_btn, not is_text)
-                    aa_text_panel.set_visibility(is_text)
-                    aa_theme_panel.set_visibility(not is_text)
+                    self._set_toggle_cls(aa_text_tab_btn, which == "text")
+                    self._set_toggle_cls(aa_theme_tab_btn, which == "themes")
+                    self._set_toggle_cls(aa_assist_tab_btn, which == "assist")
+                    aa_text_panel.set_visibility(which == "text")
+                    aa_theme_panel.set_visibility(which == "themes")
+                    aa_assist_panel.set_visibility(which == "assist")
 
                 with ui.column().classes("w-full gap-3"):
                     with ui.element("div").classes("control-pill w-full justify-between"):
@@ -630,6 +645,9 @@ class PanelsMixin:
                         ).props("flat dense no-caps").classes("mode-btn flex-1 active-mode")
                         aa_theme_tab_btn = ui.button(
                             "Themes", on_click=lambda: _set_aa_tab("themes")
+                        ).props("flat dense no-caps").classes("mode-btn flex-1")
+                        aa_assist_tab_btn = ui.button(
+                            "Assist", on_click=lambda: _set_aa_tab("assist")
                         ).props("flat dense no-caps").classes("mode-btn flex-1")
 
                     with ui.column().classes("w-full gap-3") as aa_text_panel:
@@ -666,13 +684,6 @@ class PanelsMixin:
                         _add_segmented_control("Alignment", "text_align", (("Left", "left"), ("Justify", "justify")))
                         _add_segmented_control("Paragraphs", "para_style", (("Spaced", "spaced"), ("Book Indent", "indented")))
                         _add_segmented_control("Layout", "two_column", (("Single", False), ("2-Page Spread", True)))
-                        with ui.column().classes("w-full gap-1"):
-                            ui.label("Read-Along").classes("aa-section-label")
-                            ui.select(
-                                options=dict(TTS_FOLLOW_OPTIONS),
-                                value=self.state.tts_follow_style,
-                                on_change=self.on_tts_follow_change,
-                            ).props("dense outlined options-dense").classes("w-full text-xs")
 
                     with ui.column().classes("w-full gap-2.5") as aa_theme_panel:
                         for section_label, want_dark in (("Dark", True), ("Light", False)):
@@ -697,6 +708,62 @@ class PanelsMixin:
                                                 )
                                     self.theme_dots[t_name] = card
                     aa_theme_panel.set_visibility(False)
+
+                    with ui.column().classes("w-full gap-3") as aa_assist_panel:
+                        with ui.column().classes("w-full gap-1"):
+                            ui.label("Read-Along Style").classes("aa-section-label")
+                            ui.select(
+                                options=dict(TTS_FOLLOW_OPTIONS),
+                                value=self.state.tts_follow_style,
+                                on_change=self.on_tts_follow_change,
+                            ).props("dense outlined options-dense").classes("w-full text-xs")
+
+                        _add_segmented_control(
+                            "Letter Spacing",
+                            "letter_spacing",
+                            (("Normal", 0.0), ("Wide", 0.04), ("Wider", 0.08)),
+                        )
+                        _add_segmented_control(
+                            "Word Spacing",
+                            "word_spacing",
+                            (("Normal", 0.0), ("Wide", 0.12), ("Wider", 0.24)),
+                        )
+
+                        overlay_btns: list[tuple[str, ui.button]] = []
+
+                        def _select_overlay(val: str) -> None:
+                            self.state.color_overlay = val
+                            for opt_val, b in overlay_btns:
+                                self._set_toggle_cls(b, opt_val == val)
+                            save_settings(self.state)
+                            self._apply_typography()
+
+                        with ui.column().classes("w-full gap-1"):
+                            ui.label("Color Overlay").classes("aa-section-label")
+                            with ui.row().classes("w-full gap-1 flex-wrap"):
+                                for o_key, o_label, o_bg in COLOR_OVERLAY_OPTIONS:
+                                    is_act = self.state.color_overlay == o_key
+                                    cls = "mode-btn active-mode" if is_act else "mode-btn"
+                                    btn = ui.button(
+                                        o_label,
+                                        on_click=lambda _ev, v=o_key: _select_overlay(v),
+                                    ).props("flat dense no-caps").classes(cls)
+                                    if o_key != "off":
+                                        btn.style(f"border-bottom: 3px solid {o_bg.replace('0.1', '0.7').replace('0.14', '0.75').replace('0.13', '0.75').replace('0.11', '0.75')};")
+                                    overlay_btns.append((o_key, btn))
+
+                        with ui.column().classes("w-full gap-2 pt-1"):
+                            ui.switch(
+                                "Bionic Anchor (bold word starts)",
+                                value=bool(self.state.bionic_reading),
+                                on_change=lambda e: self.on_assist_toggle("bionic_reading", e.value),
+                            ).props("dense").classes("text-xs")
+                            ui.switch(
+                                "Cursor Reading Ruler",
+                                value=bool(self.state.cursor_ruler),
+                                on_change=lambda e: self.on_assist_toggle("cursor_ruler", e.value),
+                            ).props("dense").classes("text-xs")
+                    aa_assist_panel.set_visibility(False)
 
     def _build_settings_popover(self) -> None:
         def _bind_setting(attr: str, transform, after=None):

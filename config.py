@@ -82,13 +82,31 @@ _SETTING_KEYS = (
     "pdf_preview_width_vw",
     "tts_bar_collapsed",
     "tts_follow_style",
+    "bionic_reading",
+    "letter_spacing",
+    "word_spacing",
+    "cursor_ruler",
+    "color_overlay",
 )
+
+COLOR_OVERLAY_OPTIONS: tuple[tuple[str, str, str], ...] = (
+    ("off", "Off", "transparent"),
+    ("cream", "Cream", "rgba(255, 236, 179, 0.14)"),
+    ("sky", "Sky", "rgba(147, 197, 253, 0.13)"),
+    ("sage", "Sage", "rgba(134, 239, 172, 0.11)"),
+    ("peach", "Peach", "rgba(253, 186, 116, 0.13)"),
+    ("lavender", "Lavender", "rgba(196, 181, 253, 0.13)"),
+)
+_COLOR_OVERLAY_KEYS = frozenset(k for k, _, _ in COLOR_OVERLAY_OPTIONS)
 
 TTS_FOLLOW_OPTIONS: tuple[tuple[str, str], ...] = (
     ("para-reveal", "Paragraph Reveal"),
     ("sent-reveal", "Sentence Reveal"),
-    ("word-pill", "Word Highlight"),
+    ("spotlight-para", "Focus Spotlight"),
+    ("spotlight-reveal", "Spotlight + Reveal"),
+    ("line-ruler", "Line Ruler"),
     ("sentence-tint", "Sentence + Word"),
+    ("word-pill", "Word Highlight"),
     ("underline", "Underline"),
     ("off", "Off"),
 )
@@ -118,6 +136,8 @@ FONT_PRESETS: dict[str, str] = {
     "Book (Charter)": 'Charter, "Bitstream Charter", "Palatino Linotype", "URW Palladio L", Georgia, serif',
     "Classic (Garamond)": 'Garamond, "EB Garamond", "Hoefler Text", "Times New Roman", serif',
     "Mono": '"JetBrains Mono", "Fira Code", "Liberation Mono", ui-monospace, monospace',
+    "Lexend (Assist)": '"Lexend", "Noto Sans", sans-serif',
+    "Atkinson Hyperlegible (Assist)": '"Atkinson Hyperlegible", "Noto Sans", sans-serif',
 }
 DEFAULT_FONT = "Serif (Georgia)"
 
@@ -191,6 +211,11 @@ class ReaderState:
     pdf_preview_width_vw: int = 32
     tts_bar_collapsed: bool = False
     tts_follow_style: str = "para-reveal"
+    bionic_reading: bool = False
+    letter_spacing: float = 0.0
+    word_spacing: float = 0.0
+    cursor_ruler: bool = False
+    color_overlay: str = "off"
     loaded_synth: SynthesizedSentence | None = None
     synth_generation: int = 0
 
@@ -243,11 +268,19 @@ def apply_saved_settings(state: ReaderState) -> None:
             continue
         if key == "tts_follow_style" and val not in _TTS_FOLLOW_KEYS:
             continue
+        if key == "color_overlay" and val not in _COLOR_OVERLAY_KEYS:
+            continue
         try:
             if key == "font_size":
                 val = max(14, min(30, int(val)))
             elif key == "line_height":
                 val = max(1.3, min(2.4, float(val)))
+            elif key == "letter_spacing":
+                val = max(0.0, min(0.16, float(val)))
+            elif key == "word_spacing":
+                val = max(0.0, min(0.40, float(val)))
+            elif key in ("bionic_reading", "cursor_ruler"):
+                val = bool(val)
             elif key == "two_column":
                 val = bool(val)
             elif key == "sidebar_width":

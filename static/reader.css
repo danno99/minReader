@@ -148,8 +148,16 @@ html, body {
   text-align: var(--reader-text-align, left);
   font-size: var(--reader-font-size, 19px);
   font-family: var(--reader-font-family, Georgia, "Times New Roman", serif);
+  letter-spacing: var(--reader-letter-spacing, 0em);
+  word-spacing: var(--reader-word-spacing, 0em);
   color: var(--text-primary);
   transition: max-width 180ms ease, flex-basis 180ms ease, line-height 150ms ease;
+}
+
+.reader-canvas pre,
+.reader-canvas code {
+  letter-spacing: normal;
+  word-spacing: normal;
 }
 
 .reader-canvas.para-indented > section > p {
@@ -1048,6 +1056,53 @@ blockquote:hover > .block-copy-btn,
   text-decoration-color: var(--accent);
   text-decoration-thickness: 2px;
   text-underline-offset: 0.22em;
+}
+
+/* Focus Spotlight: softly dim everything except the active paragraph */
+.reader-canvas.tts-spotlight .reader-section > * {
+  transition: opacity 0.2s ease;
+}
+
+.reader-canvas.tts-spotlight .reader-section > :not(.tts-spot-active):not(:has(.tts-spot-active)) {
+  opacity: 0.28;
+}
+
+.reader-canvas.tts-spotlight .tts-spot-active {
+  opacity: 1 !important;
+}
+
+/* Bionic Anchor: bold leading fixation letters */
+.reader-canvas .bionic-lead {
+  font-weight: 700;
+}
+
+/* Reading rulers (TTS Line Ruler + Cursor Reading Ruler) */
+.reading-ruler-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+  z-index: 35;
+  display: none;
+  background-color: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  transition: top 0.08s ease-out, height 0.08s ease-out;
+}
+
+.reading-ruler-bar.cursor-ruler {
+  background-color: color-mix(in srgb, var(--accent) 7%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  transition: none;
+}
+
+.reading-color-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 30;
+  display: none;
 }
 
 .reader-canvas .w {

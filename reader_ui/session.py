@@ -997,11 +997,16 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             f"r.setProperty('--reader-max-width',{json.dumps(s.max_width)});"
             f"r.setProperty('--reader-line-height',{json.dumps(f'{s.line_height:.2f}')});"
             f"r.setProperty('--reader-text-align',{json.dumps(s.text_align)});"
+            f"r.setProperty('--reader-letter-spacing',{json.dumps(f'{s.letter_spacing:.3f}em')});"
+            f"r.setProperty('--reader-word-spacing',{json.dumps(f'{s.word_spacing:.3f}em')});"
             "})();"
         ).replace("</", "<\\/")
         ui.add_head_html(
             f'<link rel="stylesheet" href="{_static_asset_url("reader.css")}">'
             f"<script>{init_root_script}</script>"
+            '<link rel="preconnect" href="https://fonts.googleapis.com">'
+            '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+            '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Lexend:wght@300..700&display=swap">'
             '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">'
             '<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>'
             '<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>'

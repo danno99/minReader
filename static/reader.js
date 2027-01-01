@@ -11,7 +11,10 @@
     activeParaEl: null,
     sentenceWordEls: [],
     sentenceKey: '',
+    spotActiveEl: null,
     ttsFollowStyle: 'para-reveal',
+    bionicReading: false,
+    cursorRuler: false,
     playingChapterIdx: 0,
     rafId: null,
     lastScrollTime: 0,
@@ -294,6 +297,157 @@
   const PARA_BLOCK_SELECTOR = 'p, li, h1, h2, h3, h4, h5, h6, td, th, figcaption, dd, dt, blockquote';
   const WORD_ID_RE = /^w(\d+)-(\d+)$/;
 
+  let ttsLineRulerEl = null;
+  let cursorRulerEl = null;
+  let cursorRulerBound = false;
+  let colorOverlayEl = null;
+
+  const COLOR_OVERLAY_MAP = {
+    off: 'transparent',
+    cream: 'rgba(255, 236, 179, 0.14)',
+    sky: 'rgba(147, 197, 253, 0.13)',
+    sage: 'rgba(134, 239, 172, 0.11)',
+    peach: 'rgba(253, 186, 116, 0.13)',
+    lavender: 'rgba(196, 181, 253, 0.13)',
+  };
+
+  function applyColorOverlay(key) {
+    const k = (key && COLOR_OVERLAY_MAP[key]) ? key : 'off';
+    const show = k !== 'off' && !state.inLibrary;
+    if (!show) {
+      if (colorOverlayEl) colorOverlayEl.style.display = 'none';
+      return;
+    }
+    if (!colorOverlayEl || !colorOverlayEl.isConnected) {
+      colorOverlayEl = document.getElementById('reading-color-overlay');
+      if (!colorOverlayEl) {
+        colorOverlayEl = document.createElement('div');
+        colorOverlayEl.id = 'reading-color-overlay';
+        colorOverlayEl.className = 'reading-color-overlay';
+        document.body.appendChild(colorOverlayEl);
+      }
+    }
+    colorOverlayEl.style.backgroundColor = COLOR_OVERLAY_MAP[k];
+    colorOverlayEl.style.display = 'block';
+  }
+
+  function ensureRulerEl(id, extraCls) {
+    let el = document.getElementById(id);
+    if (!el) {
+      el = document.createElement('div');
+      el.id = id;
+      el.className = 'reading-ruler-bar' + (extraCls ? ' ' + extraCls : '');
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  function positionTtsLineRuler(wordEl) {
+    if (!wordEl) return;
+    if (!ttsLineRulerEl || !ttsLineRulerEl.isConnected) {
+      ttsLineRulerEl = ensureRulerEl('tts-line-ruler', '');
+    }
+    const r = wordEl.getBoundingClientRect();
+    const pad = 4;
+    ttsLineRulerEl.style.top = Math.max(0, r.top - pad) + 'px';
+    ttsLineRulerEl.style.height = Math.max(22, r.height + pad * 2) + 'px';
+    ttsLineRulerEl.style.display = 'block';
+  }
+
+  function hideTtsLineRuler() {
+    if (ttsLineRulerEl) ttsLineRulerEl.style.display = 'none';
+  }
+
+  function onCursorRulerMove(e) {
+    if (!state.cursorRuler || state.inLibrary) {
+      if (cursorRulerEl) cursorRulerEl.style.display = 'none';
+      return;
+    }
+    if (!cursorRulerEl || !cursorRulerEl.isConnected) {
+      cursorRulerEl = ensureRulerEl('cursor-reading-ruler', 'cursor-ruler');
+    }
+    const h = 34;
+    cursorRulerEl.style.top = Math.max(0, e.clientY - h / 2) + 'px';
+    cursorRulerEl.style.height = h + 'px';
+    cursorRulerEl.style.display = 'block';
+  }
+
+  function onCursorRulerLeave() {
+    if (cursorRulerEl) cursorRulerEl.style.display = 'none';
+  }
+
+  function setCursorRulerEnabled(enabled) {
+    state.cursorRuler = Boolean(enabled);
+    if (state.cursorRuler && !cursorRulerBound) {
+      document.addEventListener('mousemove', onCursorRulerMove, { passive: true });
+      document.addEventListener('mouseleave', onCursorRulerLeave);
+      cursorRulerBound = true;
+    }
+    if (!state.cursorRuler && cursorRulerEl) {
+      cursorRulerEl.style.display = 'none';
+    }
+  }
+
+  function applyBionicToRoot(root) {
+    if (!root || !root.querySelectorAll) return;
+    const words = root.querySelectorAll('.w:not([data-bionic="1"])');
+    for (let i = 0; i < words.length; i++) {
+      const el = words[i];
+      if (el.closest('pre, code, .katex')) continue;
+      if (el.childNodes.length !== 1 || el.firstChild.nodeType !== 3) continue;
+      const txt = el.firstChild.nodeValue || '';
+      const trimmed = txt.trim();
+      if (trimmed.length < 2) continue;
+      const leadIdx = txt.indexOf(trimmed);
+      const cut = trimmed.length <= 3 ? 1 : Math.ceil(trimmed.length * 0.42);
+      const head = txt.slice(0, leadIdx + cut);
+      const tail = txt.slice(leadIdx + cut);
+      const b = document.createElement('b');
+      b.className = 'bionic-lead';
+      b.textContent = head;
+      el.dataset.bionic = '1';
+      el.dataset.bionicOrig = txt;
+      el.textContent = '';
+      el.appendChild(b);
+      if (tail) el.appendChild(document.createTextNode(tail));
+    }
+  }
+
+  function clearBionicFromRoot(root) {
+    if (!root || !root.querySelectorAll) return;
+    const words = root.querySelectorAll('.w[data-bionic="1"]');
+    for (let i = 0; i < words.length; i++) {
+      const el = words[i];
+      if (typeof el.dataset.bionicOrig === 'string') {
+        el.textContent = el.dataset.bionicOrig;
+      }
+      delete el.dataset.bionic;
+      delete el.dataset.bionicOrig;
+    }
+  }
+
+  function clearSpotlight() {
+    const canvas = getCanvas();
+    if (canvas) canvas.classList.remove('tts-spotlight');
+    if (state.spotActiveEl) {
+      state.spotActiveEl.classList.remove('tts-spot-active');
+      state.spotActiveEl = null;
+    }
+  }
+
+  function updateSpotlight(nextEl) {
+    const canvas = getCanvas();
+    if (!canvas || !nextEl) return;
+    const paraEl = nextEl.closest(PARA_BLOCK_SELECTOR) || nextEl.parentElement;
+    if (!paraEl) return;
+    canvas.classList.add('tts-spotlight');
+    if (state.spotActiveEl !== paraEl) {
+      if (state.spotActiveEl) state.spotActiveEl.classList.remove('tts-spot-active');
+      paraEl.classList.add('tts-spot-active');
+      state.spotActiveEl = paraEl;
+    }
+  }
+
   function clearTtsFollow() {
     if (state.activeWordEl) {
       state.activeWordEl.classList.remove('active-word', 'tts-underline');
@@ -310,6 +464,8 @@
     }
     state.sentenceWordEls = [];
     state.sentenceKey = '';
+    clearSpotlight();
+    hideTtsLineRuler();
   }
 
   function clearParaReveal() {
@@ -418,6 +574,21 @@
         if (isUpcoming) item.el.classList.add('tts-pending');
         else item.el.classList.remove('tts-pending');
       }
+    } else if (style === 'spotlight-para') {
+      clearTtsFollow();
+      updateSpotlight(nextEl);
+    } else if (style === 'spotlight-reveal') {
+      ensureParaEls(nextEl);
+      updateSpotlight(nextEl);
+      const list = state.paraWordEls;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        const isUpcoming = item.chapterIdx > chapterIdx || (item.chapterIdx === chapterIdx && item.wordId > wordId);
+        if (isUpcoming) item.el.classList.add('tts-pending');
+        else item.el.classList.remove('tts-pending');
+      }
+    } else if (style === 'line-ruler') {
+      positionTtsLineRuler(nextEl);
     } else if (style === 'sent-reveal') {
       ensureSentenceEls(chapterIdx, wordId);
       const list = state.sentenceWordEls;
@@ -859,8 +1030,40 @@
       }
     },
 
+    applyReadingAssist(opts) {
+      const o = opts || {};
+      const root = document.documentElement.style;
+      if (typeof o.letterSpacing === 'number') {
+        root.setProperty('--reader-letter-spacing', o.letterSpacing.toFixed(3) + 'em');
+      }
+      if (typeof o.wordSpacing === 'number') {
+        root.setProperty('--reader-word-spacing', o.wordSpacing.toFixed(3) + 'em');
+      }
+      setCursorRulerEnabled(Boolean(o.cursorRuler));
+      if (typeof o.colorOverlay === 'string') {
+        state.colorOverlay = o.colorOverlay;
+        applyColorOverlay(o.colorOverlay);
+      }
+      const wantBionic = Boolean(o.bionic);
+      if (wantBionic !== state.bionicReading) {
+        state.bionicReading = wantBionic;
+        const canvas = getCanvas();
+        if (canvas) {
+          if (wantBionic) applyBionicToRoot(canvas);
+          else clearBionicFromRoot(canvas);
+        }
+      }
+    },
+
     setInLibrary(inLib) {
       state.inLibrary = Boolean(inLib);
+      if (state.inLibrary) {
+        onCursorRulerLeave();
+        hideTtsLineRuler();
+        if (colorOverlayEl) colorOverlayEl.style.display = 'none';
+      } else if (state.colorOverlay) {
+        applyColorOverlay(state.colorOverlay);
+      }
     },
 
     focusSearchInput() {
@@ -1400,6 +1603,13 @@
     }
     const parsed = parseWordSpanId(target);
     if (parsed) {
+      const ae = document.activeElement;
+      if (ae && ae !== document.body && typeof ae.blur === 'function') {
+        const aeTag = (ae.tagName || '').toLowerCase();
+        if (aeTag === 'button' || aeTag === 'a' || ae.getAttribute('role') === 'button') {
+          ae.blur();
+        }
+      }
       cancelPendingWordClick();
       wordClickTimer = setTimeout(function() {
         wordClickTimer = null;
@@ -1915,6 +2125,7 @@
     }
     if (root.closest && root.closest('.reader-canvas')) {
       paintHighlightsIn(root, onlyChapterIdx);
+      if (state.bionicReading) applyBionicToRoot(root);
     }
     renderMathIn(root);
   }
@@ -2018,7 +2229,15 @@
     }
     const noMods = !e.ctrlKey && !e.metaKey && !e.altKey;
     if (noMods && e.code === 'Space') {
+      const ae = document.activeElement;
+      if (ae && ae !== document.body && typeof ae.blur === 'function') {
+        const aeTag = (ae.tagName || '').toLowerCase();
+        if (aeTag === 'button' || aeTag === 'a' || ae.getAttribute('role') === 'button') {
+          ae.blur();
+        }
+      }
       e.preventDefault();
+      e.stopPropagation();
       emit('reader-key', { action: 'toggle' });
     } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'ArrowLeft') {
       e.preventDefault();
@@ -2047,7 +2266,18 @@
       e.preventDefault();
       emit('reader-key', { action: 'next-page' });
     }
-  });
+  }, true);
+
+  // Prevent Quasar buttons (e.g. Aa / Settings) from re-opening menus on Space keyup after closing a menu.
+  document.addEventListener('keyup', function(e) {
+    if (e.code !== 'Space' || e.ctrlKey || e.metaKey || e.altKey || state.inLibrary) return;
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable)) return;
+    if (tag === 'button' || tag === 'a' || (e.target && e.target.getAttribute && e.target.getAttribute('role') === 'button')) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
 
   // Click-to-zoom lightbox for book figures and original PDF preview images
   let lightboxEl = null;
