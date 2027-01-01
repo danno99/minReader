@@ -300,6 +300,36 @@
   let ttsLineRulerEl = null;
   let cursorRulerEl = null;
   let cursorRulerBound = false;
+  let colorOverlayEl = null;
+
+  const COLOR_OVERLAY_MAP = {
+    off: 'transparent',
+    cream: 'rgba(255, 236, 179, 0.14)',
+    sky: 'rgba(147, 197, 253, 0.13)',
+    sage: 'rgba(134, 239, 172, 0.11)',
+    peach: 'rgba(253, 186, 116, 0.13)',
+    lavender: 'rgba(196, 181, 253, 0.13)',
+  };
+
+  function applyColorOverlay(key) {
+    const k = (key && COLOR_OVERLAY_MAP[key]) ? key : 'off';
+    const show = k !== 'off' && !state.inLibrary;
+    if (!show) {
+      if (colorOverlayEl) colorOverlayEl.style.display = 'none';
+      return;
+    }
+    if (!colorOverlayEl || !colorOverlayEl.isConnected) {
+      colorOverlayEl = document.getElementById('reading-color-overlay');
+      if (!colorOverlayEl) {
+        colorOverlayEl = document.createElement('div');
+        colorOverlayEl.id = 'reading-color-overlay';
+        colorOverlayEl.className = 'reading-color-overlay';
+        document.body.appendChild(colorOverlayEl);
+      }
+    }
+    colorOverlayEl.style.backgroundColor = COLOR_OVERLAY_MAP[k];
+    colorOverlayEl.style.display = 'block';
+  }
 
   function ensureRulerEl(id, extraCls) {
     let el = document.getElementById(id);
@@ -1010,6 +1040,10 @@
         root.setProperty('--reader-word-spacing', o.wordSpacing.toFixed(3) + 'em');
       }
       setCursorRulerEnabled(Boolean(o.cursorRuler));
+      if (typeof o.colorOverlay === 'string') {
+        state.colorOverlay = o.colorOverlay;
+        applyColorOverlay(o.colorOverlay);
+      }
       const wantBionic = Boolean(o.bionic);
       if (wantBionic !== state.bionicReading) {
         state.bionicReading = wantBionic;
@@ -1026,6 +1060,9 @@
       if (state.inLibrary) {
         onCursorRulerLeave();
         hideTtsLineRuler();
+        if (colorOverlayEl) colorOverlayEl.style.display = 'none';
+      } else if (state.colorOverlay) {
+        applyColorOverlay(state.colorOverlay);
       }
     },
 

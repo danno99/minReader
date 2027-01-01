@@ -86,7 +86,18 @@ _SETTING_KEYS = (
     "letter_spacing",
     "word_spacing",
     "cursor_ruler",
+    "color_overlay",
 )
+
+COLOR_OVERLAY_OPTIONS: tuple[tuple[str, str, str], ...] = (
+    ("off", "Off", "transparent"),
+    ("cream", "Cream", "rgba(255, 236, 179, 0.14)"),
+    ("sky", "Sky", "rgba(147, 197, 253, 0.13)"),
+    ("sage", "Sage", "rgba(134, 239, 172, 0.11)"),
+    ("peach", "Peach", "rgba(253, 186, 116, 0.13)"),
+    ("lavender", "Lavender", "rgba(196, 181, 253, 0.13)"),
+)
+_COLOR_OVERLAY_KEYS = frozenset(k for k, _, _ in COLOR_OVERLAY_OPTIONS)
 
 TTS_FOLLOW_OPTIONS: tuple[tuple[str, str], ...] = (
     ("para-reveal", "Paragraph Reveal"),
@@ -125,6 +136,8 @@ FONT_PRESETS: dict[str, str] = {
     "Book (Charter)": 'Charter, "Bitstream Charter", "Palatino Linotype", "URW Palladio L", Georgia, serif',
     "Classic (Garamond)": 'Garamond, "EB Garamond", "Hoefler Text", "Times New Roman", serif',
     "Mono": '"JetBrains Mono", "Fira Code", "Liberation Mono", ui-monospace, monospace',
+    "Lexend (Assist)": '"Lexend", "Noto Sans", sans-serif',
+    "Atkinson Hyperlegible (Assist)": '"Atkinson Hyperlegible", "Noto Sans", sans-serif',
 }
 DEFAULT_FONT = "Serif (Georgia)"
 
@@ -202,6 +215,7 @@ class ReaderState:
     letter_spacing: float = 0.0
     word_spacing: float = 0.0
     cursor_ruler: bool = False
+    color_overlay: str = "off"
     loaded_synth: SynthesizedSentence | None = None
     synth_generation: int = 0
 
@@ -253,6 +267,8 @@ def apply_saved_settings(state: ReaderState) -> None:
         if key == "para_style" and val not in ("spaced", "indented"):
             continue
         if key == "tts_follow_style" and val not in _TTS_FOLLOW_KEYS:
+            continue
+        if key == "color_overlay" and val not in _COLOR_OVERLAY_KEYS:
             continue
         try:
             if key == "font_size":

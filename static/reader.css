@@ -1097,6 +1097,14 @@ blockquote:hover > .block-copy-btn,
   transition: none;
 }
 
+.reading-color-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 30;
+  display: none;
+}
+
 .reader-canvas .w {
   transition: opacity 0.12s ease;
 }

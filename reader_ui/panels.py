@@ -10,6 +10,7 @@ import logging
 from nicegui import ui
 
 from config import (
+    COLOR_OVERLAY_OPTIONS,
     DEFAULT_LLM_URL,
     FONT_PRESETS,
     LANGUAGE_OPTIONS,
@@ -547,7 +548,8 @@ class PanelsMixin:
             f"{{bionic:{'true' if s.bionic_reading else 'false'},"
             f"letterSpacing:{s.letter_spacing:.3f},"
             f"wordSpacing:{s.word_spacing:.3f},"
-            f"cursorRuler:{'true' if s.cursor_ruler else 'false'}}});"
+            f"cursorRuler:{'true' if s.cursor_ruler else 'false'},"
+            f"colorOverlay:{json.dumps(s.color_overlay)}}});"
         )
 
     def on_tts_follow_change(self, e) -> None:
@@ -726,6 +728,29 @@ class PanelsMixin:
                             "word_spacing",
                             (("Normal", 0.0), ("Wide", 0.12), ("Wider", 0.24)),
                         )
+
+                        overlay_btns: list[tuple[str, ui.button]] = []
+
+                        def _select_overlay(val: str) -> None:
+                            self.state.color_overlay = val
+                            for opt_val, b in overlay_btns:
+                                self._set_toggle_cls(b, opt_val == val)
+                            save_settings(self.state)
+                            self._apply_typography()
+
+                        with ui.column().classes("w-full gap-1"):
+                            ui.label("Color Overlay").classes("aa-section-label")
+                            with ui.row().classes("w-full gap-1 flex-wrap"):
+                                for o_key, o_label, o_bg in COLOR_OVERLAY_OPTIONS:
+                                    is_act = self.state.color_overlay == o_key
+                                    cls = "mode-btn active-mode" if is_act else "mode-btn"
+                                    btn = ui.button(
+                                        o_label,
+                                        on_click=lambda _ev, v=o_key: _select_overlay(v),
+                                    ).props("flat dense no-caps").classes(cls)
+                                    if o_key != "off":
+                                        btn.style(f"border-bottom: 3px solid {o_bg.replace('0.1', '0.7').replace('0.14', '0.75').replace('0.13', '0.75').replace('0.11', '0.75')};")
+                                    overlay_btns.append((o_key, btn))
 
                         with ui.column().classes("w-full gap-2 pt-1"):
                             ui.switch(
