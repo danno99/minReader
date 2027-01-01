@@ -79,6 +79,7 @@ _SETTING_KEYS = (
     "hardcover_auto_sync",
     "hf_token",
     "sidebar_width",
+    "sidebar_open",
     "pdf_preview_width_vw",
     "tts_bar_collapsed",
     "tts_follow_style",
@@ -211,6 +212,7 @@ class ReaderState:
     hardcover_book: HardcoverBook | None = None
     hf_token: str = DEFAULT_HF_TOKEN
     sidebar_width: int = 320
+    sidebar_open: bool = True
     pdf_preview_width_vw: int = 32
     tts_bar_collapsed: bool = False
     tts_follow_style: str = "para-reveal"
@@ -289,7 +291,7 @@ def apply_saved_settings(state: ReaderState) -> None:
                 val = max(0.0, min(0.16, float(val)))
             elif key == "word_spacing":
                 val = max(0.0, min(0.40, float(val)))
-            elif key in ("bionic_reading", "cursor_ruler", "dim_images"):
+            elif key in ("bionic_reading", "cursor_ruler", "dim_images", "sidebar_open"):
                 val = bool(val)
             elif key == "two_column":
                 val = bool(val)

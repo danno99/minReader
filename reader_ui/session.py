@@ -833,11 +833,16 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         clear_session_book(self.client.id)
         self._persist_reading_pos_bg()
 
+    def toggle_sidebar(self) -> None:
+        self.drawer.toggle()
+        self.state.sidebar_open = bool(self.drawer.value)
+        save_settings(self.state)
+
     # --- Layout Builders ---
     def _build_header(self) -> None:
         with ui.header(elevated=False).classes("reader-header px-4 py-1.5 items-center justify-between no-wrap"):
             with ui.row().classes("items-center gap-2 min-w-0 flex-1"):
-                self.menu_btn = ui.button(icon="menu", on_click=self.drawer.toggle).props(
+                self.menu_btn = ui.button(icon="menu", on_click=self.toggle_sidebar).props(
                     "flat round dense size=sm"
                 ).tooltip("Contents & Notes")
                 ui.button(icon="library_books", on_click=self.show_library).props(

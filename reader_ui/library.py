@@ -357,7 +357,10 @@ class LibraryMixin:
         self.set_sidebar_tab("contents")
         self.refresh_chapter_list()
         self._refresh_notes_panel()
-        self.drawer.show()
+        if self.state.sidebar_open:
+            self.drawer.show()
+        else:
+            self.drawer.hide()
         self._update_hc_visibility()
         if self.state.hardcover_token.strip() and book.book_id:
             if self.state.hardcover_book:
