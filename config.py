@@ -87,6 +87,9 @@ _SETTING_KEYS = (
     "word_spacing",
     "cursor_ruler",
     "color_overlay",
+    "text_contrast",
+    "reveal_dim",
+    "dim_images",
 )
 
 COLOR_OVERLAY_OPTIONS: tuple[tuple[str, str, str], ...] = (
@@ -216,6 +219,9 @@ class ReaderState:
     word_spacing: float = 0.0
     cursor_ruler: bool = False
     color_overlay: str = "off"
+    text_contrast: str = "full"
+    reveal_dim: str = "medium"
+    dim_images: bool = False
     loaded_synth: SynthesizedSentence | None = None
     synth_generation: int = 0
 
@@ -270,6 +276,10 @@ def apply_saved_settings(state: ReaderState) -> None:
             continue
         if key == "color_overlay" and val not in _COLOR_OVERLAY_KEYS:
             continue
+        if key == "text_contrast" and val not in ("full", "soft", "muted"):
+            continue
+        if key == "reveal_dim" and val not in ("subtle", "medium", "strong"):
+            continue
         try:
             if key == "font_size":
                 val = max(14, min(30, int(val)))
@@ -279,7 +289,7 @@ def apply_saved_settings(state: ReaderState) -> None:
                 val = max(0.0, min(0.16, float(val)))
             elif key == "word_spacing":
                 val = max(0.0, min(0.40, float(val)))
-            elif key in ("bionic_reading", "cursor_ruler"):
+            elif key in ("bionic_reading", "cursor_ruler", "dim_images"):
                 val = bool(val)
             elif key == "two_column":
                 val = bool(val)

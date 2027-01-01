@@ -989,6 +989,8 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
     def mount(self) -> None:
         """Attach static assets, bind client events, build layout, and enter the Library view."""
         s = self.state
+        contrast_pct = {"full": "100%", "soft": "82%", "muted": "68%"}.get(s.text_contrast, "100%")
+        pending_op = {"subtle": "0.52", "medium": "0.34", "strong": "0.20"}.get(s.reveal_dim, "0.34")
         init_root_script = (
             "(function(){var d=document.documentElement,r=d.style;"
             f"d.setAttribute('data-theme',{json.dumps(s.theme)});"
@@ -999,6 +1001,8 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             f"r.setProperty('--reader-text-align',{json.dumps(s.text_align)});"
             f"r.setProperty('--reader-letter-spacing',{json.dumps(f'{s.letter_spacing:.3f}em')});"
             f"r.setProperty('--reader-word-spacing',{json.dumps(f'{s.word_spacing:.3f}em')});"
+            f"r.setProperty('--reader-text-pct',{json.dumps(contrast_pct)});"
+            f"r.setProperty('--reader-pending-opacity',{json.dumps(pending_op)});"
             "})();"
         ).replace("</", "<\\/")
         ui.add_head_html(

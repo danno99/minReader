@@ -549,7 +549,10 @@ class PanelsMixin:
             f"letterSpacing:{s.letter_spacing:.3f},"
             f"wordSpacing:{s.word_spacing:.3f},"
             f"cursorRuler:{'true' if s.cursor_ruler else 'false'},"
-            f"colorOverlay:{json.dumps(s.color_overlay)}}});"
+            f"colorOverlay:{json.dumps(s.color_overlay)},"
+            f"textContrast:{json.dumps(s.text_contrast)},"
+            f"revealDim:{json.dumps(s.reveal_dim)},"
+            f"dimImages:{'true' if s.dim_images else 'false'}}});"
         )
 
     def on_tts_follow_change(self, e) -> None:
@@ -752,6 +755,17 @@ class PanelsMixin:
                                         btn.style(f"border-bottom: 3px solid {o_bg.replace('0.1', '0.7').replace('0.14', '0.75').replace('0.13', '0.75').replace('0.11', '0.75')};")
                                     overlay_btns.append((o_key, btn))
 
+                        _add_segmented_control(
+                            "Text Contrast",
+                            "text_contrast",
+                            (("Full", "full"), ("Soft", "soft"), ("Muted", "muted")),
+                        )
+                        _add_segmented_control(
+                            "Reveal Dim",
+                            "reveal_dim",
+                            (("Subtle", "subtle"), ("Medium", "medium"), ("Strong", "strong")),
+                        )
+
                         with ui.column().classes("w-full gap-2 pt-1"):
                             ui.switch(
                                 "Bionic Anchor (bold word starts)",
@@ -762,6 +776,11 @@ class PanelsMixin:
                                 "Cursor Reading Ruler",
                                 value=bool(self.state.cursor_ruler),
                                 on_change=lambda e: self.on_assist_toggle("cursor_ruler", e.value),
+                            ).props("dense").classes("text-xs")
+                            ui.switch(
+                                "Dim Images & Diagrams",
+                                value=bool(self.state.dim_images),
+                                on_change=lambda e: self.on_assist_toggle("dim_images", e.value),
                             ).props("dense").classes("text-xs")
                     aa_assist_panel.set_visibility(False)
 

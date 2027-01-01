@@ -150,8 +150,17 @@ html, body {
   font-family: var(--reader-font-family, Georgia, "Times New Roman", serif);
   letter-spacing: var(--reader-letter-spacing, 0em);
   word-spacing: var(--reader-word-spacing, 0em);
-  color: var(--text-primary);
-  transition: max-width 180ms ease, flex-basis 180ms ease, line-height 150ms ease;
+  color: color-mix(in srgb, var(--text-primary) var(--reader-text-pct, 100%), transparent);
+  transition: max-width 180ms ease, flex-basis 180ms ease, line-height 150ms ease, color 150ms ease;
+}
+
+.reader-canvas.dim-images img {
+  filter: brightness(0.78) contrast(0.94);
+  transition: filter 0.18s ease;
+}
+
+.reader-canvas.dim-images img:hover {
+  filter: none;
 }
 
 .reader-canvas pre,
@@ -1041,7 +1050,7 @@ blockquote:hover > .block-copy-btn,
 }
 
 .reader-canvas .w.tts-pending {
-  opacity: 0.34;
+  opacity: var(--reader-pending-opacity, 0.34);
 }
 
 .reader-canvas .w.tts-sent-tint:not(.active-word) {
@@ -1064,7 +1073,7 @@ blockquote:hover > .block-copy-btn,
 }
 
 .reader-canvas.tts-spotlight .reader-section > :not(.tts-spot-active):not(:has(.tts-spot-active)) {
-  opacity: 0.28;
+  opacity: var(--reader-pending-opacity, 0.28);
 }
 
 .reader-canvas.tts-spotlight .tts-spot-active {

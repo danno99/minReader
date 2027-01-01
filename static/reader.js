@@ -1044,6 +1044,18 @@
         state.colorOverlay = o.colorOverlay;
         applyColorOverlay(o.colorOverlay);
       }
+      if (typeof o.textContrast === 'string') {
+        const pct = o.textContrast === 'muted' ? '68%' : (o.textContrast === 'soft' ? '82%' : '100%');
+        root.setProperty('--reader-text-pct', pct);
+      }
+      if (typeof o.revealDim === 'string') {
+        const op = o.revealDim === 'strong' ? '0.20' : (o.revealDim === 'subtle' ? '0.52' : '0.34');
+        root.setProperty('--reader-pending-opacity', op);
+      }
+      if (typeof o.dimImages === 'boolean') {
+        const canvas = getCanvas();
+        if (canvas) canvas.classList.toggle('dim-images', o.dimImages);
+      }
       const wantBionic = Boolean(o.bionic);
       if (wantBionic !== state.bionicReading) {
         state.bionicReading = wantBionic;
