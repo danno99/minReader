@@ -997,6 +997,8 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             f"r.setProperty('--reader-max-width',{json.dumps(s.max_width)});"
             f"r.setProperty('--reader-line-height',{json.dumps(f'{s.line_height:.2f}')});"
             f"r.setProperty('--reader-text-align',{json.dumps(s.text_align)});"
+            f"r.setProperty('--reader-letter-spacing',{json.dumps(f'{s.letter_spacing:.3f}em')});"
+            f"r.setProperty('--reader-word-spacing',{json.dumps(f'{s.word_spacing:.3f}em')});"
             "})();"
         ).replace("</", "<\\/")
         ui.add_head_html(
