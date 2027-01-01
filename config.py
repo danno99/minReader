@@ -81,7 +81,18 @@ _SETTING_KEYS = (
     "sidebar_width",
     "pdf_preview_width_vw",
     "tts_bar_collapsed",
+    "tts_follow_style",
 )
+
+TTS_FOLLOW_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("para-reveal", "Paragraph Reveal"),
+    ("sent-reveal", "Sentence Reveal"),
+    ("word-pill", "Word Highlight"),
+    ("sentence-tint", "Sentence + Word"),
+    ("underline", "Underline"),
+    ("off", "Off"),
+)
+_TTS_FOLLOW_KEYS = frozenset(k for k, _ in TTS_FOLLOW_OPTIONS)
 
 SPEED_OPTIONS = {
     0.75: "0.75x",
@@ -179,6 +190,7 @@ class ReaderState:
     sidebar_width: int = 320
     pdf_preview_width_vw: int = 32
     tts_bar_collapsed: bool = False
+    tts_follow_style: str = "para-reveal"
     loaded_synth: SynthesizedSentence | None = None
     synth_generation: int = 0
 
@@ -228,6 +240,8 @@ def apply_saved_settings(state: ReaderState) -> None:
         if key == "text_align" and val not in ("left", "justify"):
             continue
         if key == "para_style" and val not in ("spaced", "indented"):
+            continue
+        if key == "tts_follow_style" and val not in _TTS_FOLLOW_KEYS:
             continue
         try:
             if key == "font_size":

@@ -9,6 +9,9 @@
     activeWordEl: null,
     paraWordEls: [],
     activeParaEl: null,
+    sentenceWordEls: [],
+    sentenceKey: '',
+    ttsFollowStyle: 'para-reveal',
     playingChapterIdx: 0,
     rafId: null,
     lastScrollTime: 0,
@@ -291,25 +294,38 @@
   const PARA_BLOCK_SELECTOR = 'p, li, h1, h2, h3, h4, h5, h6, td, th, figcaption, dd, dt, blockquote';
   const WORD_ID_RE = /^w(\d+)-(\d+)$/;
 
-  function clearParaReveal() {
-    const list = state.paraWordEls;
-    for (let i = 0; i < list.length; i++) {
-      list[i].el.classList.remove('tts-pending');
+  function clearTtsFollow() {
+    if (state.activeWordEl) {
+      state.activeWordEl.classList.remove('active-word', 'tts-underline');
+    }
+    const pList = state.paraWordEls;
+    for (let i = 0; i < pList.length; i++) {
+      pList[i].el.classList.remove('tts-pending');
     }
     state.paraWordEls = [];
     state.activeParaEl = null;
+    const sList = state.sentenceWordEls;
+    for (let i = 0; i < sList.length; i++) {
+      sList[i].el.classList.remove('tts-pending', 'tts-sent-tint');
+    }
+    state.sentenceWordEls = [];
+    state.sentenceKey = '';
+  }
+
+  function clearParaReveal() {
+    clearTtsFollow();
   }
 
   function ensureParaEls(nextEl) {
     const paraEl = nextEl.closest(PARA_BLOCK_SELECTOR) || nextEl.parentElement;
     if (!paraEl) {
-      if (state.paraWordEls.length) clearParaReveal();
+      if (state.paraWordEls.length) clearTtsFollow();
       return;
     }
     if (state.activeParaEl === paraEl && state.paraWordEls.length > 0 && state.paraWordEls[0].el.isConnected) {
       return;
     }
-    clearParaReveal();
+    clearTtsFollow();
     const nodes = paraEl.querySelectorAll('.w[id]');
     const els = [];
     for (let i = 0; i < nodes.length; i++) {
@@ -324,6 +340,34 @@
     }
     state.paraWordEls = els;
     state.activeParaEl = paraEl;
+  }
+
+  function ensureSentenceEls(chapterIdx, currentWordId) {
+    const timings = state.timings;
+    if (!timings || !timings.length) {
+      if (state.sentenceWordEls.length) clearTtsFollow();
+      return;
+    }
+    const firstId = timings[0].word_id;
+    const lastId = timings[timings.length - 1].word_id;
+    if (currentWordId < firstId || currentWordId > lastId) {
+      if (state.sentenceWordEls.length) clearTtsFollow();
+      return;
+    }
+    const key = chapterIdx + ':' + firstId + ':' + lastId;
+    const stale = state.sentenceKey !== key
+      || state.sentenceWordEls.length !== timings.length
+      || (state.sentenceWordEls.length > 0 && !state.sentenceWordEls[0].el.isConnected);
+    if (!stale) return;
+    clearTtsFollow();
+    const els = [];
+    for (let i = 0; i < timings.length; i++) {
+      const wid = timings[i].word_id;
+      const el = document.getElementById('w' + chapterIdx + '-' + wid);
+      if (el) els.push({ wordId: wid, el });
+    }
+    state.sentenceWordEls = els;
+    state.sentenceKey = key;
   }
 
   function setHighlight(chapterIdx, wordId, shouldScroll) {
@@ -351,26 +395,53 @@
       }
     }
     if (!nextEl) {
-      clearParaReveal();
+      clearTtsFollow();
       state.activeWordEl = null;
       state.activeChapterIdx = null;
       state.activeWordId = null;
       return;
     }
+    const style = state.ttsFollowStyle || 'para-reveal';
+    const prevWordEl = state.activeWordEl;
     state.activeChapterIdx = chapterIdx;
     state.activeWordId = wordId;
     state.activeWordEl = nextEl;
-    ensureParaEls(nextEl);
-    const list = state.paraWordEls;
-    for (let i = 0; i < list.length; i++) {
-      const item = list[i];
-      const isUpcoming = item.chapterIdx > chapterIdx || (item.chapterIdx === chapterIdx && item.wordId > wordId);
-      if (isUpcoming) {
-        item.el.classList.add('tts-pending');
-      } else {
-        item.el.classList.remove('tts-pending');
+
+    if (style === 'off') {
+      clearTtsFollow();
+    } else if (style === 'para-reveal') {
+      ensureParaEls(nextEl);
+      const list = state.paraWordEls;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        const isUpcoming = item.chapterIdx > chapterIdx || (item.chapterIdx === chapterIdx && item.wordId > wordId);
+        if (isUpcoming) item.el.classList.add('tts-pending');
+        else item.el.classList.remove('tts-pending');
       }
+    } else if (style === 'sent-reveal') {
+      ensureSentenceEls(chapterIdx, wordId);
+      const list = state.sentenceWordEls;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].wordId > wordId) list[i].el.classList.add('tts-pending');
+        else list[i].el.classList.remove('tts-pending');
+      }
+    } else if (style === 'sentence-tint') {
+      if (prevWordEl && prevWordEl !== nextEl) prevWordEl.classList.remove('active-word');
+      ensureSentenceEls(chapterIdx, wordId);
+      const list = state.sentenceWordEls;
+      for (let i = 0; i < list.length; i++) {
+        list[i].el.classList.add('tts-sent-tint');
+      }
+      nextEl.classList.add('active-word');
+    } else if (style === 'underline') {
+      if (prevWordEl && prevWordEl !== nextEl) prevWordEl.classList.remove('tts-underline');
+      nextEl.classList.add('tts-underline');
+    } else {
+      // 'word-pill'
+      if (prevWordEl && prevWordEl !== nextEl) prevWordEl.classList.remove('active-word');
+      nextEl.classList.add('active-word');
     }
+
     if (needScroll) {
       nextEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }
@@ -770,6 +841,22 @@
       if (maxWidth) root.setProperty('--reader-max-width', maxWidth);
       if (lineHeight) root.setProperty('--reader-line-height', String(lineHeight));
       if (textAlign) root.setProperty('--reader-text-align', textAlign);
+    },
+
+    setTtsFollowStyle(style) {
+      const next = style || 'para-reveal';
+      if (state.ttsFollowStyle === next) return;
+      const curCh = state.activeChapterIdx;
+      const curWid = state.activeWordId;
+      clearTtsFollow();
+      state.activeChapterIdx = null;
+      state.activeWordId = null;
+      state.activeWordEl = null;
+      state.ttsFollowStyle = next;
+      const audio = getAudio();
+      if (curCh !== null && curWid !== null && audio && !audio.paused && !audio.ended) {
+        setHighlight(curCh, curWid, false);
+      }
     },
 
     setInLibrary(inLib) {

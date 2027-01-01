@@ -1036,6 +1036,18 @@ blockquote:hover > .block-copy-btn,
   opacity: 0.34;
 }
 
+.reader-canvas .w.tts-sent-tint:not(.active-word) {
+  background-color: var(--hover-bg);
+  border-radius: 3px;
+}
+
+.reader-canvas .w.tts-underline {
+  text-decoration: underline;
+  text-decoration-color: var(--accent);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.22em;
+}
+
 .reader-canvas .w {
   transition: opacity 0.12s ease;
 }
