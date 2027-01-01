@@ -7,8 +7,8 @@
     activeChapterIdx: null,
     activeWordId: null,
     activeWordEl: null,
-    sentenceWordEls: [],
-    sentenceKey: '',
+    paraWordEls: [],
+    activeParaEl: null,
     playingChapterIdx: 0,
     rafId: null,
     lastScrollTime: 0,
@@ -288,41 +288,42 @@
     if (typeof emitEvent === 'function') emitEvent(name, payload);
   }
 
-  function clearSentenceReveal() {
-    const list = state.sentenceWordEls;
+  const PARA_BLOCK_SELECTOR = 'p, li, h1, h2, h3, h4, h5, h6, td, th, figcaption, dd, dt, blockquote';
+  const WORD_ID_RE = /^w(\d+)-(\d+)$/;
+
+  function clearParaReveal() {
+    const list = state.paraWordEls;
     for (let i = 0; i < list.length; i++) {
       list[i].el.classList.remove('tts-pending');
     }
-    state.sentenceWordEls = [];
-    state.sentenceKey = '';
+    state.paraWordEls = [];
+    state.activeParaEl = null;
   }
 
-  function ensureSentenceEls(chapterIdx, currentWordId) {
-    const timings = state.timings;
-    if (!timings || !timings.length) {
-      if (state.sentenceWordEls.length) clearSentenceReveal();
+  function ensureParaEls(nextEl) {
+    const paraEl = nextEl.closest(PARA_BLOCK_SELECTOR) || nextEl.parentElement;
+    if (!paraEl) {
+      if (state.paraWordEls.length) clearParaReveal();
       return;
     }
-    const firstId = timings[0].word_id;
-    const lastId = timings[timings.length - 1].word_id;
-    if (currentWordId < firstId || currentWordId > lastId) {
-      if (state.sentenceWordEls.length) clearSentenceReveal();
+    if (state.activeParaEl === paraEl && state.paraWordEls.length > 0 && state.paraWordEls[0].el.isConnected) {
       return;
     }
-    const key = chapterIdx + ':' + firstId + ':' + lastId;
-    const stale = state.sentenceKey !== key
-      || state.sentenceWordEls.length !== timings.length
-      || (state.sentenceWordEls.length > 0 && !state.sentenceWordEls[0].el.isConnected);
-    if (!stale) return;
-    clearSentenceReveal();
+    clearParaReveal();
+    const nodes = paraEl.querySelectorAll('.w[id]');
     const els = [];
-    for (let i = 0; i < timings.length; i++) {
-      const wid = timings[i].word_id;
-      const el = document.getElementById('w' + chapterIdx + '-' + wid);
-      if (el) els.push({ wordId: wid, el });
+    for (let i = 0; i < nodes.length; i++) {
+      const m = WORD_ID_RE.exec(nodes[i].id);
+      if (m) {
+        els.push({
+          chapterIdx: parseInt(m[1], 10),
+          wordId: parseInt(m[2], 10),
+          el: nodes[i],
+        });
+      }
     }
-    state.sentenceWordEls = els;
-    state.sentenceKey = key;
+    state.paraWordEls = els;
+    state.activeParaEl = paraEl;
   }
 
   function setHighlight(chapterIdx, wordId, shouldScroll) {
@@ -350,7 +351,7 @@
       }
     }
     if (!nextEl) {
-      clearSentenceReveal();
+      clearParaReveal();
       state.activeWordEl = null;
       state.activeChapterIdx = null;
       state.activeWordId = null;
@@ -359,13 +360,15 @@
     state.activeChapterIdx = chapterIdx;
     state.activeWordId = wordId;
     state.activeWordEl = nextEl;
-    ensureSentenceEls(chapterIdx, wordId);
-    const list = state.sentenceWordEls;
+    ensureParaEls(nextEl);
+    const list = state.paraWordEls;
     for (let i = 0; i < list.length; i++) {
-      if (list[i].wordId > wordId) {
-        list[i].el.classList.add('tts-pending');
+      const item = list[i];
+      const isUpcoming = item.chapterIdx > chapterIdx || (item.chapterIdx === chapterIdx && item.wordId > wordId);
+      if (isUpcoming) {
+        item.el.classList.add('tts-pending');
       } else {
-        list[i].el.classList.remove('tts-pending');
+        item.el.classList.remove('tts-pending');
       }
     }
     if (needScroll) {
