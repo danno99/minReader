@@ -1071,20 +1071,10 @@ blockquote:hover > .block-copy-btn,
   opacity: 1 !important;
 }
 
-/* Bionic Anchor: bold leading fixation letters (works clearly even on single-weight/local fonts) */
-.reader-canvas .w[data-bionic="1"] {
-  color: color-mix(in srgb, var(--text-primary) 78%, transparent);
-}
-
+/* Bionic Anchor: use the font's native bold weight (synthesizing only if a font lacks bold) */
 .reader-canvas .w[data-bionic="1"] > .bionic-lead {
-  color: var(--text-primary);
-  font-weight: 800;
+  font-weight: 700;
   font-synthesis: weight;
-}
-
-.reader-canvas .w.active-word[data-bionic="1"],
-.reader-canvas .w.active-word[data-bionic="1"] > .bionic-lead {
-  color: var(--highlight-text);
 }
 
 /* Reading rulers (TTS Line Ruler + Cursor Reading Ruler) */
