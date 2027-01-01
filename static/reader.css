@@ -1072,13 +1072,18 @@ blockquote:hover > .block-copy-btn,
   transition: opacity 0.2s ease;
 }
 
-.reader-canvas.tts-spotlight .reader-section > :not(.tts-spot-active):not(:has(.tts-spot-active)) {
+.reader-canvas.tts-spotlight .reader-section > :not(.tts-spot-active):not(:has(.tts-spot-active)):not(pre):not(.code-block-wrap) {
   opacity: var(--reader-pending-opacity, 0.28);
 }
 
 .reader-canvas.tts-spotlight .reader-section > pre:not(.tts-spot-active),
-.reader-canvas.tts-spotlight .reader-section > div:has(> pre):not(.tts-spot-active) {
-  opacity: 0.78;
+.reader-canvas.tts-spotlight .reader-section > .code-block-wrap:not(.tts-spot-active) {
+  opacity: 0.85;
+}
+
+.reader-canvas.tts-spotlight .reader-section > pre:hover,
+.reader-canvas.tts-spotlight .reader-section > .code-block-wrap:hover {
+  opacity: 1;
 }
 
 .reader-canvas.tts-spotlight .tts-spot-active {
