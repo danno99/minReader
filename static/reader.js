@@ -2266,7 +2266,18 @@
       e.preventDefault();
       emit('reader-key', { action: 'next-page' });
     }
-  });
+  }, true);
+
+  // Prevent Quasar buttons (e.g. Aa / Settings) from re-opening menus on Space keyup after closing a menu.
+  document.addEventListener('keyup', function(e) {
+    if (e.code !== 'Space' || e.ctrlKey || e.metaKey || e.altKey || state.inLibrary) return;
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable)) return;
+    if (tag === 'button' || tag === 'a' || (e.target && e.target.getAttribute && e.target.getAttribute('role') === 'button')) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
 
   // Click-to-zoom lightbox for book figures and original PDF preview images
   let lightboxEl = null;
