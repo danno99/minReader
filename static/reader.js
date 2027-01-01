@@ -301,6 +301,28 @@
   let cursorRulerEl = null;
   let cursorRulerBound = false;
   let colorOverlayEl = null;
+  let warmthOverlayEl = null;
+
+  function applyWarmthOverlay(pct) {
+    const val = Math.max(0, Math.min(100, Number(pct) || 0));
+    const show = val > 0 && !state.inLibrary;
+    if (!show) {
+      if (warmthOverlayEl) warmthOverlayEl.style.display = 'none';
+      return;
+    }
+    if (!warmthOverlayEl || !warmthOverlayEl.isConnected) {
+      warmthOverlayEl = document.getElementById('reading-warmth-overlay');
+      if (!warmthOverlayEl) {
+        warmthOverlayEl = document.createElement('div');
+        warmthOverlayEl.id = 'reading-warmth-overlay';
+        warmthOverlayEl.className = 'reading-warmth-overlay';
+        document.body.appendChild(warmthOverlayEl);
+      }
+    }
+    const alpha = (val / 100) * 0.28;
+    warmthOverlayEl.style.backgroundColor = 'rgba(255, 168, 56, ' + alpha.toFixed(3) + ')';
+    warmthOverlayEl.style.display = 'block';
+  }
 
   const COLOR_OVERLAY_MAP = {
     off: 'transparent',
@@ -1055,6 +1077,11 @@
       if (typeof o.dimImages === 'boolean') {
         const canvas = getCanvas();
         if (canvas) canvas.classList.toggle('dim-images', o.dimImages);
+        document.body.classList.toggle('dim-images', o.dimImages);
+      }
+      if (typeof o.warmth === 'number') {
+        state.warmth = o.warmth;
+        applyWarmthOverlay(o.warmth);
       }
       const wantBionic = Boolean(o.bionic);
       if (wantBionic !== state.bionicReading) {
@@ -1073,8 +1100,10 @@
         onCursorRulerLeave();
         hideTtsLineRuler();
         if (colorOverlayEl) colorOverlayEl.style.display = 'none';
-      } else if (state.colorOverlay) {
-        applyColorOverlay(state.colorOverlay);
+        if (warmthOverlayEl) warmthOverlayEl.style.display = 'none';
+      } else {
+        if (state.colorOverlay) applyColorOverlay(state.colorOverlay);
+        if (state.warmth) applyWarmthOverlay(state.warmth);
       }
     },
 

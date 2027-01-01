@@ -10,6 +10,7 @@ import logging
 from nicegui import ui
 
 from config import (
+    ASSIST_PRESETS,
     COLOR_OVERLAY_OPTIONS,
     DEFAULT_LLM_URL,
     FONT_PRESETS,
@@ -18,6 +19,7 @@ from config import (
     PDF_PREVIEW_DPI,
     THEME_OPTIONS,
     TTS_FOLLOW_OPTIONS,
+    TTS_PACING_OPTIONS,
     font_css,
     save_settings,
 )
@@ -552,7 +554,8 @@ class PanelsMixin:
             f"colorOverlay:{json.dumps(s.color_overlay)},"
             f"textContrast:{json.dumps(s.text_contrast)},"
             f"revealDim:{json.dumps(s.reveal_dim)},"
-            f"dimImages:{'true' if s.dim_images else 'false'}}});"
+            f"dimImages:{'true' if s.dim_images else 'false'},"
+            f"warmth:{int(s.warmth)}}});"
         )
 
     def on_tts_follow_change(self, e) -> None:
@@ -566,6 +569,22 @@ class PanelsMixin:
         setattr(self.state, attr, bool(value))
         save_settings(self.state)
         self._apply_typography()
+
+    def apply_assist_preset(self, preset_key: str) -> None:
+        preset = ASSIST_PRESETS.get(preset_key)
+        if not preset:
+            return
+        for k, v in preset.items():
+            if k != "label":
+                setattr(self.state, k, v)
+        if preset_key == "dyslexia" and "Lexend (Assist)" in FONT_PRESETS:
+            self.state.font_name = "Lexend (Assist)"
+            if hasattr(self, "font_select"):
+                self.font_select.set_value(self.state.font_name)
+        save_settings(self.state)
+        self._apply_typography()
+        if hasattr(self, "_sync_assist_controls"):
+            self._sync_assist_controls()
 
     def on_font_change(self, e) -> None:
         if not e.value:
@@ -714,12 +733,27 @@ class PanelsMixin:
 
                     with ui.column().classes("w-full gap-3") as aa_assist_panel:
                         with ui.column().classes("w-full gap-1"):
+                            ui.label("Quick Presets").classes("aa-section-label")
+                            with ui.row().classes("w-full gap-1 flex-wrap"):
+                                for p_key, p_cfg in ASSIST_PRESETS.items():
+                                    ui.button(
+                                        str(p_cfg["label"]),
+                                        on_click=lambda _ev, pk=p_key: self.apply_assist_preset(pk),
+                                    ).props("flat dense no-caps").classes("mode-btn")
+
+                        with ui.column().classes("w-full gap-1"):
                             ui.label("Read-Along Style").classes("aa-section-label")
-                            ui.select(
+                            assist_follow_sel = ui.select(
                                 options=dict(TTS_FOLLOW_OPTIONS),
                                 value=self.state.tts_follow_style,
                                 on_change=self.on_tts_follow_change,
                             ).props("dense outlined options-dense").classes("w-full text-xs")
+
+                        _add_segmented_control(
+                            "Comfort Pacing",
+                            "tts_pacing",
+                            tuple((lbl, k) for k, lbl, _ in TTS_PACING_OPTIONS),
+                        )
 
                         _add_segmented_control(
                             "Letter Spacing",
@@ -766,22 +800,50 @@ class PanelsMixin:
                             (("Subtle", "subtle"), ("Medium", "medium"), ("Strong", "strong")),
                         )
 
+                        with ui.column().classes("w-full gap-1"):
+                            with ui.row().classes("w-full items-center justify-between"):
+                                ui.label("Warmth").classes("aa-section-label m-0")
+                                warmth_lbl = ui.label(f"{int(self.state.warmth)}%").classes("subtle-meta text-xs")
+
+                            def _on_warmth_change(e) -> None:
+                                val = max(0, min(100, int(e.value or 0)))
+                                self.state.warmth = val
+                                warmth_lbl.set_text(f"{val}%")
+                                save_settings(self.state)
+                                self._apply_typography()
+
+                            warmth_slider = ui.slider(
+                                min=0, max=100, step=5, value=int(self.state.warmth), on_change=_on_warmth_change
+                            ).props("dense").classes("w-full")
+
                         with ui.column().classes("w-full gap-2 pt-1"):
-                            ui.switch(
+                            bionic_sw = ui.switch(
                                 "Bionic Anchor (bold word starts)",
                                 value=bool(self.state.bionic_reading),
                                 on_change=lambda e: self.on_assist_toggle("bionic_reading", e.value),
                             ).props("dense").classes("text-xs")
-                            ui.switch(
+                            cursor_sw = ui.switch(
                                 "Cursor Reading Ruler",
                                 value=bool(self.state.cursor_ruler),
                                 on_change=lambda e: self.on_assist_toggle("cursor_ruler", e.value),
                             ).props("dense").classes("text-xs")
-                            ui.switch(
-                                "Dim Images & Diagrams",
+                            dim_sw = ui.switch(
+                                "Dim Images & PDF Preview",
                                 value=bool(self.state.dim_images),
                                 on_change=lambda e: self.on_assist_toggle("dim_images", e.value),
                             ).props("dense").classes("text-xs")
+
+                        def _sync_assist_ui() -> None:
+                            assist_follow_sel.set_value(self.state.tts_follow_style)
+                            bionic_sw.set_value(bool(self.state.bionic_reading))
+                            cursor_sw.set_value(bool(self.state.cursor_ruler))
+                            dim_sw.set_value(bool(self.state.dim_images))
+                            warmth_slider.set_value(int(self.state.warmth))
+                            warmth_lbl.set_text(f"{int(self.state.warmth)}%")
+                            for opt_val, b in overlay_btns:
+                                self._set_toggle_cls(b, opt_val == self.state.color_overlay)
+
+                        self._sync_assist_controls = _sync_assist_ui
                     aa_assist_panel.set_visibility(False)
 
     def _build_settings_popover(self) -> None:

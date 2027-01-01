@@ -1115,6 +1115,24 @@ blockquote:hover > .block-copy-btn,
   display: none;
 }
 
+.reading-warmth-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 31;
+  mix-blend-mode: multiply;
+  display: none;
+}
+
+body.dim-images .pdf-preview-img {
+  filter: brightness(0.76) contrast(0.92);
+  transition: filter 0.18s ease;
+}
+
+body.dim-images .pdf-preview-img:hover {
+  filter: none;
+}
+
 .reader-canvas .w {
   transition: opacity 0.12s ease;
 }

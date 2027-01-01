@@ -13,6 +13,7 @@ from config import (
     LIGHT_THEMES,
     LLM_PARALLEL,
     SPEED_OPTIONS,
+    TTS_PACING_DELAYS,
     ReaderState,
     apply_saved_settings,
     font_css,
@@ -690,6 +691,12 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         if not ch:
             return
         next_sent = self.state.sentence_idx + 1
+        pause_sec = TTS_PACING_DELAYS.get(self.state.tts_pacing, 0.0)
+        if pause_sec > 0.0 and next_sent < len(ch.sentences):
+            my_gen = self.state.synth_generation
+            await asyncio.sleep(pause_sec)
+            if not self.state.is_playing or self.state.synth_generation != my_gen:
+                return
         if next_sent < len(ch.sentences):
             await self.load_and_play_sentence(next_sent, auto_play=True)
         elif await self._advance_to_next_spoken_chapter(seamless=True):

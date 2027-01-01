@@ -91,7 +91,75 @@ _SETTING_KEYS = (
     "text_contrast",
     "reveal_dim",
     "dim_images",
+    "tts_pacing",
+    "warmth",
 )
+
+TTS_PACING_OPTIONS: tuple[tuple[str, str, float], ...] = (
+    ("normal", "Normal", 0.0),
+    ("calm", "Calm", 0.25),
+    ("relaxed", "Relaxed", 0.50),
+)
+TTS_PACING_DELAYS: dict[str, float] = {k: d for k, _, d in TTS_PACING_OPTIONS}
+
+ASSIST_PRESETS: dict[str, dict[str, object]] = {
+    "default": {
+        "label": "Default",
+        "tts_follow_style": "para-reveal",
+        "letter_spacing": 0.0,
+        "word_spacing": 0.0,
+        "color_overlay": "off",
+        "text_contrast": "full",
+        "reveal_dim": "medium",
+        "bionic_reading": False,
+        "cursor_ruler": False,
+        "dim_images": False,
+        "tts_pacing": "normal",
+        "warmth": 0,
+    },
+    "focus": {
+        "label": "Focus",
+        "tts_follow_style": "spotlight-reveal",
+        "letter_spacing": 0.04,
+        "word_spacing": 0.12,
+        "color_overlay": "off",
+        "text_contrast": "soft",
+        "reveal_dim": "medium",
+        "bionic_reading": False,
+        "cursor_ruler": False,
+        "dim_images": True,
+        "tts_pacing": "calm",
+        "warmth": 10,
+    },
+    "calm-night": {
+        "label": "Calm Night",
+        "tts_follow_style": "para-reveal",
+        "letter_spacing": 0.0,
+        "word_spacing": 0.0,
+        "color_overlay": "cream",
+        "text_contrast": "muted",
+        "reveal_dim": "subtle",
+        "bionic_reading": False,
+        "cursor_ruler": False,
+        "dim_images": True,
+        "tts_pacing": "calm",
+        "warmth": 35,
+    },
+    "dyslexia": {
+        "label": "Dyslexia",
+        "tts_follow_style": "spotlight-reveal",
+        "letter_spacing": 0.04,
+        "word_spacing": 0.12,
+        "color_overlay": "cream",
+        "text_contrast": "soft",
+        "reveal_dim": "medium",
+        "bionic_reading": True,
+        "cursor_ruler": False,
+        "dim_images": True,
+        "tts_pacing": "calm",
+        "warmth": 15,
+    },
+}
 
 COLOR_OVERLAY_OPTIONS: tuple[tuple[str, str, str], ...] = (
     ("off", "Off", "transparent"),
@@ -224,6 +292,8 @@ class ReaderState:
     text_contrast: str = "full"
     reveal_dim: str = "medium"
     dim_images: bool = False
+    tts_pacing: str = "normal"
+    warmth: int = 0
     loaded_synth: SynthesizedSentence | None = None
     synth_generation: int = 0
 
@@ -282,6 +352,8 @@ def apply_saved_settings(state: ReaderState) -> None:
             continue
         if key == "reveal_dim" and val not in ("subtle", "medium", "strong"):
             continue
+        if key == "tts_pacing" and val not in TTS_PACING_DELAYS:
+            continue
         try:
             if key == "font_size":
                 val = max(14, min(30, int(val)))
@@ -291,6 +363,8 @@ def apply_saved_settings(state: ReaderState) -> None:
                 val = max(0.0, min(0.16, float(val)))
             elif key == "word_spacing":
                 val = max(0.0, min(0.40, float(val)))
+            elif key == "warmth":
+                val = max(0, min(100, int(val)))
             elif key in ("bionic_reading", "cursor_ruler", "dim_images", "sidebar_open"):
                 val = bool(val)
             elif key == "two_column":
