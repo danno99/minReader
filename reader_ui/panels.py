@@ -16,6 +16,7 @@ from config import (
     LIGHT_THEMES,
     PDF_PREVIEW_DPI,
     THEME_OPTIONS,
+    TTS_FOLLOW_OPTIONS,
     font_css,
     save_settings,
 )
@@ -540,6 +541,14 @@ class PanelsMixin:
             f"{s.line_height:.2f}, "
             f"{json.dumps(s.text_align)});"
         )
+        self.js(f"window.minReader.setTtsFollowStyle({json.dumps(s.tts_follow_style)});")
+
+    def on_tts_follow_change(self, e) -> None:
+        if not e.value:
+            return
+        self.state.tts_follow_style = str(e.value)
+        save_settings(self.state)
+        self.js(f"window.minReader.setTtsFollowStyle({json.dumps(self.state.tts_follow_style)});")
 
     def on_font_change(self, e) -> None:
         if not e.value:
@@ -657,6 +666,13 @@ class PanelsMixin:
                         _add_segmented_control("Alignment", "text_align", (("Left", "left"), ("Justify", "justify")))
                         _add_segmented_control("Paragraphs", "para_style", (("Spaced", "spaced"), ("Book Indent", "indented")))
                         _add_segmented_control("Layout", "two_column", (("Single", False), ("2-Page Spread", True)))
+                        with ui.column().classes("w-full gap-1"):
+                            ui.label("Read-Along").classes("aa-section-label")
+                            ui.select(
+                                options=dict(TTS_FOLLOW_OPTIONS),
+                                value=self.state.tts_follow_style,
+                                on_change=self.on_tts_follow_change,
+                            ).props("dense outlined options-dense").classes("w-full text-xs")
 
                     with ui.column().classes("w-full gap-2.5") as aa_theme_panel:
                         for section_label, want_dark in (("Dark", True), ("Light", False)):
