@@ -1076,6 +1076,11 @@ blockquote:hover > .block-copy-btn,
   opacity: var(--reader-pending-opacity, 0.28);
 }
 
+.reader-canvas.tts-spotlight .reader-section > pre:not(.tts-spot-active),
+.reader-canvas.tts-spotlight .reader-section > div:has(> pre):not(.tts-spot-active) {
+  opacity: 0.78;
+}
+
 .reader-canvas.tts-spotlight .tts-spot-active {
   opacity: 1 !important;
 }
