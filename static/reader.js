@@ -1603,6 +1603,13 @@
     }
     const parsed = parseWordSpanId(target);
     if (parsed) {
+      const ae = document.activeElement;
+      if (ae && ae !== document.body && typeof ae.blur === 'function') {
+        const aeTag = (ae.tagName || '').toLowerCase();
+        if (aeTag === 'button' || aeTag === 'a' || ae.getAttribute('role') === 'button') {
+          ae.blur();
+        }
+      }
       cancelPendingWordClick();
       wordClickTimer = setTimeout(function() {
         wordClickTimer = null;
@@ -2222,7 +2229,15 @@
     }
     const noMods = !e.ctrlKey && !e.metaKey && !e.altKey;
     if (noMods && e.code === 'Space') {
+      const ae = document.activeElement;
+      if (ae && ae !== document.body && typeof ae.blur === 'function') {
+        const aeTag = (ae.tagName || '').toLowerCase();
+        if (aeTag === 'button' || aeTag === 'a' || ae.getAttribute('role') === 'button') {
+          ae.blur();
+        }
+      }
       e.preventDefault();
+      e.stopPropagation();
       emit('reader-key', { action: 'toggle' });
     } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'ArrowLeft') {
       e.preventDefault();
