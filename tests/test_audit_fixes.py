@@ -3020,6 +3020,47 @@ class TestAuditFixes(unittest.TestCase):
         self.assertNotIn("↪", out)
         self.assertIn("This snippet adds a secret", out)
 
+    def test_multiline_bold_diagram_annotations_stay_in_figure(self) -> None:
+        """Multi-line bold diagram annotation columns below boxes/arrows must stay inside the figure band."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        p.insert_text((72, 60), "4.1  An overview of the deployment process", fontsize=11.0, fontname="hebo")
+        p.insert_text((72, 76), "All ARM deployments go through the same process for deployment. Figure 4.1 visualizes that process.", fontsize=9.5, fontname="helv")
+        # Four diagram boxes in a row
+        labels = ["Submit", "Validate", "Execute", "Clean up"]
+        for ci, lbl in enumerate(labels):
+            x0 = 90 + ci * 88
+            p.draw_rect(pymupdf.Rect(x0, 110, x0 + 68, 150), fill=(0.7, 0.7, 0.72), color=(0.3, 0.3, 0.3), width=0.7)
+            p.insert_text((x0 + 14, 134), lbl, fontsize=8.5, fontname="hebo")
+        # Short multi-line bold annotation columns below the boxes (row 2+ > 6pt below drawings)
+        cols = [
+            ["A user submits a", "deployment using", "a tool, specifying a", "template, parameter", "file, and deployment", "scope."],
+            ["ARM validates the", "deployment scope", "and necessary", "authorizations", "on that scope."],
+            ["Depending on the", "deployment mode,", "ARM executes the", "necessary resource", "operations."],
+            ["Depending on the", "deployment mode,", "ARM removes", "resources not listed", "in the template."],
+        ]
+        for ci, lines in enumerate(cols):
+            x0 = 90 + ci * 88
+            for li, line in enumerate(lines):
+                p.insert_text((x0, 162 + li * 9), line, fontsize=7.0, fontname="hebo")
+        p.insert_text((72, 232), "Figure 4.1  Template deployment process", fontsize=8.0, fontname="hebo")
+        p.insert_text((72, 256), "First, the deployment has to be submitted to ARM. You can submit a deployment in many ways.", fontsize=9.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "fig41_annotations.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(len(plan.img_items), 1)
+            self.assertGreaterEqual(plan.img_rects[0].y1, 205.0)
+            if plan.mode == "direct-regions":
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertNotIn("deployment using", md)
+                self.assertNotIn("authorizations", md)
+                self.assertNotIn("resources not listed", md)
+                self.assertIn("Figure 4.1", md)
+            storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

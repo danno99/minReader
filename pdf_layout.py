@@ -629,10 +629,30 @@ def classify_page_rows(
         near_drawing = bool(dr_window) and any(
             dr.y1 >= ry0 - 6.0 and dr.y0 <= ry1 + 6.0 for dr in dr_window
         )
+        is_multi_col_label = (max_seg < 32) and (len(rtxt) > max_seg * 1.8)
+        prev_was_label_row = (
+            r_idx > 0
+            and not row_is_prose[r_idx - 1]
+            and not row_is_caption_line[r_idx - 1]
+            and (ry0 - page_rows[r_idx - 1][3]) <= 12.0
+            and abs(rsz - page_rows[r_idx - 1][5]) <= 0.5
+            and rbold == page_rows[r_idx - 1][6]
+            and (not boundary_ys or boundary_ys[-1][1] != page_rows[r_idx - 1][3])
+        )
         is_heading = (
             not in_diagram_box
+            and not prev_was_label_row
             and len(rtxt) >= 4
-            and (rsz >= med_row_sz * 1.12 or (rbold and bool(diagram_box_rects) and not near_drawing))
+            and (
+                rsz >= med_row_sz * 1.12
+                or (
+                    rbold
+                    and bool(diagram_box_rects)
+                    and not near_drawing
+                    and not is_multi_col_label
+                    and rsz >= med_row_sz * 0.90
+                )
+            )
         )
         row_is_prose.append(is_prose)
         row_is_caption_line.append(is_caption or is_caption_cont)
@@ -1528,8 +1548,9 @@ def _extract_figures_and_icons(
                 continue
         above_y1 = max((by1 for _by0, by1 in boundary_ys if by1 <= rect.y0 + 4.0), default=page.rect.y0 + 4.0)
         below_y0 = min((by0 for by0, _by1 in boundary_ys if by0 >= rect.y1 - 4.0), default=page.rect.y1 - 4.0)
+        below_is_fig_cap = any(abs(cy - below_y0) <= 6.0 for cy in fig_caption_ys)
         b_top = min(rect.y0, max(above_y1 + 2.0, rect.y0 - 24.0))
-        b_bot = max(rect.y1, min(below_y0 - 2.0, rect.y1 + 24.0))
+        b_bot = max(rect.y1, (below_y0 - 2.0) if below_is_fig_cap else min(below_y0 - 2.0, rect.y1 + 24.0))
         band_rect = _side_prose_band(b_top, b_bot, rect)
         if band_rect.is_empty or band_rect.width < 36 or band_rect.height < 16:
             band_rect = (rect + (-8, -8, 8, 8)) & page.rect

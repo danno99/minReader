@@ -356,7 +356,7 @@ def group_spans_into_rows(
         for s in grp:
             st = s[4].strip()
             parts.append(st)
-            if prev_x1 is not None and (s[0] - prev_x1) > 18.0:
+            if prev_x1 is not None and (s[0] - prev_x1) > max(8.0, s[5] * 1.15):
                 if cur_seg > max_seg:
                     max_seg = cur_seg
                 cur_seg = len(st)
