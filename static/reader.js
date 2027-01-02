@@ -721,6 +721,12 @@
       ensureParaEls(nextEl);
       updateSpotlight(nextEl);
       paintParaPending(chapterIdx, wordId);
+    } else if (style === 'spotlight-reveal-word') {
+      if (prevWordEl && prevWordEl !== nextEl) prevWordEl.classList.remove('active-word');
+      ensureParaEls(nextEl);
+      updateSpotlight(nextEl);
+      paintParaPending(chapterIdx, wordId);
+      nextEl.classList.add('active-word');
     } else if (style === 'line-ruler') {
       positionTtsLineRuler(nextEl, preRect);
     } else if (style === 'sent-reveal') {

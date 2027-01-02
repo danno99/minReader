@@ -176,6 +176,7 @@ TTS_FOLLOW_OPTIONS: tuple[tuple[str, str], ...] = (
     ("sent-reveal", "Sentence Reveal"),
     ("spotlight-para", "Focus Spotlight"),
     ("spotlight-reveal", "Spotlight + Reveal"),
+    ("spotlight-reveal-word", "Spotlight + Reveal + Word"),
     ("line-ruler", "Line Ruler"),
     ("sentence-tint", "Sentence + Word"),
     ("word-pill", "Word Highlight"),
