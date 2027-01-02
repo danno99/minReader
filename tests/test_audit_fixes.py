@@ -2716,7 +2716,7 @@ class TestAuditFixes(unittest.TestCase):
             added: list[tuple[str, str, str]] = []
 
             class _FakeModel:
-                def add_voice(self, name: str, audio: str, transcript: str) -> None:
+                def add_voice(self, name: str, audio: str, transcript: str, save_as: str | None = None) -> None:
                     added.append((name, audio, transcript))
 
             with patch.object(

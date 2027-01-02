@@ -334,14 +334,18 @@ class TTSEngine:
         self._executor.submit(_run)
 
     def _scan_custom_voices(self) -> list[str]:
-        """Scan CUSTOM_VOICES_DIR for cloneable audio clips (.wav/.mp3/.flac/.ogg) and .mtv voice files."""
+        """Scan CUSTOM_VOICES_DIR for cloneable audio clips (.wav/.mp3/.flac/.ogg) and .mtv voice files (prefer .mtv)."""
         found: dict[str, tuple[Path, str]] = {}
         if self.voices_dir.exists():
             for p in sorted(self.voices_dir.iterdir()):
                 if not p.is_file():
                     continue
                 ext = p.suffix.lower()
-                if ext == ".mtv" or ext in _CUSTOM_AUDIO_EXTS:
+                if ext == ".mtv":
+                    txt_path = p.with_suffix(".txt")
+                    transcript = txt_path.read_text(encoding="utf-8").strip() if txt_path.is_file() else ""
+                    found[p.stem] = (p, transcript)
+                elif ext in _CUSTOM_AUDIO_EXTS and p.stem not in found:
                     txt_path = p.with_suffix(".txt")
                     transcript = txt_path.read_text(encoding="utf-8").strip() if txt_path.is_file() else ""
                     found[p.stem] = (p, transcript)
@@ -374,18 +378,27 @@ class TTSEngine:
                     logger.info("Registering NeuTTS Mini saved voice: %s (%s)", name, audio_path.name)
                     model.add_voice(name, str(audio_path), transcript)
                 else:
+                    mtv_path = audio_path.with_suffix(".mtv")
                     if not transcript:
                         samples, sr, transcript = _prepare_and_transcribe_voice_clip(audio_path)
-                        self._custom_voices[name] = (audio_path, transcript)
+                        self._custom_voices[name] = (mtv_path, transcript)
+                        logger.info(
+                            "Registering NeuTTS Mini custom voice: %s (%s, %.1fs -> %s)",
+                            name,
+                            audio_path.name,
+                            len(samples) / sr,
+                            mtv_path.name,
+                        )
+                        model.add_voice(name, (samples, sr), transcript, save_as=str(mtv_path))
                     else:
                         samples, sr = _load_voice_audio_mono(audio_path)
-                    logger.info(
-                        "Registering NeuTTS Mini custom voice: %s (%s, %.1fs)",
-                        name,
-                        audio_path.name,
-                        len(samples) / sr,
-                    )
-                    model.add_voice(name, (samples, sr), transcript)
+                        logger.info(
+                            "Registering NeuTTS Mini custom voice: %s (%s, %.1fs)",
+                            name,
+                            audio_path.name,
+                            len(samples) / sr,
+                        )
+                        model.add_voice(name, (samples, sr), transcript)
             for w in caught:
                 logger.warning("NeuTTS Mini voice '%s': %s", name, w.message)
             self._registered_voices.add(name)
