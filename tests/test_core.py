@@ -1225,9 +1225,9 @@ class TestCore(unittest.TestCase):
         prev_level = logging.getLogger().level
         try:
             self.assertEqual(config.configure_logging("WARNING"), logging.WARNING)
-            self.assertEqual(logging.getLogger("httpx").level, logging.WARNING)
+            self.assertEqual(logging.getLogger("httpcore").level, logging.WARNING)
             self.assertEqual(config.configure_logging("DEBUG"), logging.DEBUG)
-            self.assertEqual(logging.getLogger("httpx").level, logging.WARNING)
+            self.assertEqual(logging.getLogger("httpcore").level, logging.WARNING)
         finally:
             logging.getLogger().setLevel(prev_level)
 

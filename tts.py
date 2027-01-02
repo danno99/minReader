@@ -55,7 +55,7 @@ _BUILTIN_VOICE_SET = frozenset(BUILTIN_VOICES)
 DEFAULT_VOICE = "arthur"
 DEFAULT_SEED = 42
 _CUSTOM_AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg"})
-_MAX_REF_AUDIO_SEC = 18.0
+_MAX_REF_AUDIO_SEC = 8.0
 
 
 @dataclass(slots=True)
@@ -155,10 +155,20 @@ def _map_written_words_to_timings(
 
 
 def _load_voice_audio_mono(audio_path: Path, max_sec: float = _MAX_REF_AUDIO_SEC) -> tuple[np.ndarray, int]:
-    """Decode a reference clip with soundfile as mono float32, trimmed to max_sec."""
+    """Decode a reference clip as mono float32, trim edge silence, and cap at max_sec (5–8s ideal for NeuTTS)."""
     samples, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
     if samples.ndim > 1:
         samples = samples.mean(axis=1)
+    if len(samples) > 0:
+        peak = float(np.max(np.abs(samples)))
+        if peak > 1e-4:
+            thresh = peak * 0.02
+            active = np.flatnonzero(np.abs(samples) > thresh)
+            if len(active) > 0:
+                pad = int(sr * 0.08)
+                start = max(0, int(active[0]) - pad)
+                end = min(len(samples), int(active[-1]) + 1 + pad)
+                samples = samples[start:end]
     max_samples = int(sr * max_sec)
     if max_samples > 0 and len(samples) > max_samples:
         samples = samples[:max_samples]
