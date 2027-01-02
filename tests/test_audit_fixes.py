@@ -12,6 +12,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from tests.helpers import temp_cache_dir
 
 import pymupdf
 
@@ -134,80 +135,77 @@ class TestAuditFixes(unittest.TestCase):
         self.assertGreater(storage._compact_threshold(960), 48)
 
         bid = "b" * 64
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                def _make_blank() -> Book:
-                    return Book(
-                        book_id=bid,
-                        title="Dual Tab Book",
-                        source_format="pdf",
-                        chapters=[Chapter(chapter_id=i, title=f"Page {i + 1}", is_parsed=False) for i in range(50)],
-                    )
+        with temp_cache_dir():
+            def _make_blank() -> Book:
+                return Book(
+                    book_id=bid,
+                    title="Dual Tab Book",
+                    source_format="pdf",
+                    chapters=[Chapter(chapter_id=i, title=f"Page {i + 1}", is_parsed=False) for i in range(50)],
+                )
 
-                tab_a = _make_blank()
-                tab_b = _make_blank()
-                storage.save_cached_book(tab_a, target_language="Original")
-                for i in range(48):
-                    target = tab_a if i % 2 == 0 else tab_b
-                    target.chapters[i] = Chapter(
-                        chapter_id=i,
-                        title=f"Page {i + 1}",
-                        sentences=[Sentence(sentence_id=0, text=f"Page {i + 1} text.", w0=0, word_count=3)],
-                        is_parsed=True,
-                        rendered_html=f"<p>Page {i + 1} text.</p>",
-                    )
-                    storage.save_cached_chapter(target, i, target_language="Original")
+            tab_a = _make_blank()
+            tab_b = _make_blank()
+            storage.save_cached_book(tab_a, target_language="Original")
+            for i in range(48):
+                target = tab_a if i % 2 == 0 else tab_b
+                target.chapters[i] = Chapter(
+                    chapter_id=i,
+                    title=f"Page {i + 1}",
+                    sentences=[Sentence(sentence_id=0, text=f"Page {i + 1} text.", w0=0, word_count=3)],
+                    is_parsed=True,
+                    rendered_html=f"<p>Page {i + 1} text.</p>",
+                )
+                storage.save_cached_chapter(target, i, target_language="Original")
 
-                # Trigger an additional debounced meta update from tab_a (which only has 24 parsed in memory)
-                storage.schedule_meta_update(tab_a, delay=0.0, target_language="Original")
-                storage.flush_pending_saves()
+            # Trigger an additional debounced meta update from tab_a (which only has 24 parsed in memory)
+            storage.schedule_meta_update(tab_a, delay=0.0, target_language="Original")
+            storage.flush_pending_saves()
 
-                meta = json.loads((storage.book_cache_dir(bid) / "meta.json").read_text(encoding="utf-8"))
-                self.assertEqual(meta["parsed_chapters"], 48)
-                storage.delete_cached_book(bid)
+            meta = json.loads((storage.book_cache_dir(bid) / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["parsed_chapters"], 48)
+            storage.delete_cached_book(bid)
 
     def test_deleted_book_cannot_reappear_from_stale_parse(self) -> None:
         """#11: Per-book generation token invalidates outstanding writes after delete_cached_book."""
         bid = "c" * 64
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = Book(
-                    book_id=bid,
-                    title="Ephemeral Book",
-                    source_format="pdf",
-                    chapters=[Chapter(chapter_id=0, title="Page 1", is_parsed=False)],
-                )
-                storage.save_cached_book(book, target_language="Original")
-                gen_before_delete = storage.get_book_generation(bid)
+        with temp_cache_dir():
+            book = Book(
+                book_id=bid,
+                title="Ephemeral Book",
+                source_format="pdf",
+                chapters=[Chapter(chapter_id=0, title="Page 1", is_parsed=False)],
+            )
+            storage.save_cached_book(book, target_language="Original")
+            gen_before_delete = storage.get_book_generation(bid)
 
-                storage.delete_cached_book(bid)
-                self.assertFalse(storage.book_cache_dir(bid).exists())
+            storage.delete_cached_book(bid)
+            self.assertFalse(storage.book_cache_dir(bid).exists())
 
-                book.chapters[0] = Chapter(
-                    chapter_id=0,
-                    title="Page 1",
-                    sentences=[Sentence(sentence_id=0, text="Ghost page.", w0=0, word_count=2)],
-                    is_parsed=True,
-                    rendered_html="<p>Ghost page.</p>",
-                )
-                res = storage.save_cached_chapter(
-                    book, 0, target_language="Original", expected_generation=gen_before_delete
-                )
-                self.assertIsNone(res)
-                storage.flush_pending_saves()
-                self.assertFalse(storage.book_cache_dir(bid).exists())
-                self.assertEqual(storage.list_cached_books(), [])
+            book.chapters[0] = Chapter(
+                chapter_id=0,
+                title="Page 1",
+                sentences=[Sentence(sentence_id=0, text="Ghost page.", w0=0, word_count=2)],
+                is_parsed=True,
+                rendered_html="<p>Ghost page.</p>",
+            )
+            res = storage.save_cached_chapter(
+                book, 0, target_language="Original", expected_generation=gen_before_delete
+            )
+            self.assertIsNone(res)
+            storage.flush_pending_saves()
+            self.assertFalse(storage.book_cache_dir(bid).exists())
+            self.assertEqual(storage.list_cached_books(), [])
 
     def test_deleted_book_evicts_cached_pdf_profile(self) -> None:
         """#15: delete_cached_book evicts in-memory BookProfile cache."""
         bid = "d" * 64
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                prof = pdf_profile.BookProfile(book_id=bid, page_count=10)
-                pdf_profile.save_book_profile(prof)
-                self.assertIsNotNone(pdf_profile.load_book_profile(bid))
-                storage.delete_cached_book(bid)
-                self.assertIsNone(pdf_profile.load_book_profile(bid))
+        with temp_cache_dir():
+            prof = pdf_profile.BookProfile(book_id=bid, page_count=10)
+            pdf_profile.save_book_profile(prof)
+            self.assertIsNotNone(pdf_profile.load_book_profile(bid))
+            storage.delete_cached_book(bid)
+            self.assertIsNone(pdf_profile.load_book_profile(bid))
 
     def test_concurrent_conventions_vision_verification_deduplicated(self) -> None:
         """#16: Concurrent page workers run conventions Vision verification at most once."""
@@ -293,21 +291,20 @@ class TestAuditFixes(unittest.TestCase):
             def _refresh_notes_panel(self, *, force: bool = False) -> None:
                 pass
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                sess = _DummyAnnot()
+        with temp_cache_dir():
+            sess = _DummyAnnot()
 
-                async def _run():
-                    for i in range(5):
-                        sess.book_annotations["bookmarks"].append({"chapter_idx": i, "label": f"Ch {i}"})
-                        sess._save_and_refresh_notes(highlights_changed=False)
-                    if sess._annotations_save_task is not None:
-                        await sess._annotations_save_task
+            async def _run():
+                for i in range(5):
+                    sess.book_annotations["bookmarks"].append({"chapter_idx": i, "label": f"Ch {i}"})
+                    sess._save_and_refresh_notes(highlights_changed=False)
+                if sess._annotations_save_task is not None:
+                    await sess._annotations_save_task
 
-                asyncio.run(_run())
-                saved = storage.load_annotations(bid)
-                self.assertEqual(len(saved["bookmarks"]), 5)
-                storage.delete_cached_book(bid)
+            asyncio.run(_run())
+            saved = storage.load_annotations(bid)
+            self.assertEqual(len(saved["bookmarks"]), 5)
+            storage.delete_cached_book(bid)
 
     def test_page_media_index_and_shared_page_geometry(self) -> None:
         """#7, #8, #19, #22: Book page-media index and shared PageGeometry work cleanly."""
@@ -352,13 +349,12 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "math_table.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "hybrid-tables")
-                self.assertEqual(len(plan.table_crops), 1)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "math_table.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "hybrid-tables")
+            self.assertEqual(len(plan.table_crops), 1)
+            storage.delete_cached_book(book.book_id)
 
     def test_segmented_line_grid_table_extracts_directly(self) -> None:
         """Packt/InDesign grid tables drawn with individual per-cell line segments extract directly as Markdown."""
@@ -387,17 +383,16 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "packt_table.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                self.assertEqual(plan.table_crops, [])
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("| System type | What it does well | Where it needs care |", md)
-                self.assertIn("| Chatbot | Explains concepts and summarizes provided text | Does not know live state unless you provide it |", md)
-                self.assertIn("| AI agent | Uses tools and context to support investigation | Needs validation, logging, permissions, and human oversight |", md)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "packt_table.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            self.assertEqual(plan.table_crops, [])
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("| System type | What it does well | Where it needs care |", md)
+            self.assertIn("| Chatbot | Explains concepts and summarizes provided text | Does not know live state unless you provide it |", md)
+            self.assertIn("| AI agent | Uses tools and context to support investigation | Needs validation, logging, permissions, and human oversight |", md)
+            storage.delete_cached_book(book.book_id)
 
     def test_unruled_multirow_table_splits_rows_and_suppresses_duplicate_figure(self) -> None:
         """Tables with only header/footer rules split parallel multi-line cells into rows and suppress duplicate Figure images."""
@@ -426,18 +421,17 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "osc_fig15.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                self.assertEqual(plan.img_items, [])
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("| vector number | description |", md)
-                self.assertIn("| 0 | divide error |", md)
-                self.assertIn("| 14 | page fault |", md)
-                self.assertIn("| 32-255 | maskable interrupts |", md)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "osc_fig15.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            self.assertEqual(plan.img_items, [])
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("| vector number | description |", md)
+            self.assertIn("| 0 | divide error |", md)
+            self.assertIn("| 14 | page fault |", md)
+            self.assertIn("| 32-255 | maskable interrupts |", md)
+            storage.delete_cached_book(book.book_id)
 
     def test_vector_bullet_list_not_cropped_as_figure(self) -> None:
         """Chrome/Markdown-to-PDF nested lists with vector bullet squares/circles must extract as text, never a figure."""
@@ -464,19 +458,18 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "md_bullets.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                self.assertEqual(plan.img_items, [])
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("- 5 Pretraining on Unlabeled Data", md)
-                self.assertIn("  - 5.1.1 Using GPT to generate text", md)
-                self.assertIn("    - Backpropagation", md)
-                self.assertIn("  - Cross entropy loss", md)
-                self.assertNotIn("[[FIGURE_", md)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "md_bullets.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            self.assertEqual(plan.img_items, [])
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("- 5 Pretraining on Unlabeled Data", md)
+            self.assertIn("  - 5.1.1 Using GPT to generate text", md)
+            self.assertIn("    - Backpropagation", md)
+            self.assertIn("  - Cross entropy loss", md)
+            self.assertNotIn("[[FIGURE_", md)
+            storage.delete_cached_book(book.book_id)
 
     def test_hyperlinked_markdown_toc_populates_sidebar_without_page_numbers(self) -> None:
         """Browser/Markdown-to-PDF TOCs with LINK_GOTO hyperlinks and no printed page numbers populate sidebar TOC."""
@@ -646,28 +639,27 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "glossary_test.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "Glossary", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-glossary")
-                self.assertIn("Attention", plan.glossary_text)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "glossary_test.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "Glossary", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-glossary")
+            self.assertIn("Attention", plan.glossary_text)
 
-                async def _fake_glossary_llm(raw_text: str, **_kw) -> str:
-                    return "## Glossary\n\n**Attention** — A mechanism that weights token relationships.\n\n**Token** — A subword unit produced by a tokenizer."
+            async def _fake_glossary_llm(raw_text: str, **_kw) -> str:
+                return "## Glossary\n\n**Attention** — A mechanism that weights token relationships.\n\n**Token** — A subword unit produced by a tokenizer."
 
-                with mock.patch.object(parser, "llm_format_glossary_page_async", side_effect=_fake_glossary_llm):
-                    ch = asyncio.run(
-                        parser.parse_pdf_page_async(
-                            book,
-                            0,
-                            llm_config=config.LLMConfig(url="http://mock-llm:8080", model="test-model"),
-                            target_language="Original",
-                        )
+            with mock.patch.object(parser, "llm_format_glossary_page_async", side_effect=_fake_glossary_llm):
+                ch = asyncio.run(
+                    parser.parse_pdf_page_async(
+                        book,
+                        0,
+                        llm_config=config.LLMConfig(url="http://mock-llm:8080", model="test-model"),
+                        target_language="Original",
                     )
-                self.assertEqual(ch.parse_source, "llm-glossary:test-model")
-                self.assertIn("Attention", ch.rendered_html)
-                storage.delete_cached_book(book.book_id)
+                )
+            self.assertEqual(ch.parse_source, "llm-glossary:test-model")
+            self.assertIn("Attention", ch.rendered_html)
+            storage.delete_cached_book(book.book_id)
 
     def test_discover_structured_pages_and_priority_queue_ordering(self) -> None:
         """TOC, Glossary, and Index pages are discovered and prioritized ahead of body pages."""
@@ -792,14 +784,13 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "blank_verso.pdf")
-                plan0 = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "Table of Contents", "Original", use_text_layer=True)
-                plan1 = pdf_layout.prepare_pdf_page_plan(book, 1, "Page 2", "Table of Contents", "Original", use_text_layer=True)
-                self.assertEqual(plan0.mode, "blank")
-                self.assertEqual(plan1.mode, "blank")
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "blank_verso.pdf")
+            plan0 = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "Table of Contents", "Original", use_text_layer=True)
+            plan1 = pdf_layout.prepare_pdf_page_plan(book, 1, "Page 2", "Table of Contents", "Original", use_text_layer=True)
+            self.assertEqual(plan0.mode, "blank")
+            self.assertEqual(plan1.mode, "blank")
+            storage.delete_cached_book(book.book_id)
 
     def test_borderless_credits_key_value_block_extracts_directly_without_vision(self) -> None:
         """Copyright/credits pages with borderless 2-column key-value rows must extract directly, not trigger Vision."""
@@ -825,17 +816,16 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "copyright_credits.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 6", "Copyright", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("- **Publisher:** Laurie Rosatone", md)
-                self.assertIn("- **Editorial Director:** Don Fowley", md)
-                self.assertIn("- **Cover Designer:** Tom Nery", md)
-                self.assertIn("This book was set in Palatino", md)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "copyright_credits.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 6", "Copyright", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("- **Publisher:** Laurie Rosatone", md)
+            self.assertIn("- **Editorial Director:** Don Fowley", md)
+            self.assertIn("- **Cover Designer:** Tom Nery", md)
+            self.assertIn("This book was set in Palatino", md)
+            storage.delete_cached_book(book.book_id)
 
     def test_toc_refinement_preserves_other_tab_pages_and_respects_delete(self) -> None:
         """#1 & #2: TOC refinement merges concurrent page deltas and never recreates a deleted book."""
@@ -852,59 +842,58 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book_a = parser.open_pdf_lazy(pdf_bytes, "toc_race.pdf")
-                book_a.toc = []
-                storage.save_cached_book(book_a)
+        with temp_cache_dir():
+            book_a = parser.open_pdf_lazy(pdf_bytes, "toc_race.pdf")
+            book_a.toc = []
+            storage.save_cached_book(book_a)
 
-                # Simulate Tab B saving page 6 while Tab A refines the TOC.
-                book_b = storage.load_cached_book(book_a.book_id)
-                assert book_b is not None
-                book_b.chapters[6] = Chapter(
-                    chapter_id=6,
-                    title="Page 7",
-                    sentences=[Sentence(0, "Tab B page six.", 0, 4)],
-                    is_parsed=True,
-                    rendered_html="<p>Tab B page six.</p>",
+            # Simulate Tab B saving page 6 while Tab A refines the TOC.
+            book_b = storage.load_cached_book(book_a.book_id)
+            assert book_b is not None
+            book_b.chapters[6] = Chapter(
+                chapter_id=6,
+                title="Page 7",
+                sentences=[Sentence(0, "Tab B page six.", 0, 4)],
+                is_parsed=True,
+                rendered_html="<p>Tab B page six.</p>",
+            )
+            storage.save_cached_chapter(book_b, 6)
+
+            async def _fake_toc_llm(rows_spec, **_kw):
+                return {idx: (0, "H") for idx, *_ in rows_spec}
+
+            with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_fake_toc_llm):
+                updated = asyncio.run(
+                    parser.refine_book_toc_with_llm_async(
+                        book_a,
+                        [0],
+                        llm_config=config.LLMConfig(url="http://mock:8080"),
+                    )
                 )
-                storage.save_cached_chapter(book_b, 6)
+            self.assertTrue(updated)
+            reloaded = storage.load_cached_book(book_a.book_id)
+            assert reloaded is not None
+            self.assertTrue(reloaded.chapters[6].is_parsed)
+            self.assertEqual(reloaded.chapters[6].sentences[0].text, "Tab B page six.")
 
-                async def _fake_toc_llm(rows_spec, **_kw):
-                    return {idx: (0, "H") for idx, *_ in rows_spec}
+            # #2: Deleting book during TOC refinement must NOT recreate it on disk.
+            book_a.toc = []
+            parser._refined_toc_cache.clear()
 
-                with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_fake_toc_llm):
-                    updated = asyncio.run(
-                        parser.refine_book_toc_with_llm_async(
-                            book_a,
-                            [0],
-                            llm_config=config.LLMConfig(url="http://mock:8080"),
-                        )
+            async def _deleting_toc_llm(rows_spec, **_kw):
+                storage.delete_cached_book(book_a.book_id)
+                return {idx: (0, "H") for idx, *_ in rows_spec}
+
+            with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_deleting_toc_llm):
+                updated2 = asyncio.run(
+                    parser.refine_book_toc_with_llm_async(
+                        book_a,
+                        [0],
+                        llm_config=config.LLMConfig(url="http://mock:8080"),
                     )
-                self.assertTrue(updated)
-                reloaded = storage.load_cached_book(book_a.book_id)
-                assert reloaded is not None
-                self.assertTrue(reloaded.chapters[6].is_parsed)
-                self.assertEqual(reloaded.chapters[6].sentences[0].text, "Tab B page six.")
-
-                # #2: Deleting book during TOC refinement must NOT recreate it on disk.
-                book_a.toc = []
-                parser._refined_toc_cache.clear()
-
-                async def _deleting_toc_llm(rows_spec, **_kw):
-                    storage.delete_cached_book(book_a.book_id)
-                    return {idx: (0, "H") for idx, *_ in rows_spec}
-
-                with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_deleting_toc_llm):
-                    updated2 = asyncio.run(
-                        parser.refine_book_toc_with_llm_async(
-                            book_a,
-                            [0],
-                            llm_config=config.LLMConfig(url="http://mock:8080"),
-                        )
-                    )
-                self.assertFalse(updated2)
-                self.assertFalse(storage.book_cache_dir(book_a.book_id).exists())
+                )
+            self.assertFalse(updated2)
+            self.assertFalse(storage.book_cache_dir(book_a.book_id).exists())
 
     def test_failed_parse_tasks_do_not_leak_and_dedup_chapters_are_independent(self) -> None:
         """#3 & #8: Failed parse tasks evict cleanly from _inflight_page_parses; deduped tabs get distinct Chapters."""
@@ -914,33 +903,32 @@ class TestAuditFixes(unittest.TestCase):
             pg.insert_text((50, 80), f"Sample body paragraph on page {i + 1} for deduplication testing.", fontsize=11)
         pdf_bytes = doc.tobytes()
         doc.close()
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book1 = parser.open_pdf_lazy(pdf_bytes, "leak_test.pdf")
-                book2 = parser.open_pdf_lazy(pdf_bytes, "leak_test.pdf")
+        with temp_cache_dir():
+            book1 = parser.open_pdf_lazy(pdf_bytes, "leak_test.pdf")
+            book2 = parser.open_pdf_lazy(pdf_bytes, "leak_test.pdf")
 
-                async def _fail_impl(*_a, **_kw):
-                    raise RuntimeError("LLM down")
+            async def _fail_impl(*_a, **_kw):
+                raise RuntimeError("LLM down")
 
-                parser._inflight_page_parses.clear()
-                with mock.patch.object(parser, "_parse_pdf_page_impl", side_effect=_fail_impl):
-                    for _ in range(10):
-                        with self.assertRaises(RuntimeError):
-                            asyncio.run(parser.parse_pdf_page_async(book1, 0))
-                self.assertEqual(len(parser._inflight_page_parses), 0)
+            parser._inflight_page_parses.clear()
+            with mock.patch.object(parser, "_parse_pdf_page_impl", side_effect=_fail_impl):
+                for _ in range(10):
+                    with self.assertRaises(RuntimeError):
+                        asyncio.run(parser.parse_pdf_page_async(book1, 0))
+            self.assertEqual(len(parser._inflight_page_parses), 0)
 
-                # #8: Two tabs deduplicating page 0 get independent mutable Chapter instances.
-                async def _run_dedup():
-                    return await asyncio.gather(
-                        parser.parse_pdf_page_async(book1, 0, llm_config=config.LLMConfig(url="")),
-                        parser.parse_pdf_page_async(book2, 0, llm_config=config.LLMConfig(url="")),
-                    )
+            # #8: Two tabs deduplicating page 0 get independent mutable Chapter instances.
+            async def _run_dedup():
+                return await asyncio.gather(
+                    parser.parse_pdf_page_async(book1, 0, llm_config=config.LLMConfig(url="")),
+                    parser.parse_pdf_page_async(book2, 0, llm_config=config.LLMConfig(url="")),
+                )
 
-                ch1, ch2 = asyncio.run(_run_dedup())
-                self.assertIsNot(ch1, ch2)
-                ch1.is_parsed = False
-                self.assertTrue(ch2.is_parsed)
-                storage.delete_cached_book(book1.book_id)
+            ch1, ch2 = asyncio.run(_run_dedup())
+            self.assertIsNot(ch1, ch2)
+            ch1.is_parsed = False
+            self.assertTrue(ch2.is_parsed)
+            storage.delete_cached_book(book1.book_id)
 
     def test_tts_generation_sync_loading_reset_search_cache_and_cross_tab_annotations(self) -> None:
         """#4, #5, #6, #7, #9: TTS sync/loading, search cache identity, annotation 3-way merge, and glossary translation."""
@@ -1022,49 +1010,48 @@ class TestAuditFixes(unittest.TestCase):
         self.assertNotIn("alpha", joined_new)
 
         # #7: Cross-tab 3-way annotation merge retains bookmarks from both tabs & honors deletes
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                bid = "a" * 64
-                base = {"bookmarks": [], "highlights": []}
-                up_b1, del_b1, up_h1, del_h1 = storage.diff_annotations(
-                    base,
-                    {"bookmarks": [{"chapter_idx": 5, "label": "P6"}], "highlights": []},
-                )
-                storage.apply_annotation_deltas(
-                    bid,
-                    upsert_bookmarks=up_b1,
-                    delete_bookmarks=del_b1,
-                    upsert_highlights=up_h1,
-                    delete_highlights=del_h1,
-                )
-                up_b2, del_b2, up_h2, del_h2 = storage.diff_annotations(
-                    base,
-                    {"bookmarks": [{"chapter_idx": 10, "label": "P11"}], "highlights": []},
-                )
-                storage.apply_annotation_deltas(
-                    bid,
-                    upsert_bookmarks=up_b2,
-                    delete_bookmarks=del_b2,
-                    upsert_highlights=up_h2,
-                    delete_highlights=del_h2,
-                )
-                loaded = storage.load_annotations(bid)
-                bm_idxs = {b["chapter_idx"] for b in loaded["bookmarks"]}
-                self.assertEqual(bm_idxs, {5, 10})
-                # Deleting bookmark 5 with base containing {5} removes 5 while keeping 10
-                up_b3, del_b3, up_h3, del_h3 = storage.diff_annotations(
-                    {"bookmarks": [{"chapter_idx": 5}], "highlights": []},
-                    {"bookmarks": [], "highlights": []},
-                )
-                storage.apply_annotation_deltas(
-                    bid,
-                    upsert_bookmarks=up_b3,
-                    delete_bookmarks=del_b3,
-                    upsert_highlights=up_h3,
-                    delete_highlights=del_h3,
-                )
-                loaded2 = storage.load_annotations(bid)
-                self.assertEqual({b["chapter_idx"] for b in loaded2["bookmarks"]}, {10})
+        with temp_cache_dir():
+            bid = "a" * 64
+            base = {"bookmarks": [], "highlights": []}
+            up_b1, del_b1, up_h1, del_h1 = storage.diff_annotations(
+                base,
+                {"bookmarks": [{"chapter_idx": 5, "label": "P6"}], "highlights": []},
+            )
+            storage.apply_annotation_deltas(
+                bid,
+                upsert_bookmarks=up_b1,
+                delete_bookmarks=del_b1,
+                upsert_highlights=up_h1,
+                delete_highlights=del_h1,
+            )
+            up_b2, del_b2, up_h2, del_h2 = storage.diff_annotations(
+                base,
+                {"bookmarks": [{"chapter_idx": 10, "label": "P11"}], "highlights": []},
+            )
+            storage.apply_annotation_deltas(
+                bid,
+                upsert_bookmarks=up_b2,
+                delete_bookmarks=del_b2,
+                upsert_highlights=up_h2,
+                delete_highlights=del_h2,
+            )
+            loaded = storage.load_annotations(bid)
+            bm_idxs = {b["chapter_idx"] for b in loaded["bookmarks"]}
+            self.assertEqual(bm_idxs, {5, 10})
+            # Deleting bookmark 5 with base containing {5} removes 5 while keeping 10
+            up_b3, del_b3, up_h3, del_h3 = storage.diff_annotations(
+                {"bookmarks": [{"chapter_idx": 5}], "highlights": []},
+                {"bookmarks": [], "highlights": []},
+            )
+            storage.apply_annotation_deltas(
+                bid,
+                upsert_bookmarks=up_b3,
+                delete_bookmarks=del_b3,
+                upsert_highlights=up_h3,
+                delete_highlights=del_h3,
+            )
+            loaded2 = storage.load_annotations(bid)
+            self.assertEqual({b["chapter_idx"] for b in loaded2["bookmarks"]}, {10})
 
         # #9: Failed glossary translation raises instead of caching English text under Spanish
         doc = pymupdf.open()
@@ -1074,25 +1061,24 @@ class TestAuditFixes(unittest.TestCase):
             p.insert_text((50, 100 + idx * 20), f"{term}  {dfn}", fontsize=10)
         g_bytes = doc.tobytes()
         doc.close()
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                g_book = parser.open_pdf_lazy(g_bytes, "gloss_es.pdf")
+        with temp_cache_dir():
+            g_book = parser.open_pdf_lazy(g_bytes, "gloss_es.pdf")
 
-                async def _fail_es(*_a, **_kw):
-                    raise RuntimeError("LLM offline")
+            async def _fail_es(*_a, **_kw):
+                raise RuntimeError("LLM offline")
 
-                with mock.patch.object(parser, "llm_format_glossary_page_async", side_effect=_fail_es):
-                    with self.assertRaises(RuntimeError):
-                        asyncio.run(
-                            parser.parse_pdf_page_async(
-                                g_book,
-                                0,
-                                llm_config=config.LLMConfig(url="http://mock:8080"),
-                                target_language="Spanish",
-                            )
+            with mock.patch.object(parser, "llm_format_glossary_page_async", side_effect=_fail_es):
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(
+                        parser.parse_pdf_page_async(
+                            g_book,
+                            0,
+                            llm_config=config.LLMConfig(url="http://mock:8080"),
+                            target_language="Spanish",
                         )
-                self.assertFalse(g_book.chapters[0].is_parsed)
-                storage.delete_cached_book(g_book.book_id)
+                    )
+            self.assertFalse(g_book.chapters[0].is_parsed)
+            storage.delete_cached_book(g_book.book_id)
 
     def test_perf_optimizations_discovery_cache_single_toc_llm_bootstrap_cancel_and_lockfree_gen(self) -> None:
         """#10, #11, #13, #14: Cached discovery, single TOC LLM call, tracked bootstrap cancel, non-blocking generation."""
@@ -1137,39 +1123,38 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "perf_toc.pdf", save_cover=True)
-                book.toc = []
-                storage.save_cached_book(book)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "perf_toc.pdf", save_cover=True)
+            book.toc = []
+            storage.save_cached_book(book)
 
-                # First discovery scans and persists into BookProfile.structured_pages; second call uses cache (0 classify calls).
-                found1 = parser.discover_structured_pdf_pages(book)
-                self.assertIn(0, found1["toc"])
-                with mock.patch.object(parser, "classify_pdf_page", side_effect=AssertionError("should use cached discovery")):
-                    found2 = parser.discover_structured_pdf_pages(book)
-                self.assertEqual(found1, found2)
+            # First discovery scans and persists into BookProfile.structured_pages; second call uses cache (0 classify calls).
+            found1 = parser.discover_structured_pdf_pages(book)
+            self.assertIn(0, found1["toc"])
+            with mock.patch.object(parser, "classify_pdf_page", side_effect=AssertionError("should use cached discovery")):
+                found2 = parser.discover_structured_pdf_pages(book)
+            self.assertEqual(found1, found2)
 
-                # #11: refine_book_toc_with_llm_async invokes llm_refine_toc_items_async only ONCE per TOC page.
-                llm_calls = 0
+            # #11: refine_book_toc_with_llm_async invokes llm_refine_toc_items_async only ONCE per TOC page.
+            llm_calls = 0
 
-                async def _counting_toc_llm(rows_spec, **_kw):
-                    nonlocal llm_calls
-                    llm_calls += 1
-                    return {idx: (0, "H") for idx, *_ in rows_spec}
+            async def _counting_toc_llm(rows_spec, **_kw):
+                nonlocal llm_calls
+                llm_calls += 1
+                return {idx: (0, "H") for idx, *_ in rows_spec}
 
-                parser._refined_toc_cache.clear()
-                with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_counting_toc_llm):
-                    updated = asyncio.run(
-                        parser.refine_book_toc_with_llm_async(
-                            book,
-                            [0],
-                            llm_config=config.LLMConfig(url="http://mock:8080"),
-                        )
+            parser._refined_toc_cache.clear()
+            with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_counting_toc_llm):
+                updated = asyncio.run(
+                    parser.refine_book_toc_with_llm_async(
+                        book,
+                        [0],
+                        llm_config=config.LLMConfig(url="http://mock:8080"),
                     )
-                self.assertTrue(updated)
-                self.assertEqual(llm_calls, 1)
-                storage.delete_cached_book(book.book_id)
+                )
+            self.assertTrue(updated)
+            self.assertEqual(llm_calls, 1)
+            storage.delete_cached_book(book.book_id)
 
         # #13: _cancel_parse_tasks cancels and clears tracked _bootstrap_task.
         async def _verify_bootstrap_cancel() -> None:
@@ -1196,73 +1181,72 @@ class TestAuditFixes(unittest.TestCase):
     def test_reliability_fixes_annotations_skeleton_persistence_seek_lang_and_pause(self) -> None:
         """#1-#7: Record-level annotation merge/rebase, Original PDF skeleton, cache-write rollback, seek gen, lang race, TOC pause."""
         # #1: Tab B adding bm 10 must NOT overwrite Tab A's edited note on bm 5!
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                bid = "b" * 64
-                initial = {"bookmarks": [{"chapter_idx": 5, "label": "P6", "note": "orig"}], "highlights": []}
-                storage.apply_annotation_deltas(bid, upsert_bookmarks={5: initial["bookmarks"][0]})
-                # Tab A edits bm 5's note
-                up_ba, del_ba, up_ha, del_ha = storage.diff_annotations(
-                    initial,
-                    {"bookmarks": [{"chapter_idx": 5, "label": "P6", "note": "tabA edited"}], "highlights": []},
-                )
-                storage.apply_annotation_deltas(
-                    bid,
-                    upsert_bookmarks=up_ba,
-                    delete_bookmarks=del_ba,
-                    upsert_highlights=up_ha,
-                    delete_highlights=del_ha,
-                )
-                # Tab B (still holding initial base) only adds bm 10 without editing bm 5
-                up_bb, del_bb, up_hb, del_hb = storage.diff_annotations(
-                    initial,
-                    {
-                        "bookmarks": [
-                            {"chapter_idx": 5, "label": "P6", "note": "orig"},
-                            {"chapter_idx": 10, "label": "P11", "note": ""},
-                        ],
-                        "highlights": [],
-                    },
-                )
-                storage.apply_annotation_deltas(
-                    bid,
-                    upsert_bookmarks=up_bb,
-                    delete_bookmarks=del_bb,
-                    upsert_highlights=up_hb,
-                    delete_highlights=del_hb,
-                )
-                loaded = storage.load_annotations(bid)
-                by_idx = {b["chapter_idx"]: b for b in loaded["bookmarks"]}
-                self.assertEqual(by_idx[5]["note"], "tabA edited")
-                self.assertIn(10, by_idx)
+        with temp_cache_dir():
+            bid = "b" * 64
+            initial = {"bookmarks": [{"chapter_idx": 5, "label": "P6", "note": "orig"}], "highlights": []}
+            storage.apply_annotation_deltas(bid, upsert_bookmarks={5: initial["bookmarks"][0]})
+            # Tab A edits bm 5's note
+            up_ba, del_ba, up_ha, del_ha = storage.diff_annotations(
+                initial,
+                {"bookmarks": [{"chapter_idx": 5, "label": "P6", "note": "tabA edited"}], "highlights": []},
+            )
+            storage.apply_annotation_deltas(
+                bid,
+                upsert_bookmarks=up_ba,
+                delete_bookmarks=del_ba,
+                upsert_highlights=up_ha,
+                delete_highlights=del_ha,
+            )
+            # Tab B (still holding initial base) only adds bm 10 without editing bm 5
+            up_bb, del_bb, up_hb, del_hb = storage.diff_annotations(
+                initial,
+                {
+                    "bookmarks": [
+                        {"chapter_idx": 5, "label": "P6", "note": "orig"},
+                        {"chapter_idx": 10, "label": "P11", "note": ""},
+                    ],
+                    "highlights": [],
+                },
+            )
+            storage.apply_annotation_deltas(
+                bid,
+                upsert_bookmarks=up_bb,
+                delete_bookmarks=del_bb,
+                upsert_highlights=up_hb,
+                delete_highlights=del_hb,
+            )
+            loaded = storage.load_annotations(bid)
+            by_idx = {b["chapter_idx"]: b for b in loaded["bookmarks"]}
+            self.assertEqual(by_idx[5]["note"], "tabA edited")
+            self.assertIn(10, by_idx)
 
-                # #2: Adding then immediately removing a bookmark rebases queued save so bookmark is NOT left behind.
-                async def _test_add_remove_rebase() -> None:
-                    ann = AnnotationsMixin()
-                    ann.in_library = False
-                    ann._last_bookmark_active = None
-                    ann.state = config.ReaderState()
-                    ann.state.book = Book(book_id=bid, title="T", source_format="epub")
-                    ann.book_annotations = {"bookmarks": [], "highlights": []}
-                    ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
-                    ann._annotations_base_book_id = bid
-                    ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
-                    ann._push_highlights_to_client = lambda: None
-                    ann._refresh_notes_panel = lambda: None
-                    storage.book_annotations_path(bid).unlink(missing_ok=True)
-                    storage.apply_annotation_deltas(bid)
-                    # Add bm 7, let first save start in flight, then immediately remove bm 7
-                    ann.book_annotations["bookmarks"].append({"chapter_idx": 7, "label": "P8", "note": ""})
-                    ann._save_and_refresh_notes(highlights_changed=False)
-                    await asyncio.sleep(0)
-                    ann.book_annotations["bookmarks"].clear()
-                    ann._save_and_refresh_notes(highlights_changed=False)
-                    if ann._annotations_save_task is not None:
-                        await ann._annotations_save_task
-                    final = storage.load_annotations(bid)
-                    self.assertEqual(final["bookmarks"], [])
+            # #2: Adding then immediately removing a bookmark rebases queued save so bookmark is NOT left behind.
+            async def _test_add_remove_rebase() -> None:
+                ann = AnnotationsMixin()
+                ann.in_library = False
+                ann._last_bookmark_active = None
+                ann.state = config.ReaderState()
+                ann.state.book = Book(book_id=bid, title="T", source_format="epub")
+                ann.book_annotations = {"bookmarks": [], "highlights": []}
+                ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                ann._annotations_base_book_id = bid
+                ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
+                ann._push_highlights_to_client = lambda: None
+                ann._refresh_notes_panel = lambda: None
+                storage.book_annotations_path(bid).unlink(missing_ok=True)
+                storage.apply_annotation_deltas(bid)
+                # Add bm 7, let first save start in flight, then immediately remove bm 7
+                ann.book_annotations["bookmarks"].append({"chapter_idx": 7, "label": "P8", "note": ""})
+                ann._save_and_refresh_notes(highlights_changed=False)
+                await asyncio.sleep(0)
+                ann.book_annotations["bookmarks"].clear()
+                ann._save_and_refresh_notes(highlights_changed=False)
+                if ann._annotations_save_task is not None:
+                    await ann._annotations_save_task
+                final = storage.load_annotations(bid)
+                self.assertEqual(final["bookmarks"], [])
 
-                asyncio.run(_test_add_remove_rebase())
+            asyncio.run(_test_add_remove_rebase())
 
         # #3: PDF imported in Spanish preserves Original skeleton so reopening in Original or French succeeds.
         doc = pymupdf.open()
@@ -1270,30 +1254,29 @@ class TestAuditFixes(unittest.TestCase):
         pg.insert_text((50, 80), "Hello world body text.", fontsize=11)
         pdf_bytes = doc.tobytes()
         doc.close()
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                es_book, _ = parser.parse_book_bytes(pdf_bytes, "spanish_import.pdf", target_language="Spanish")
-                orig = storage.load_cached_book_or_default(es_book.book_id, "Original")
-                fr = storage.load_cached_book_or_default(es_book.book_id, "French")
-                self.assertIsNotNone(orig)
-                self.assertIsNotNone(fr)
-                assert orig is not None and fr is not None
-                self.assertEqual(len(orig.chapters), 1)
-                self.assertFalse(orig.chapters[0].is_parsed)
-                self.assertFalse(fr.chapters[0].is_parsed)
+        with temp_cache_dir():
+            es_book, _ = parser.parse_book_bytes(pdf_bytes, "spanish_import.pdf", target_language="Spanish")
+            orig = storage.load_cached_book_or_default(es_book.book_id, "Original")
+            fr = storage.load_cached_book_or_default(es_book.book_id, "French")
+            self.assertIsNotNone(orig)
+            self.assertIsNotNone(fr)
+            assert orig is not None and fr is not None
+            self.assertEqual(len(orig.chapters), 1)
+            self.assertFalse(orig.chapters[0].is_parsed)
+            self.assertFalse(fr.chapters[0].is_parsed)
 
-                # #4: Failed save_cached_chapter rolls back book.chapters[0] so page stays unparsed and retryable.
-                with mock.patch.object(parser, "save_cached_chapter", side_effect=OSError("disk full")):
-                    with self.assertRaises(OSError):
-                        asyncio.run(
-                            parser.parse_pdf_page_async(orig, 0, llm_config=config.LLMConfig(url=""))
-                        )
-                self.assertFalse(orig.chapters[0].is_parsed)
-                # Retry succeeds and persists
-                ch = asyncio.run(parser.parse_pdf_page_async(orig, 0, llm_config=config.LLMConfig(url="")))
-                self.assertTrue(ch.is_parsed)
-                self.assertTrue(orig.chapters[0].is_parsed)
-                storage.delete_cached_book(es_book.book_id)
+            # #4: Failed save_cached_chapter rolls back book.chapters[0] so page stays unparsed and retryable.
+            with mock.patch.object(parser, "save_cached_chapter", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    asyncio.run(
+                        parser.parse_pdf_page_async(orig, 0, llm_config=config.LLMConfig(url=""))
+                    )
+            self.assertFalse(orig.chapters[0].is_parsed)
+            # Retry succeeds and persists
+            ch = asyncio.run(parser.parse_pdf_page_async(orig, 0, llm_config=config.LLMConfig(url="")))
+            self.assertTrue(ch.is_parsed)
+            self.assertTrue(orig.chapters[0].is_parsed)
+            storage.delete_cached_book(es_book.book_id)
 
         # #5 & #6: seek_to_word on already-loaded sentence increments synth_generation; rapid language switches don't race.
         from reader_ui.session import ReaderSession
@@ -1413,30 +1396,29 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "toc_fail_once.pdf")
-                book.toc = []
-                storage.save_cached_book(book)
-                calls = 0
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "toc_fail_once.pdf")
+            book.toc = []
+            storage.save_cached_book(book)
+            calls = 0
 
-                async def _fail_toc_llm(*_a, **_kw):
-                    nonlocal calls
-                    calls += 1
-                    raise RuntimeError("LLM offline")
+            async def _fail_toc_llm(*_a, **_kw):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("LLM offline")
 
-                parser._refined_toc_cache.clear()
-                with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_fail_toc_llm):
-                    updated = asyncio.run(
-                        parser.refine_book_toc_with_llm_async(
-                            book,
-                            [0],
-                            llm_config=config.LLMConfig(url="http://mock:8080"),
-                        )
+            parser._refined_toc_cache.clear()
+            with mock.patch.object(parser, "llm_refine_toc_items_async", side_effect=_fail_toc_llm):
+                updated = asyncio.run(
+                    parser.refine_book_toc_with_llm_async(
+                        book,
+                        [0],
+                        llm_config=config.LLMConfig(url="http://mock:8080"),
                     )
-                self.assertTrue(updated)
-                self.assertEqual(calls, 1)
-                storage.delete_cached_book(book.book_id)
+                )
+            self.assertTrue(updated)
+            self.assertEqual(calls, 1)
+            storage.delete_cached_book(book.book_id)
 
         # #9: join_prose_lines preserves de-hyphenation, keep-hyphen prefixes, and URL stitching.
         self.assertEqual(pdf_layout.join_prose_lines("A long para with computa-", "tion here."), "A long para with computation here.")
@@ -1453,67 +1435,66 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                # #1a: Reimporting a PDF in Spanish must NOT wipe already-parsed Original pages.
-                orig_book, _ = parser.parse_book_bytes(pdf_bytes, "reimport.pdf", target_language="Original")
-                asyncio.run(parser.parse_pdf_page_async(orig_book, 0, llm_config=config.LLMConfig(url="")))
-                asyncio.run(parser.parse_pdf_page_async(orig_book, 1, llm_config=config.LLMConfig(url="")))
-                _es_book, _ = parser.parse_book_bytes(pdf_bytes, "reimport.pdf", target_language="Spanish")
-                reloaded_orig = storage.load_cached_book(orig_book.book_id, "Original")
-                assert reloaded_orig is not None
-                self.assertEqual(sum(1 for c in reloaded_orig.chapters if c.is_parsed), 2)
+        with temp_cache_dir():
+            # #1a: Reimporting a PDF in Spanish must NOT wipe already-parsed Original pages.
+            orig_book, _ = parser.parse_book_bytes(pdf_bytes, "reimport.pdf", target_language="Original")
+            asyncio.run(parser.parse_pdf_page_async(orig_book, 0, llm_config=config.LLMConfig(url="")))
+            asyncio.run(parser.parse_pdf_page_async(orig_book, 1, llm_config=config.LLMConfig(url="")))
+            _es_book, _ = parser.parse_book_bytes(pdf_bytes, "reimport.pdf", target_language="Spanish")
+            reloaded_orig = storage.load_cached_book(orig_book.book_id, "Original")
+            assert reloaded_orig is not None
+            self.assertEqual(sum(1 for c in reloaded_orig.chapters if c.is_parsed), 2)
 
-                # #1b: Recover older translation-only cache (no original.json) when opening in Original.
-                storage.book_cache_path(orig_book.book_id, "Original").unlink(missing_ok=True)
-                recovered = storage.load_cached_book_or_default(orig_book.book_id, "Original")
-                self.assertIsNotNone(recovered)
-                assert recovered is not None
-                self.assertEqual(len(recovered.chapters), 2)
-                self.assertTrue(all(not c.is_parsed for c in recovered.chapters))
-                storage.delete_cached_book(orig_book.book_id)
+            # #1b: Recover older translation-only cache (no original.json) when opening in Original.
+            storage.book_cache_path(orig_book.book_id, "Original").unlink(missing_ok=True)
+            recovered = storage.load_cached_book_or_default(orig_book.book_id, "Original")
+            self.assertIsNotNone(recovered)
+            assert recovered is not None
+            self.assertEqual(len(recovered.chapters), 2)
+            self.assertTrue(all(not c.is_parsed for c in recovered.chapters))
+            storage.delete_cached_book(orig_book.book_id)
 
-                # #2: Overlapping saves across tabs (Tab A adds 1, Tab B adds 2, Tab A adds 3) -> {1, 2, 3}.
-                async def _test_overlapping_tabs() -> None:
-                    bid = "e" * 64
-                    ann = AnnotationsMixin()
-                    ann.in_library = False
-                    ann._last_bookmark_active = None
-                    ann.state = config.ReaderState()
-                    ann.state.book = Book(book_id=bid, title="T", source_format="epub")
-                    ann.book_annotations = {"bookmarks": [], "highlights": []}
-                    ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
-                    ann._annotations_base_book_id = bid
-                    ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
-                    ann._push_highlights_to_client = lambda: None
-                    ann._refresh_notes_panel = lambda: None
-                    storage.apply_annotation_deltas(bid)
+            # #2: Overlapping saves across tabs (Tab A adds 1, Tab B adds 2, Tab A adds 3) -> {1, 2, 3}.
+            async def _test_overlapping_tabs() -> None:
+                bid = "e" * 64
+                ann = AnnotationsMixin()
+                ann.in_library = False
+                ann._last_bookmark_active = None
+                ann.state = config.ReaderState()
+                ann.state.book = Book(book_id=bid, title="T", source_format="epub")
+                ann.book_annotations = {"bookmarks": [], "highlights": []}
+                ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                ann._annotations_base_book_id = bid
+                ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
+                ann._push_highlights_to_client = lambda: None
+                ann._refresh_notes_panel = lambda: None
+                storage.apply_annotation_deltas(bid)
 
-                    # Tab A adds bm 1 (starts saving in flight)
-                    ann.book_annotations["bookmarks"].append({"chapter_idx": 1, "label": "P2", "note": ""})
-                    ann._save_and_refresh_notes(highlights_changed=False)
-                    # Tab B writes bm 2 directly to disk while Tab A's save 1 is in flight
-                    storage.apply_annotation_deltas(bid, upsert_bookmarks={2: {"chapter_idx": 2, "label": "P3", "note": ""}})
-                    # Tab A adds bm 3 before save 1 finishes
-                    ann.book_annotations["bookmarks"].append({"chapter_idx": 3, "label": "P4", "note": ""})
-                    ann._save_and_refresh_notes(highlights_changed=False)
-                    if ann._annotations_save_task is not None:
-                        await ann._annotations_save_task
-                    final = storage.load_annotations(bid)
-                    self.assertEqual({b["chapter_idx"] for b in final["bookmarks"]}, {1, 2, 3})
+                # Tab A adds bm 1 (starts saving in flight)
+                ann.book_annotations["bookmarks"].append({"chapter_idx": 1, "label": "P2", "note": ""})
+                ann._save_and_refresh_notes(highlights_changed=False)
+                # Tab B writes bm 2 directly to disk while Tab A's save 1 is in flight
+                storage.apply_annotation_deltas(bid, upsert_bookmarks={2: {"chapter_idx": 2, "label": "P3", "note": ""}})
+                # Tab A adds bm 3 before save 1 finishes
+                ann.book_annotations["bookmarks"].append({"chapter_idx": 3, "label": "P4", "note": ""})
+                ann._save_and_refresh_notes(highlights_changed=False)
+                if ann._annotations_save_task is not None:
+                    await ann._annotations_save_task
+                final = storage.load_annotations(bid)
+                self.assertEqual({b["chapter_idx"] for b in final["bookmarks"]}, {1, 2, 3})
 
-                asyncio.run(_test_overlapping_tabs())
+            asyncio.run(_test_overlapping_tabs())
 
-                # #3: Failed atomic_write_json must NOT inflate _parsed_page_sets or commit book.chapters[0].
-                fail_book, _ = parser.parse_book_bytes(pdf_bytes, "fail_write.pdf", target_language="Original")
-                lang_key = (fail_book.book_id, storage._lang_slug("Original"))
-                storage._parsed_page_sets.pop(lang_key, None)
-                with mock.patch.object(storage, "atomic_write_json", side_effect=OSError("disk full")):
-                    with self.assertRaises(OSError):
-                        asyncio.run(parser.parse_pdf_page_async(fail_book, 0, llm_config=config.LLMConfig(url="")))
-                self.assertFalse(fail_book.chapters[0].is_parsed)
-                self.assertNotIn(0, storage._parsed_page_sets.get(lang_key, set()))
-                storage.delete_cached_book(fail_book.book_id)
+            # #3: Failed atomic_write_json must NOT inflate _parsed_page_sets or commit book.chapters[0].
+            fail_book, _ = parser.parse_book_bytes(pdf_bytes, "fail_write.pdf", target_language="Original")
+            lang_key = (fail_book.book_id, storage._lang_slug("Original"))
+            storage._parsed_page_sets.pop(lang_key, None)
+            with mock.patch.object(storage, "atomic_write_json", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    asyncio.run(parser.parse_pdf_page_async(fail_book, 0, llm_config=config.LLMConfig(url="")))
+            self.assertFalse(fail_book.chapters[0].is_parsed)
+            self.assertNotIn(0, storage._parsed_page_sets.get(lang_key, set()))
+            storage.delete_cached_book(fail_book.book_id)
 
         # #4: Pausing cancels _bootstrap_task; resuming restarts _bootstrap_structured_pages_bg.
         async def _test_pause_resume_bootstrap() -> None:
@@ -1559,145 +1540,143 @@ class TestAuditFixes(unittest.TestCase):
 
     def test_annotation_retry_on_failure_multi_book_queues_and_per_lang_library_progress(self) -> None:
         """Extended edge cases: failed annotation retry, per-book pending queues, and per-language library progress."""
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                # #1 & #2: Temporary failure retains bm 1 for retry; switching books keeps Book A's queued save.
-                async def _test_ann_retry_and_book_switch() -> None:
-                    bid_a = "1" * 64
-                    bid_b = "2" * 64
-                    ann = AnnotationsMixin()
-                    ann.in_library = False
-                    ann._last_bookmark_active = None
-                    ann.state = config.ReaderState()
-                    ann.state.book = Book(book_id=bid_a, title="A", source_format="epub")
-                    ann.book_annotations = {"bookmarks": [], "highlights": []}
-                    ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
-                    ann._annotations_base_book_id = bid_a
-                    ann._pending_annotations_saves = {}
-                    ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
-                    ann._push_highlights_to_client = lambda: None
-                    ann._refresh_notes_panel = lambda: None
+        with temp_cache_dir():
+            # #1 & #2: Temporary failure retains bm 1 for retry; switching books keeps Book A's queued save.
+            async def _test_ann_retry_and_book_switch() -> None:
+                bid_a = "1" * 64
+                bid_b = "2" * 64
+                ann = AnnotationsMixin()
+                ann.in_library = False
+                ann._last_bookmark_active = None
+                ann.state = config.ReaderState()
+                ann.state.book = Book(book_id=bid_a, title="A", source_format="epub")
+                ann.book_annotations = {"bookmarks": [], "highlights": []}
+                ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                ann._annotations_base_book_id = bid_a
+                ann._pending_annotations_saves = {}
+                ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
+                ann._push_highlights_to_client = lambda: None
+                ann._refresh_notes_panel = lambda: None
 
-                    # First save fails transiently -> bm 1 must remain queued
-                    ann.book_annotations["bookmarks"].append({"chapter_idx": 1, "label": "P2", "note": ""})
-                    with mock.patch("reader_ui.annotations.apply_annotation_deltas", side_effect=OSError("temp io")):
-                        ann._save_and_refresh_notes(highlights_changed=False)
-                        if ann._annotations_save_task is not None:
-                            await ann._annotations_save_task
-                    self.assertIn(bid_a, ann._pending_annotations_saves)
-
-                    # Switch to Book B and add bm 4 while Book A's bm 1 is still pending -> BOTH must persist!
-                    ann.state.book = Book(book_id=bid_b, title="B", source_format="epub")
-                    ann.book_annotations = {"bookmarks": [{"chapter_idx": 4, "label": "P5", "note": ""}], "highlights": []}
-                    ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
-                    ann._annotations_base_book_id = bid_b
+                # First save fails transiently -> bm 1 must remain queued
+                ann.book_annotations["bookmarks"].append({"chapter_idx": 1, "label": "P2", "note": ""})
+                with mock.patch("reader_ui.annotations.apply_annotation_deltas", side_effect=OSError("temp io")):
                     ann._save_and_refresh_notes(highlights_changed=False)
                     if ann._annotations_save_task is not None:
                         await ann._annotations_save_task
+                self.assertIn(bid_a, ann._pending_annotations_saves)
 
-                    saved_a = storage.load_annotations(bid_a)
-                    saved_b = storage.load_annotations(bid_b)
-                    self.assertEqual({b["chapter_idx"] for b in saved_a["bookmarks"]}, {1})
-                    self.assertEqual({b["chapter_idx"] for b in saved_b["bookmarks"]}, {4})
+                # Switch to Book B and add bm 4 while Book A's bm 1 is still pending -> BOTH must persist!
+                ann.state.book = Book(book_id=bid_b, title="B", source_format="epub")
+                ann.book_annotations = {"bookmarks": [{"chapter_idx": 4, "label": "P5", "note": ""}], "highlights": []}
+                ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                ann._annotations_base_book_id = bid_b
+                ann._save_and_refresh_notes(highlights_changed=False)
+                if ann._annotations_save_task is not None:
+                    await ann._annotations_save_task
 
-                asyncio.run(_test_ann_retry_and_book_switch())
+                saved_a = storage.load_annotations(bid_a)
+                saved_b = storage.load_annotations(bid_b)
+                self.assertEqual({b["chapter_idx"] for b in saved_a["bookmarks"]}, {1})
+                self.assertEqual({b["chapter_idx"] for b in saved_b["bookmarks"]}, {4})
 
-                # #3: Per-language library progress (Original=2/3, Spanish=0/3 after importing Spanish).
-                doc = pymupdf.open()
-                for i in range(3):
-                    pg = doc.new_page(width=595, height=842)
-                    pg.insert_text((50, 80), f"Page {i + 1} prose content.", fontsize=11)
-                pdf_bytes = doc.tobytes()
-                doc.close()
+            asyncio.run(_test_ann_retry_and_book_switch())
 
-                orig_book, _ = parser.parse_book_bytes(pdf_bytes, "lang_prog.pdf", target_language="Original")
-                asyncio.run(parser.parse_pdf_page_async(orig_book, 0, llm_config=config.LLMConfig(url="")))
-                asyncio.run(parser.parse_pdf_page_async(orig_book, 1, llm_config=config.LLMConfig(url="")))
-                storage.flush_pending_saves()
-                _es_book, _ = parser.parse_book_bytes(pdf_bytes, "lang_prog.pdf", target_language="Spanish")
-                storage.flush_pending_saves()
+            # #3: Per-language library progress (Original=2/3, Spanish=0/3 after importing Spanish).
+            doc = pymupdf.open()
+            for i in range(3):
+                pg = doc.new_page(width=595, height=842)
+                pg.insert_text((50, 80), f"Page {i + 1} prose content.", fontsize=11)
+            pdf_bytes = doc.tobytes()
+            doc.close()
 
-                orig_list = storage.list_cached_books("Original")
-                es_list = storage.list_cached_books("Spanish")
-                self.assertEqual(orig_list[0]["parsed_chapters"], 2)
-                self.assertEqual(es_list[0]["parsed_chapters"], 0)
-                storage.delete_cached_book(orig_book.book_id)
+            orig_book, _ = parser.parse_book_bytes(pdf_bytes, "lang_prog.pdf", target_language="Original")
+            asyncio.run(parser.parse_pdf_page_async(orig_book, 0, llm_config=config.LLMConfig(url="")))
+            asyncio.run(parser.parse_pdf_page_async(orig_book, 1, llm_config=config.LLMConfig(url="")))
+            storage.flush_pending_saves()
+            _es_book, _ = parser.parse_book_bytes(pdf_bytes, "lang_prog.pdf", target_language="Spanish")
+            storage.flush_pending_saves()
+
+            orig_list = storage.list_cached_books("Original")
+            es_list = storage.list_cached_books("Spanish")
+            self.assertEqual(orig_list[0]["parsed_chapters"], 2)
+            self.assertEqual(es_list[0]["parsed_chapters"], 0)
+            storage.delete_cached_book(orig_book.book_id)
 
     def test_auto_retry_isolation_gen_discard_concurrent_lang_meta_and_library_lang_refresh(self) -> None:
         """Final 5 edge cases: auto retry, per-book isolation, obsolete gen discard, per-lang meta queue, library lang refresh."""
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                # #1, #2, #3: Auto-retry succeeds after 1 transient error; failing book A doesn't block book B; deleted book gen discards stale deltas.
-                async def _test_ann_resilience() -> None:
-                    bid_retry = "3" * 64
-                    bid_fail = "4" * 64
-                    bid_ok = "5" * 64
-                    bid_del = "6" * 64
-                    ann = AnnotationsMixin()
-                    ann.in_library = False
-                    ann._last_bookmark_active = None
-                    ann.state = config.ReaderState()
-                    ann.state.book = Book(book_id=bid_retry, title="R", source_format="epub")
-                    ann.book_annotations = {"bookmarks": [], "highlights": []}
-                    ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
-                    ann._annotations_base_book_id = bid_retry
-                    ann._pending_annotations_saves = {}
-                    ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
-                    ann._push_highlights_to_client = lambda: None
-                    ann._refresh_notes_panel = lambda: None
+        with temp_cache_dir():
+            # #1, #2, #3: Auto-retry succeeds after 1 transient error; failing book A doesn't block book B; deleted book gen discards stale deltas.
+            async def _test_ann_resilience() -> None:
+                bid_retry = "3" * 64
+                bid_fail = "4" * 64
+                bid_ok = "5" * 64
+                bid_del = "6" * 64
+                ann = AnnotationsMixin()
+                ann.in_library = False
+                ann._last_bookmark_active = None
+                ann.state = config.ReaderState()
+                ann.state.book = Book(book_id=bid_retry, title="R", source_format="epub")
+                ann.book_annotations = {"bookmarks": [], "highlights": []}
+                ann._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                ann._annotations_base_book_id = bid_retry
+                ann._pending_annotations_saves = {}
+                ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
+                ann._push_highlights_to_client = lambda: None
+                ann._refresh_notes_panel = lambda: None
 
-                    real_apply = storage.apply_annotation_deltas
-                    retry_attempts = 0
+                real_apply = storage.apply_annotation_deltas
+                retry_attempts = 0
 
-                    def _flaky_apply(book_id: str, **kw):
-                        nonlocal retry_attempts
-                        if book_id == bid_fail:
-                            raise OSError("persistent error")
-                        if book_id == bid_retry:
-                            retry_attempts += 1
-                            if retry_attempts == 1:
-                                raise OSError("transient error")
-                        return real_apply(book_id, **kw)
+                def _flaky_apply(book_id: str, **kw):
+                    nonlocal retry_attempts
+                    if book_id == bid_fail:
+                        raise OSError("persistent error")
+                    if book_id == bid_retry:
+                        retry_attempts += 1
+                        if retry_attempts == 1:
+                            raise OSError("transient error")
+                    return real_apply(book_id, **kw)
 
-                    # Queue all 4 books: bid_fail (always fails), bid_ok (succeeds), bid_retry (fails once then auto-retries), bid_del (obsolete gen)
-                    ann._pending_annotations_saves[bid_fail] = ({1: {"chapter_idx": 1, "label": "P2", "note": ""}}, set(), {}, set(), storage.get_book_generation(bid_fail))
-                    ann._pending_annotations_saves[bid_ok] = ({2: {"chapter_idx": 2, "label": "P3", "note": ""}}, set(), {}, set(), storage.get_book_generation(bid_ok))
-                    ann._pending_annotations_saves[bid_retry] = ({3: {"chapter_idx": 3, "label": "P4", "note": ""}}, set(), {}, set(), storage.get_book_generation(bid_retry))
-                    stale_gen = storage.get_book_generation(bid_del)
-                    ann._pending_annotations_saves[bid_del] = ({9: {"chapter_idx": 9, "label": "P10", "note": ""}}, set(), {}, set(), stale_gen)
-                    storage.delete_cached_book(bid_del)  # Increments generation -> stale_gen is now obsolete!
+                # Queue all 4 books: bid_fail (always fails), bid_ok (succeeds), bid_retry (fails once then auto-retries), bid_del (obsolete gen)
+                ann._pending_annotations_saves[bid_fail] = ({1: {"chapter_idx": 1, "label": "P2", "note": ""}}, set(), {}, set(), storage.get_book_generation(bid_fail))
+                ann._pending_annotations_saves[bid_ok] = ({2: {"chapter_idx": 2, "label": "P3", "note": ""}}, set(), {}, set(), storage.get_book_generation(bid_ok))
+                ann._pending_annotations_saves[bid_retry] = ({3: {"chapter_idx": 3, "label": "P4", "note": ""}}, set(), {}, set(), storage.get_book_generation(bid_retry))
+                stale_gen = storage.get_book_generation(bid_del)
+                ann._pending_annotations_saves[bid_del] = ({9: {"chapter_idx": 9, "label": "P10", "note": ""}}, set(), {}, set(), stale_gen)
+                storage.delete_cached_book(bid_del)  # Increments generation -> stale_gen is now obsolete!
 
-                    with mock.patch("reader_ui.annotations.apply_annotation_deltas", side_effect=_flaky_apply):
-                        await ann._flush_annotations_saves()
+                with mock.patch("reader_ui.annotations.apply_annotation_deltas", side_effect=_flaky_apply):
+                    await ann._flush_annotations_saves()
 
-                    # #1: bid_retry auto-retried and saved bm 3 without needing another user edit
-                    self.assertEqual({b["chapter_idx"] for b in storage.load_annotations(bid_retry)["bookmarks"]}, {3})
-                    # #2: bid_ok saved bm 2 even though bid_fail failed persistently
-                    self.assertEqual({b["chapter_idx"] for b in storage.load_annotations(bid_ok)["bookmarks"]}, {2})
-                    # #3: bid_del was discarded (not resurrected) and removed from pending queue
-                    self.assertEqual(storage.load_annotations(bid_del)["bookmarks"], [])
-                    self.assertNotIn(bid_del, ann._pending_annotations_saves)
+                # #1: bid_retry auto-retried and saved bm 3 without needing another user edit
+                self.assertEqual({b["chapter_idx"] for b in storage.load_annotations(bid_retry)["bookmarks"]}, {3})
+                # #2: bid_ok saved bm 2 even though bid_fail failed persistently
+                self.assertEqual({b["chapter_idx"] for b in storage.load_annotations(bid_ok)["bookmarks"]}, {2})
+                # #3: bid_del was discarded (not resurrected) and removed from pending queue
+                self.assertEqual(storage.load_annotations(bid_del)["bookmarks"], [])
+                self.assertNotIn(bid_del, ann._pending_annotations_saves)
 
-                asyncio.run(_test_ann_resilience())
+            asyncio.run(_test_ann_resilience())
 
-                # #4: Concurrent debounced meta saves for Original and Spanish do NOT overwrite each other.
-                doc = pymupdf.open()
-                for i in range(2):
-                    pg = doc.new_page(width=595, height=842)
-                    pg.insert_text((50, 80), f"Page {i + 1} text.", fontsize=11)
-                pdf_bytes = doc.tobytes()
-                doc.close()
+            # #4: Concurrent debounced meta saves for Original and Spanish do NOT overwrite each other.
+            doc = pymupdf.open()
+            for i in range(2):
+                pg = doc.new_page(width=595, height=842)
+                pg.insert_text((50, 80), f"Page {i + 1} text.", fontsize=11)
+            pdf_bytes = doc.tobytes()
+            doc.close()
 
-                b_orig, _ = parser.parse_book_bytes(pdf_bytes, "dual_lang.pdf", target_language="Original")
-                b_es, _ = parser.parse_book_bytes(pdf_bytes, "dual_lang.pdf", target_language="Spanish")
-                b_orig.chapters[0].is_parsed = True
-                b_es.chapters[0].is_parsed = True
-                storage.save_cached_chapter(b_orig, 0, "Original")
-                storage.save_cached_chapter(b_es, 0, "Spanish")
-                storage.flush_pending_saves()
-                self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 1)
-                self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 1)
-                storage.delete_cached_book(b_orig.book_id)
+            b_orig, _ = parser.parse_book_bytes(pdf_bytes, "dual_lang.pdf", target_language="Original")
+            b_es, _ = parser.parse_book_bytes(pdf_bytes, "dual_lang.pdf", target_language="Spanish")
+            b_orig.chapters[0].is_parsed = True
+            b_es.chapters[0].is_parsed = True
+            storage.save_cached_chapter(b_orig, 0, "Original")
+            storage.save_cached_chapter(b_es, 0, "Spanish")
+            storage.flush_pending_saves()
+            self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 1)
+            self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 1)
+            storage.delete_cached_book(b_orig.book_id)
 
         # #5: Changing language while in_library triggers _refresh_library_grid_async.
         from reader_ui.session import ReaderSession
@@ -1743,24 +1722,23 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "footnotes_test.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn('<sup class="fn-ref">1, 2</sup>\n\nThese are still', md)
-                self.assertIn("---", md)
-                self.assertIn("<sup>1</sup> An author of the AlexNet paper", md)
-                self.assertIn("turning this lesson into reality with GPT models.", md)
-                self.assertIn("<sup>2</sup> Even my small project in 2017", md)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "footnotes_test.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn('<sup class="fn-ref">1, 2</sup>\n\nThese are still', md)
+            self.assertIn("---", md)
+            self.assertIn("<sup>1</sup> An author of the AlexNet paper", md)
+            self.assertIn("turning this lesson into reality with GPT models.", md)
+            self.assertIn("<sup>2</sup> Even my small project in 2017", md)
 
-                ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
-                self.assertIn('<sup class="fn-ref">1, 2</sup>', ch.rendered_html)
-                # TTS spoken sentences must NOT narrate the superscript footnote numbers "1, 2"
-                spoken = " ".join(s.text for s in ch.sentences)
-                self.assertNotIn("1, 2", spoken)
-                storage.delete_cached_book(book.book_id)
+            ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
+            self.assertIn('<sup class="fn-ref">1, 2</sup>', ch.rendered_html)
+            # TTS spoken sentences must NOT narrate the superscript footnote numbers "1, 2"
+            spoken = " ".join(s.text for s in ch.sentences)
+            self.assertNotIn("1, 2", spoken)
+            storage.delete_cached_book(book.book_id)
 
     def test_angle_bracket_tokens_preserved_in_prose_and_tables(self) -> None:
         """Literal <BOS>/<EOS> tokens in PDF prose and tables survive Markdown -> HTML without disappearing."""
@@ -1786,17 +1764,16 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "angle_tokens.pdf")
-                ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
-                self.assertIn("&lt;BOS&gt;", ch.rendered_html)
-                self.assertIn("&lt;EOS&gt;", ch.rendered_html)
-                spoken = " ".join(s.text for s in ch.sentences)
-                self.assertIn("<BOS>", spoken)
-                self.assertIn("<EOS>", spoken)
-                self.assertIn("end-of-sequence", spoken)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "angle_tokens.pdf")
+            ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
+            self.assertIn("&lt;BOS&gt;", ch.rendered_html)
+            self.assertIn("&lt;EOS&gt;", ch.rendered_html)
+            spoken = " ".join(s.text for s in ch.sentences)
+            self.assertIn("<BOS>", spoken)
+            self.assertIn("<EOS>", spoken)
+            self.assertIn("end-of-sequence", spoken)
+            storage.delete_cached_book(book.book_id)
 
     def test_join_prose_lines_unicode_hyphens(self) -> None:
         """Unicode hyphens (U+2010/U+2011) and soft hyphens (U+00AD) at line breaks dehyphenate cleanly."""
@@ -1824,15 +1801,14 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "oreilly_fn.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("---", md)
-                self.assertIn("<sup>1</sup> Short note.", md)
-                self.assertNotIn("Chapter 1: Introduction", md)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "oreilly_fn.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("---", md)
+            self.assertIn("<sup>1</sup> Short note.", md)
+            self.assertNotIn("Chapter 1: Introduction", md)
+            storage.delete_cached_book(book.book_id)
 
     def test_epub_unit_superscripts_preserved_in_tts(self) -> None:
         """Legitimate superscripts like 30 m² and 2 m³ stay in TTS speech while footnote refs are skipped."""
@@ -1855,57 +1831,56 @@ class TestAuditFixes(unittest.TestCase):
 
     def test_failed_bookmarks_from_old_generation_not_merged_on_new_edit(self) -> None:
         """A new edit after deleting and reimporting a book must not merge stale queued edits from the old generation."""
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book_id = "e" * 64
-                storage.save_cached_book(
-                    Book(book_id=book_id, title="Gen Test", source_format="pdf", chapters=[Chapter(chapter_id=0, title="P1", is_parsed=True)])
+        with temp_cache_dir():
+            book_id = "e" * 64
+            storage.save_cached_book(
+                Book(book_id=book_id, title="Gen Test", source_format="pdf", chapters=[Chapter(chapter_id=0, title="P1", is_parsed=True)])
+            )
+
+            class _FakeAnnot(AnnotationsMixin):
+                def __init__(self, b: Book) -> None:
+                    self.state = config.ReaderState(book=b)
+                    self.book_annotations = {"bookmarks": [], "highlights": []}
+                    self._annotations_base_snap = {"bookmarks": [], "highlights": []}
+                    self._annotations_base_book_id = b.book_id
+                    self._pending_annotations_saves = {}
+                    self._annotations_save_task = None
+                    self._bookmarked_chapters = set()
+
+                def _update_bookmark_btn(self) -> None:
+                    pass
+
+                def _push_highlights_to_client(self) -> None:
+                    pass
+
+                def _refresh_notes_panel(self, force: bool = False) -> None:
+                    pass
+
+            async def _run() -> None:
+                old_gen = storage.get_book_generation(book_id)
+                sess = _FakeAnnot(Book(book_id=book_id, title="Gen Test", source_format="pdf", chapters=[Chapter(chapter_id=0, title="P1")]))
+                # Simulate a failed bookmark from the old generation still sitting in pending_map.
+                sess._pending_annotations_saves[book_id] = (
+                    {0: {"chapter_idx": 0, "label": "Stale BM", "created_at": 1.0}},
+                    set(),
+                    {},
+                    set(),
+                    old_gen,
                 )
+                # Delete and reimport the book (advances generation).
+                storage.delete_cached_book(book_id)
+                storage.save_cached_book(
+                    Book(book_id=book_id, title="Gen Test", source_format="pdf", chapters=[Chapter(chapter_id=0, title="P1", is_parsed=True), Chapter(chapter_id=1, title="P2", is_parsed=True)])
+                )
+                # New edit on the reimported book (bookmark page 2).
+                sess.book_annotations["bookmarks"] = [{"chapter_idx": 1, "label": "New BM", "created_at": 2.0}]
+                sess._save_and_refresh_notes(highlights_changed=False)
+                if sess._annotations_save_task is not None:
+                    await sess._annotations_save_task
+                saved = storage.load_annotations(book_id)
+                self.assertEqual([b["chapter_idx"] for b in saved["bookmarks"]], [1])
 
-                class _FakeAnnot(AnnotationsMixin):
-                    def __init__(self, b: Book) -> None:
-                        self.state = config.ReaderState(book=b)
-                        self.book_annotations = {"bookmarks": [], "highlights": []}
-                        self._annotations_base_snap = {"bookmarks": [], "highlights": []}
-                        self._annotations_base_book_id = b.book_id
-                        self._pending_annotations_saves = {}
-                        self._annotations_save_task = None
-                        self._bookmarked_chapters = set()
-
-                    def _update_bookmark_btn(self) -> None:
-                        pass
-
-                    def _push_highlights_to_client(self) -> None:
-                        pass
-
-                    def _refresh_notes_panel(self, force: bool = False) -> None:
-                        pass
-
-                async def _run() -> None:
-                    old_gen = storage.get_book_generation(book_id)
-                    sess = _FakeAnnot(Book(book_id=book_id, title="Gen Test", source_format="pdf", chapters=[Chapter(chapter_id=0, title="P1")]))
-                    # Simulate a failed bookmark from the old generation still sitting in pending_map.
-                    sess._pending_annotations_saves[book_id] = (
-                        {0: {"chapter_idx": 0, "label": "Stale BM", "created_at": 1.0}},
-                        set(),
-                        {},
-                        set(),
-                        old_gen,
-                    )
-                    # Delete and reimport the book (advances generation).
-                    storage.delete_cached_book(book_id)
-                    storage.save_cached_book(
-                        Book(book_id=book_id, title="Gen Test", source_format="pdf", chapters=[Chapter(chapter_id=0, title="P1", is_parsed=True), Chapter(chapter_id=1, title="P2", is_parsed=True)])
-                    )
-                    # New edit on the reimported book (bookmark page 2).
-                    sess.book_annotations["bookmarks"] = [{"chapter_idx": 1, "label": "New BM", "created_at": 2.0}]
-                    sess._save_and_refresh_notes(highlights_changed=False)
-                    if sess._annotations_save_task is not None:
-                        await sess._annotations_save_task
-                    saved = storage.load_annotations(book_id)
-                    self.assertEqual([b["chapter_idx"] for b in saved["bookmarks"]], [1])
-
-                asyncio.run(_run())
+            asyncio.run(_run())
 
     def test_soft_hyphen_line_break_in_pdf_extraction(self) -> None:
         """End-of-line soft hyphens (U+00AD) join cleanly on both first and subsequent paragraph lines."""
@@ -1918,17 +1893,16 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "soft_hyphen.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("expensive", md)
-                self.assertNotIn("expen sive", md)
-                self.assertNotIn("\u00ad", md)
-                # Version number "3.14" at end of line must NOT trigger a false paragraph break
-                self.assertIn("Python 3.14 Deployments", md)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "soft_hyphen.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("expensive", md)
+            self.assertNotIn("expen sive", md)
+            self.assertNotIn("\u00ad", md)
+            # Version number "3.14" at end of line must NOT trigger a false paragraph break
+            self.assertIn("Python 3.14 Deployments", md)
+            storage.delete_cached_book(book.book_id)
 
     def test_rapid_library_language_changes_ignore_stale_refresh(self) -> None:
         """Out-of-order library grid refreshes from rapid language switches must not overwrite the latest language."""
@@ -1975,26 +1949,25 @@ class TestAuditFixes(unittest.TestCase):
 
     def test_list_cached_books_reads_per_language_counts_directly(self) -> None:
         """Per-language parsed counts are stored in parsed_by_lang and read directly without legacy migration."""
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book_id = "f" * 64
-                b_orig = Book(
-                    book_id=book_id,
-                    title="Multi Lang",
-                    source_format="pdf",
-                    chapters=[Chapter(chapter_id=0, title="P1", is_parsed=True), Chapter(chapter_id=1, title="P2", is_parsed=True), Chapter(chapter_id=2, title="P3", is_parsed=False)],
-                )
-                b_es = Book(
-                    book_id=book_id,
-                    title="Multi Lang",
-                    source_format="pdf",
-                    chapters=[Chapter(chapter_id=0, title="P1", is_parsed=True), Chapter(chapter_id=1, title="P2", is_parsed=False), Chapter(chapter_id=2, title="P3", is_parsed=False)],
-                )
-                storage.save_cached_book(b_orig, target_language="Original")
-                storage.save_cached_book(b_es, target_language="Spanish")
-                self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 2)
-                self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 1)
-                self.assertEqual(storage.list_cached_books("French")[0]["parsed_chapters"], 0)
+        with temp_cache_dir():
+            book_id = "f" * 64
+            b_orig = Book(
+                book_id=book_id,
+                title="Multi Lang",
+                source_format="pdf",
+                chapters=[Chapter(chapter_id=0, title="P1", is_parsed=True), Chapter(chapter_id=1, title="P2", is_parsed=True), Chapter(chapter_id=2, title="P3", is_parsed=False)],
+            )
+            b_es = Book(
+                book_id=book_id,
+                title="Multi Lang",
+                source_format="pdf",
+                chapters=[Chapter(chapter_id=0, title="P1", is_parsed=True), Chapter(chapter_id=1, title="P2", is_parsed=False), Chapter(chapter_id=2, title="P3", is_parsed=False)],
+            )
+            storage.save_cached_book(b_orig, target_language="Original")
+            storage.save_cached_book(b_es, target_language="Spanish")
+            self.assertEqual(storage.list_cached_books("Original")[0]["parsed_chapters"], 2)
+            self.assertEqual(storage.list_cached_books("Spanish")[0]["parsed_chapters"], 1)
+            self.assertEqual(storage.list_cached_books("French")[0]["parsed_chapters"], 0)
 
     def test_pdf_exponents_and_italic_footnote_paragraph_break(self) -> None:
         """PDF extraction preserves (x+y)², (a-b)², 30m² in TTS and breaks paragraphs after italic sentence + footnote."""
@@ -2023,30 +1996,29 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "exp_fn.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("(x+y)<sup>2</sup>", md)
-                self.assertIn("(a-b)<sup>2</sup>", md)
-                self.assertIn("30m<sup>2</sup>", md)
-                self.assertIn("sin<sup>2</sup>(x)", md)
-                self.assertIn("cos<sup>2</sup>(x)", md)
-                self.assertIn("tan<sup>2</sup>(x)", md)
-                self.assertIn('**ImageNet**<sup class="fn-ref">5</sup>', md)
-                self.assertIn('<sup class="fn-ref">1</sup>\n\nNext paragraph', md)
-                ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
-                spoken = " ".join(s.text for s in ch.sentences)
-                self.assertIn("(x+y) 2", spoken)
-                self.assertIn("(a-b) 2", spoken)
-                self.assertIn("30m 2", spoken)
-                self.assertIn("sin 2 (x)", spoken)
-                self.assertIn("cos 2 (x)", spoken)
-                self.assertIn("tan 2 (x)", spoken)
-                self.assertNotIn("here. 1", spoken)
-                self.assertNotIn("ImageNet 5", spoken)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "exp_fn.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("(x+y)<sup>2</sup>", md)
+            self.assertIn("(a-b)<sup>2</sup>", md)
+            self.assertIn("30m<sup>2</sup>", md)
+            self.assertIn("sin<sup>2</sup>(x)", md)
+            self.assertIn("cos<sup>2</sup>(x)", md)
+            self.assertIn("tan<sup>2</sup>(x)", md)
+            self.assertIn('**ImageNet**<sup class="fn-ref">5</sup>', md)
+            self.assertIn('<sup class="fn-ref">1</sup>\n\nNext paragraph', md)
+            ch = asyncio.run(parser.parse_pdf_page_async(book, 0, llm_config=config.LLMConfig(url="")))
+            spoken = " ".join(s.text for s in ch.sentences)
+            self.assertIn("(x+y) 2", spoken)
+            self.assertIn("(a-b) 2", spoken)
+            self.assertIn("30m 2", spoken)
+            self.assertIn("sin 2 (x)", spoken)
+            self.assertIn("cos 2 (x)", spoken)
+            self.assertIn("tan 2 (x)", spoken)
+            self.assertNotIn("here. 1", spoken)
+            self.assertNotIn("ImageNet 5", spoken)
+            storage.delete_cached_book(book.book_id)
 
     def test_horizontal_ruled_terminal_blocks_not_sliced_as_table(self) -> None:
         """Code/terminal listings framed by horizontal rules (e.g. No Starch Press) must not be sliced into a fake table."""
@@ -2072,14 +2044,13 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "ruled_code.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                # Must NEVER slice the horizontal-ruled terminal listings into a fake multi-column table.
-                self.assertEqual(plan.table_crops, [])
-                self.assertFalse(any(r.kind == "table" for r in plan.regions))
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "ruled_code.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            # Must NEVER slice the horizontal-ruled terminal listings into a fake multi-column table.
+            self.assertEqual(plan.table_crops, [])
+            self.assertFalse(any(r.kind == "table" for r in plan.regions))
+            storage.delete_cached_book(book.book_id)
 
         # Single horizontal-ruled terminal block (2 rules) stays direct-regions as a clean code block.
         doc2 = pymupdf.open()
@@ -2092,15 +2063,14 @@ class TestAuditFixes(unittest.TestCase):
         p2.draw_line((72, 191), (500, 191), color=(0.2, 0.2, 0.2), width=0.6)
         pdf_bytes2 = doc2.tobytes()
         doc2.close()
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book2 = parser.open_pdf_lazy(pdf_bytes2, "ruled_code_single.pdf")
-                plan2 = pdf_layout.prepare_pdf_page_plan(book2, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan2.mode, "direct-regions")
-                self.assertFalse(any(r.kind == "table" for r in plan2.regions))
-                md2 = pdf_layout.assemble_regions_markdown(plan2.regions)
-                self.assertIn('>>> print("Hello Python interpreter!")', md2)
-                storage.delete_cached_book(book2.book_id)
+        with temp_cache_dir():
+            book2 = parser.open_pdf_lazy(pdf_bytes2, "ruled_code_single.pdf")
+            plan2 = pdf_layout.prepare_pdf_page_plan(book2, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan2.mode, "direct-regions")
+            self.assertFalse(any(r.kind == "table" for r in plan2.regions))
+            md2 = pdf_layout.assemble_regions_markdown(plan2.regions)
+            self.assertIn('>>> print("Hello Python interpreter!")', md2)
+            storage.delete_cached_book(book2.book_id)
 
     def test_webdings_menu_arrow_remapped_to_unicode(self) -> None:
         """Webdings/Wingdings menu arrows ('4' -> '▸') remap cleanly to Unicode instead of leaking literal '4'."""
@@ -2128,15 +2098,14 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "fixed_tbl.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                self.assertTrue(any(r.kind == "table" for r in plan.regions))
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("| Runtime | Version | Status |", md)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "fixed_tbl.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            self.assertTrue(any(r.kind == "table" for r in plan.regions))
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("| Runtime | Version | Status |", md)
+            storage.delete_cached_book(book.book_id)
 
     def test_short_bold_subheading_tight_above_prose_stays_heading(self) -> None:
         """A short standalone bold subheading after a paragraph gap must stay ### instead of merging into the next line."""
@@ -2151,13 +2120,12 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "bold_subhead.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("### Checking Whether Python 3 Is Installed\n\nOpen a terminal window", md)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "bold_subhead.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("### Checking Whether Python 3 Is Installed\n\nOpen a terminal window", md)
+            storage.delete_cached_book(book.book_id)
 
     def test_left_margin_dark_note_badge_renders_as_callout(self) -> None:
         """A left-margin dark pill badge (e.g. No Starch Press [NOTE] beside italic text) renders as a callout."""
@@ -2178,17 +2146,16 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "nostarch_note.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("> **Note**\n>\n> *Python 2 was included on older versions of macOS", md)
-                self.assertIn("version that you should not use.*", md)
-                self.assertIn("> **Note**\n>\n> *On newer macOS systems, you will see a percent sign", md)
-                self.assertNotIn("NOTE On newer", md)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "nostarch_note.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("> **Note**\n>\n> *Python 2 was included on older versions of macOS", md)
+            self.assertIn("version that you should not use.*", md)
+            self.assertIn("> **Note**\n>\n> *On newer macOS systems, you will see a percent sign", md)
+            self.assertNotIn("NOTE On newer", md)
+            storage.delete_cached_book(book.book_id)
 
     def test_visible_viewport_pages_prioritized_ahead_of_structured_pages(self) -> None:
         """Current page and next 2 visible pages parse ahead of background TOC/Index priority pages."""
@@ -2233,41 +2200,40 @@ class TestAuditFixes(unittest.TestCase):
         self.assertTrue(bool(prof.conventions_pages))
 
         # Verify assigned Warning and Ignore roles on recurring pill badges are honored during rendering
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                doc_r = pymupdf.open()
-                for i in range(4):
-                    pg = doc_r.new_page(width=595, height=842)
-                    pg.insert_text((110, 120), "Normal body prose paragraph spanning across the page width cleanly.", fontsize=10.5, fontname="helv")
-                    pg.draw_rect(pymupdf.Rect(58, 152, 98, 164), color=(0, 0, 0), fill=(0, 0, 0))
-                    pg.insert_text((110, 162), "Caution text aligned right beside the recurring badge.", fontsize=10.0, fontname="heit")
-                    pg.draw_line((58, 198), (98, 198), color=(0, 0, 0), width=12.0)
-                    pg.insert_text((64, 201), "TIP", fontsize=7.5, fontname="hebo", color=(1, 1, 1))
-                    pg.insert_text((110, 201), "Use virtual environments for every new project.", fontsize=10.0, fontname="helv")
-                pdf_b = doc_r.tobytes()
-                doc_r.close()
-                bk = parser.open_pdf_lazy(pdf_b, "badge_roles.pdf")
-                pr = pdf_profile.load_book_profile(bk.book_id)
-                assert pr is not None and pr.icons
-                # Assign Warning to the solid pill icon
-                for ic in pr.icons:
-                    if ic.source == "recurring":
-                        ic.role = "Warning"
-                pdf_profile.save_book_profile(pr)
-                plan_w = pdf_layout.prepare_pdf_page_plan(bk, 0, "Page 1", "", "Original", use_text_layer=True)
-                md_w = pdf_layout.assemble_regions_markdown(plan_w.regions)
-                self.assertIn("> **Warning**\n>\n> *Caution text", md_w)
-                self.assertIn("> **Tip**\n>\n> Use virtual environments", md_w)
-                # Assign Ignore to the solid pill icon -> must NOT render as Note
-                for ic in pr.icons:
-                    if ic.source == "recurring":
-                        ic.role = "Ignore"
-                pdf_profile.save_book_profile(pr)
-                plan_i = pdf_layout.prepare_pdf_page_plan(bk, 0, "Page 1", "", "Original", use_text_layer=True)
-                md_i = pdf_layout.assemble_regions_markdown(plan_i.regions)
-                self.assertNotIn("> **Note**", md_i)
-                self.assertNotIn("> **Warning**", md_i)
-                storage.delete_cached_book(bk.book_id)
+        with temp_cache_dir():
+            doc_r = pymupdf.open()
+            for i in range(4):
+                pg = doc_r.new_page(width=595, height=842)
+                pg.insert_text((110, 120), "Normal body prose paragraph spanning across the page width cleanly.", fontsize=10.5, fontname="helv")
+                pg.draw_rect(pymupdf.Rect(58, 152, 98, 164), color=(0, 0, 0), fill=(0, 0, 0))
+                pg.insert_text((110, 162), "Caution text aligned right beside the recurring badge.", fontsize=10.0, fontname="heit")
+                pg.draw_line((58, 198), (98, 198), color=(0, 0, 0), width=12.0)
+                pg.insert_text((64, 201), "TIP", fontsize=7.5, fontname="hebo", color=(1, 1, 1))
+                pg.insert_text((110, 201), "Use virtual environments for every new project.", fontsize=10.0, fontname="helv")
+            pdf_b = doc_r.tobytes()
+            doc_r.close()
+            bk = parser.open_pdf_lazy(pdf_b, "badge_roles.pdf")
+            pr = pdf_profile.load_book_profile(bk.book_id)
+            assert pr is not None and pr.icons
+            # Assign Warning to the solid pill icon
+            for ic in pr.icons:
+                if ic.source == "recurring":
+                    ic.role = "Warning"
+            pdf_profile.save_book_profile(pr)
+            plan_w = pdf_layout.prepare_pdf_page_plan(bk, 0, "Page 1", "", "Original", use_text_layer=True)
+            md_w = pdf_layout.assemble_regions_markdown(plan_w.regions)
+            self.assertIn("> **Warning**\n>\n> *Caution text", md_w)
+            self.assertIn("> **Tip**\n>\n> Use virtual environments", md_w)
+            # Assign Ignore to the solid pill icon -> must NOT render as Note
+            for ic in pr.icons:
+                if ic.source == "recurring":
+                    ic.role = "Ignore"
+            pdf_profile.save_book_profile(pr)
+            plan_i = pdf_layout.prepare_pdf_page_plan(bk, 0, "Page 1", "", "Original", use_text_layer=True)
+            md_i = pdf_layout.assemble_regions_markdown(plan_i.regions)
+            self.assertNotIn("> **Note**", md_i)
+            self.assertNotIn("> **Warning**", md_i)
+            storage.delete_cached_book(bk.book_id)
 
         # Verify build_book_profile does not duplicate extract_small_icon_candidates calls on probe pages
         doc_d = pymupdf.open()
@@ -2293,16 +2259,15 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "inline_code_wrap.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                self.assertFalse(any(r.kind == "code" for r in plan.regions))
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("than `length_of_persons_name`.", md)
-                self.assertNotIn("```", md)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "inline_code_wrap.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            self.assertFalse(any(r.kind == "code" for r in plan.regions))
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("than `length_of_persons_name`.", md)
+            self.assertNotIn("```", md)
+            storage.delete_cached_book(book.book_id)
 
     def test_annotated_code_with_vector_arrow_routes_to_vision(self) -> None:
         """Code blocks with vector pointer arrows to side-margin prose annotations (e.g. Manning) route to Vision."""
@@ -2325,12 +2290,11 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "manning_code_arrow.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "vision-page")
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "manning_code_arrow.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "vision-page")
+            storage.delete_cached_book(book.book_id)
 
     def test_protect_markdown_math_preserves_fences_and_trailing_prose(self) -> None:
         """_protect_markdown_math must not inject stray backticks or skip math after fenced code blocks."""
@@ -2431,14 +2395,13 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "deferred_raster.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(len(plan.img_items), 1)
-                self.assertIn("-vec", plan.img_items[0])
-                self.assertFalse(any("-img" in mid for mid in book.media))
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "deferred_raster.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(len(plan.img_items), 1)
+            self.assertIn("-vec", plan.img_items[0])
+            self.assertFalse(any("-img" in mid for mid in book.media))
+            storage.delete_cached_book(book.book_id)
 
     def test_pixel_inspection_gated_by_unaccounted_raster_proximity(self) -> None:
         """Clean digital pages with an extracted figure away from prose skip 72-DPI pixel inspection."""
@@ -2456,14 +2419,13 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "gated_pixels.pdf")
-                with mock.patch("pdf_layout.inspect_prose_page_pixels", wraps=pdf_layout.inspect_prose_page_pixels) as spy:
-                    plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                self.assertEqual(spy.call_count, 0)
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "gated_pixels.pdf")
+            with mock.patch("pdf_layout.inspect_prose_page_pixels", wraps=pdf_layout.inspect_prose_page_pixels) as spy:
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            self.assertEqual(spy.call_count, 0)
+            storage.delete_cached_book(book.book_id)
 
         # Full-page background raster behind prose stays unaccounted and MUST trigger pixel inspection.
         doc2 = pymupdf.open()
@@ -2481,13 +2443,12 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes2 = doc2.tobytes()
         doc2.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book2 = parser.open_pdf_lazy(pdf_bytes2, "bg_raster.pdf")
-                with mock.patch("pdf_layout.inspect_prose_page_pixels", wraps=pdf_layout.inspect_prose_page_pixels) as spy2:
-                    pdf_layout.prepare_pdf_page_plan(book2, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertGreaterEqual(spy2.call_count, 1)
-                storage.delete_cached_book(book2.book_id)
+        with temp_cache_dir():
+            book2 = parser.open_pdf_lazy(pdf_bytes2, "bg_raster.pdf")
+            with mock.patch("pdf_layout.inspect_prose_page_pixels", wraps=pdf_layout.inspect_prose_page_pixels) as spy2:
+                pdf_layout.prepare_pdf_page_plan(book2, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertGreaterEqual(spy2.call_count, 1)
+            storage.delete_cached_book(book2.book_id)
 
     def test_structured_detect_margin_rules_unpacks_batched_drawings(self) -> None:
         """structured_pages._detect_margin_rules must unpack batched multi-line PyMuPDF drawings."""
@@ -2588,33 +2549,32 @@ class TestAuditFixes(unittest.TestCase):
                 ("detached_title", vision_detached_title, True),
             ):
                 with self.subTest(use_tint_image=use_tint, variant=label):
-                    with tempfile.TemporaryDirectory() as tmp:
-                        with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                            book = parser.open_pdf_lazy(pdf_bytes, f"osc_{use_tint}_{label}.pdf")
-                            plan = pdf_layout.prepare_pdf_page_plan(book, 6, "Page 7", "", "Original", use_text_layer=True)
-                            self.assertEqual(plan.mode, "vision-page")
-                            self.assertTrue(any("Chapter 1" in m for m in plan.margin_lines))
-                            self.assertFalse(any("STORAGE DEFINITIONS" in m for m in plan.margin_lines))
-                            assert plan.clip_rect is not None
-                            self.assertLessEqual(plan.clip_rect.y0, 62.0)
-                            self.assertTrue(any("STORAGE DEFINITIONS AND NOTATION" in r[4] for r in plan.vision_rows))
+                    with temp_cache_dir():
+                        book = parser.open_pdf_lazy(pdf_bytes, f"osc_{use_tint}_{label}.pdf")
+                        plan = pdf_layout.prepare_pdf_page_plan(book, 6, "Page 7", "", "Original", use_text_layer=True)
+                        self.assertEqual(plan.mode, "vision-page")
+                        self.assertTrue(any("Chapter 1" in m for m in plan.margin_lines))
+                        self.assertFalse(any("STORAGE DEFINITIONS" in m for m in plan.margin_lines))
+                        assert plan.clip_rect is not None
+                        self.assertLessEqual(plan.clip_rect.y0, 62.0)
+                        self.assertTrue(any("STORAGE DEFINITIONS AND NOTATION" in r[4] for r in plan.vision_rows))
 
-                            with mock.patch.object(
-                                parser,
-                                "llm_parse_page_async",
-                                new=mock.AsyncMock(return_value=vision_md),
-                            ):
-                                ch = asyncio.run(parser.parse_pdf_page_async(book, 6, use_text_layer=True))
-                            plain = BeautifulSoup(ch.rendered_html, "html.parser").get_text(" ", strip=True)
-                            self.assertLess(plain.index("The basic unit"), plain.index("can be changed"))
-                            self.assertIn("<blockquote", ch.rendered_html)
-                            self.assertLess(ch.rendered_html.index("<blockquote"), ch.rendered_html.index(">can<"))
-                            if check_title:
-                                self.assertIn('class="callout-note"', ch.rendered_html)
-                                self.assertIn("STORAGE DEFINITIONS AND NOTATION", plain)
-                                self.assertLess(ch.rendered_html.index('class="callout-note"'), ch.rendered_html.index(">can<"))
-                                self.assertLess(plain.index("STORAGE DEFINITIONS AND NOTATION"), plain.index("The basic unit"))
-                            storage.delete_cached_book(book.book_id)
+                        with mock.patch.object(
+                            parser,
+                            "llm_parse_page_async",
+                            new=mock.AsyncMock(return_value=vision_md),
+                        ):
+                            ch = asyncio.run(parser.parse_pdf_page_async(book, 6, use_text_layer=True))
+                        plain = BeautifulSoup(ch.rendered_html, "html.parser").get_text(" ", strip=True)
+                        self.assertLess(plain.index("The basic unit"), plain.index("can be changed"))
+                        self.assertIn("<blockquote", ch.rendered_html)
+                        self.assertLess(ch.rendered_html.index("<blockquote"), ch.rendered_html.index(">can<"))
+                        if check_title:
+                            self.assertIn('class="callout-note"', ch.rendered_html)
+                            self.assertIn("STORAGE DEFINITIONS AND NOTATION", plain)
+                            self.assertLess(ch.rendered_html.index('class="callout-note"'), ch.rendered_html.index(">can<"))
+                            self.assertLess(plain.index("STORAGE DEFINITIONS AND NOTATION"), plain.index("The basic unit"))
+                        storage.delete_cached_book(book.book_id)
 
     def test_reconcile_vision_callout_order_mid_bottom_twocol_and_heading_safety(self) -> None:
         """PDF-grounded reordering handles mid/bottom moves, ignores cross-column quotes, and preserves unmatched headings."""
@@ -2676,22 +2636,21 @@ class TestAuditFixes(unittest.TestCase):
     def test_schedule_reading_position_coalesces_and_flushes(self) -> None:
         """schedule_reading_position coalesces rapid updates and writes the latest position on flush."""
         bid = "e" * 64
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp) / "books"):
-                book = Book(
-                    book_id=bid,
-                    title="Scroll Pos",
-                    source_format="pdf",
-                    chapters=[Chapter(chapter_id=i, title=f"Page {i + 1}", is_parsed=False) for i in range(10)],
-                )
-                storage.save_cached_book(book)
-                storage.schedule_reading_position(bid, 1, 0, delay=10.0)
-                storage.schedule_reading_position(bid, 5, 3, delay=10.0)
-                storage.schedule_reading_position(bid, 7, 2, delay=10.0)
-                self.assertEqual(storage.load_reading_position(bid), (0, 0))
-                storage.flush_pending_saves()
-                self.assertEqual(storage.load_reading_position(bid), (7, 2))
-                storage.delete_cached_book(bid)
+        with temp_cache_dir("books"):
+            book = Book(
+                book_id=bid,
+                title="Scroll Pos",
+                source_format="pdf",
+                chapters=[Chapter(chapter_id=i, title=f"Page {i + 1}", is_parsed=False) for i in range(10)],
+            )
+            storage.save_cached_book(book)
+            storage.schedule_reading_position(bid, 1, 0, delay=10.0)
+            storage.schedule_reading_position(bid, 5, 3, delay=10.0)
+            storage.schedule_reading_position(bid, 7, 2, delay=10.0)
+            self.assertEqual(storage.load_reading_position(bid), (0, 0))
+            storage.flush_pending_saves()
+            self.assertEqual(storage.load_reading_position(bid), (7, 2))
+            storage.delete_cached_book(bid)
 
     def test_render_chapter_html_caches_and_invalidates_on_change(self) -> None:
         """render_chapter_html caches output and refreshes when rendered_html or parse_source changes."""
@@ -2761,27 +2720,26 @@ class TestAuditFixes(unittest.TestCase):
         """Regression tests for locking/deletion consistency, unlabelled margin badge, position overwrite, and settings write race."""
         # 1 & 5. Stale save_cached_chapter with old generation must NOT recreate a deleted book directory
         bid = "f" * 64
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp) / "books"):
-                book = Book(
-                    book_id=bid,
-                    title="Delete Race",
-                    source_format="pdf",
-                    chapters=[Chapter(chapter_id=0, title="Page 1", is_parsed=True, rendered_html="<p>Hi</p>")],
-                )
-                storage.save_cached_book(book)
-                old_gen = storage.get_book_generation(bid)
-                # 3. Direct save_reading_position clears any older queued position so flush_pending_saves cannot overwrite it
-                storage.schedule_reading_position(bid, 0, 1, delay=10.0)
-                storage.save_reading_position(bid, 0, 9)
-                storage.flush_pending_saves()
-                self.assertEqual(storage.load_reading_position(bid), (0, 9))
+        with temp_cache_dir("books"):
+            book = Book(
+                book_id=bid,
+                title="Delete Race",
+                source_format="pdf",
+                chapters=[Chapter(chapter_id=0, title="Page 1", is_parsed=True, rendered_html="<p>Hi</p>")],
+            )
+            storage.save_cached_book(book)
+            old_gen = storage.get_book_generation(bid)
+            # 3. Direct save_reading_position clears any older queued position so flush_pending_saves cannot overwrite it
+            storage.schedule_reading_position(bid, 0, 1, delay=10.0)
+            storage.save_reading_position(bid, 0, 9)
+            storage.flush_pending_saves()
+            self.assertEqual(storage.load_reading_position(bid), (0, 9))
 
-                storage.delete_cached_book(bid)
-                self.assertFalse(storage.book_cache_dir(bid).exists())
-                res = storage.save_cached_chapter(book, 0, expected_generation=old_gen)
-                self.assertIsNone(res)
-                self.assertFalse(storage.book_cache_dir(bid).exists())
+            storage.delete_cached_book(bid)
+            self.assertFalse(storage.book_cache_dir(bid).exists())
+            res = storage.save_cached_chapter(book, 0, expected_generation=old_gen)
+            self.assertIsNone(res)
+            self.assertFalse(storage.book_cache_dir(bid).exists())
 
         # 4. Out-of-order _write_settings_snapshot must NOT overwrite a newer already-written settings sequence
         with tempfile.TemporaryDirectory() as tmp:
@@ -2800,40 +2758,38 @@ class TestAuditFixes(unittest.TestCase):
         p.insert_text((110, 162), "Isolated note aligned beside an unlabelled margin badge.", fontsize=10.0, fontname="heit")
         pdf_bytes = doc.tobytes()
         doc.close()
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                bk = parser.open_pdf_lazy(pdf_bytes, "unlabelled_badge.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(bk, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                md = pdf_layout.assemble_regions_markdown(plan.regions)
-                self.assertIn("> **Note**", md)
-                storage.delete_cached_book(bk.book_id)
+        with temp_cache_dir():
+            bk = parser.open_pdf_lazy(pdf_bytes, "unlabelled_badge.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(bk, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertIn("> **Note**", md)
+            storage.delete_cached_book(bk.book_id)
 
     def test_flush_pending_saves_scoped_to_single_book(self) -> None:
         """flush_pending_saves(book_id=...) flushes only the target book without touching other queued books."""
         bid_a = "1" * 64
         bid_b = "2" * 64
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp) / "books"):
-                for bid in (bid_a, bid_b):
-                    storage.save_cached_book(
-                        Book(
-                            book_id=bid,
-                            title=f"Book {bid[0]}",
-                            source_format="pdf",
-                            chapters=[Chapter(chapter_id=0, title="Page 1", is_parsed=False)],
-                        )
+        with temp_cache_dir("books"):
+            for bid in (bid_a, bid_b):
+                storage.save_cached_book(
+                    Book(
+                        book_id=bid,
+                        title=f"Book {bid[0]}",
+                        source_format="pdf",
+                        chapters=[Chapter(chapter_id=0, title="Page 1", is_parsed=False)],
                     )
-                storage.schedule_reading_position(bid_a, 0, 4, delay=60.0)
-                storage.schedule_reading_position(bid_b, 0, 7, delay=60.0)
-                storage.flush_pending_saves(book_id=bid_a)
-                self.assertEqual(storage.load_reading_position(bid_a), (0, 4))
-                # Book B remains queued and unwritten on disk until flushed
-                self.assertEqual(storage.load_reading_position(bid_b), (0, 0))
-                storage.flush_pending_saves()
-                self.assertEqual(storage.load_reading_position(bid_b), (0, 7))
-                storage.delete_cached_book(bid_a)
-                storage.delete_cached_book(bid_b)
+                )
+            storage.schedule_reading_position(bid_a, 0, 4, delay=60.0)
+            storage.schedule_reading_position(bid_b, 0, 7, delay=60.0)
+            storage.flush_pending_saves(book_id=bid_a)
+            self.assertEqual(storage.load_reading_position(bid_a), (0, 4))
+            # Book B remains queued and unwritten on disk until flushed
+            self.assertEqual(storage.load_reading_position(bid_b), (0, 0))
+            storage.flush_pending_saves()
+            self.assertEqual(storage.load_reading_position(bid_b), (0, 7))
+            storage.delete_cached_book(bid_a)
+            storage.delete_cached_book(bid_b)
 
     def test_vector_diagram_inside_shaded_callout_is_extracted(self) -> None:
         """A vector diagram with boxes/arrows sitting inside a shaded callout box is extracted (both Tier 2 and Tier 3)."""
@@ -2859,24 +2815,23 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "osc_mem_diagram.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "vision-page")
-                # Tier 2 extracts the vector diagram cleanly without being swallowed by the callout card background
-                self.assertGreaterEqual(len(plan.img_items), 1)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "osc_mem_diagram.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "vision-page")
+            # Tier 2 extracts the vector diagram cleanly without being swallowed by the callout card background
+            self.assertGreaterEqual(len(plan.img_items), 1)
 
-                # Tier 3 crop_vlm_figure_boxes keeps a rich vector diagram box even when text is inside
-                md_vlm, items_vlm = pdf_layout.crop_vlm_figure_boxes(
-                    book,
-                    0,
-                    "Some intro\n\n[[FIGURE_BOX: 210, 150, 460, 880]]\n\nThe GNU size command...",
-                    pymupdf.Rect(0, 0, 504, 666),
-                )
-                self.assertIn("[[FIGURE_1]]", md_vlm)
-                self.assertEqual(len(items_vlm), 1)
-                storage.delete_cached_book(book.book_id)
+            # Tier 3 crop_vlm_figure_boxes keeps a rich vector diagram box even when text is inside
+            md_vlm, items_vlm = pdf_layout.crop_vlm_figure_boxes(
+                book,
+                0,
+                "Some intro\n\n[[FIGURE_BOX: 210, 150, 460, 880]]\n\nThe GNU size command...",
+                pymupdf.Rect(0, 0, 504, 666),
+            )
+            self.assertIn("[[FIGURE_1]]", md_vlm)
+            self.assertEqual(len(items_vlm), 1)
+            storage.delete_cached_book(book.book_id)
 
         # Standalone '>' left behind when [[FIGURE_1]] splits a blockquote must NOT render as literal '&gt;'
         ch_bq_fig = parser._build_chapter_from_markdown(
@@ -2914,15 +2869,14 @@ class TestAuditFixes(unittest.TestCase):
         pdf_bytes = doc.tobytes()
         doc.close()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
-                book = parser.open_pdf_lazy(pdf_bytes, "osc_fig421.pdf")
-                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
-                self.assertEqual(plan.mode, "direct-regions")
-                self.assertGreaterEqual(len(plan.img_items), 1)
-                self.assertFalse(any(r.kind == "table" for r in plan.regions))
-                self.assertTrue(any(r.kind == "figure" for r in plan.regions))
-                storage.delete_cached_book(book.book_id)
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "osc_fig421.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            self.assertGreaterEqual(len(plan.img_items), 1)
+            self.assertFalse(any(r.kind == "table" for r in plan.regions))
+            self.assertTrue(any(r.kind == "figure" for r in plan.regions))
+            storage.delete_cached_book(book.book_id)
 
 
 if __name__ == "__main__":
