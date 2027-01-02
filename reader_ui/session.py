@@ -32,7 +32,7 @@ from routes import (
     set_session_book,
     tts_engine,
 )
-from storage import flush_pending_saves, has_pdf_source, load_cached_book, save_reading_position
+from storage import flush_pending_saves, has_pdf_source, load_cached_book, save_reading_position, schedule_reading_position
 from tts import SynthesizedSentence
 
 logger = logging.getLogger(__name__)
@@ -455,9 +455,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             pos_key = (self.state.book.book_id, idx)
             if pos_key != self.last_saved_pos:
                 self.last_saved_pos = pos_key
-                asyncio.create_task(
-                    asyncio.to_thread(save_reading_position, self.state.book.book_id, idx, self.state.sentence_idx)
-                )
+                schedule_reading_position(self.state.book.book_id, idx, self.state.sentence_idx)
                 self._maybe_schedule_hc_sync(delay=10.0)
 
     def _sync_canvas_format(self) -> None:

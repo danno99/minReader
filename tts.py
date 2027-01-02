@@ -129,9 +129,11 @@ class TTSEngine:
         self,
         voices_dir: Path = CUSTOM_VOICES_DIR,
         max_cache_items: int = 128,
+        max_voice_states: int = 8,
     ) -> None:
         self.voices_dir = voices_dir
         self.max_cache_items = max_cache_items
+        self.max_voice_states = max_voice_states
         self._model: TTSModel | None = None
         self._load_lock = threading.Lock()
         self._synth_lock = threading.Lock()
@@ -139,7 +141,7 @@ class TTSEngine:
         self._cache: OrderedDict[str, SynthesizedSentence] = OrderedDict()
         self._in_flight: set[str] = set()
         self._prefetch_epoch = 0
-        self._voice_states: dict[str, Any] = {}
+        self._voice_states: OrderedDict[str, Any] = OrderedDict()
         self._custom_voice_paths: dict[str, Path] = {}
         self._hf_token: str = DEFAULT_HF_TOKEN.strip()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pocket-tts")
@@ -237,6 +239,9 @@ class TTSEngine:
         if cache_key not in self._voice_states:
             logger.info("Loading Pocket TTS voice state: %s", prompt_arg)
             self._voice_states[cache_key] = model.get_state_for_audio_prompt(prompt_arg)
+        self._voice_states.move_to_end(cache_key)
+        while len(self._voice_states) > self.max_voice_states:
+            self._voice_states.popitem(last=False)
         return self._voice_states[cache_key]
 
     def get_cached(self, cache_key: str) -> SynthesizedSentence | None:

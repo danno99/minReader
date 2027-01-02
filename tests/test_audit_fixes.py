@@ -2672,6 +2672,69 @@ class TestAuditFixes(unittest.TestCase):
         self.assertLess(res_hdr.index("> Top note"), res_hdr.index("## Unmatched Section Title"))
         self.assertLess(res_hdr.index("## Unmatched Section Title"), res_hdr.index("Body text directly below"))
 
+    def test_schedule_reading_position_coalesces_and_flushes(self) -> None:
+        """schedule_reading_position coalesces rapid updates and writes the latest position on flush."""
+        bid = "e" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp) / "books"):
+                book = Book(
+                    book_id=bid,
+                    title="Scroll Pos",
+                    source_format="pdf",
+                    chapters=[Chapter(chapter_id=i, title=f"Page {i + 1}", is_parsed=False) for i in range(10)],
+                )
+                storage.save_cached_book(book)
+                storage.schedule_reading_position(bid, 1, 0, delay=10.0)
+                storage.schedule_reading_position(bid, 5, 3, delay=10.0)
+                storage.schedule_reading_position(bid, 7, 2, delay=10.0)
+                self.assertEqual(storage.load_reading_position(bid), (0, 0))
+                storage.flush_pending_saves()
+                self.assertEqual(storage.load_reading_position(bid), (7, 2))
+                storage.delete_cached_book(bid)
+
+    def test_render_chapter_html_caches_and_invalidates_on_change(self) -> None:
+        """render_chapter_html caches output and refreshes when rendered_html or parse_source changes."""
+        import routes
+
+        ch = Chapter(
+            chapter_id=0,
+            title="Page 1",
+            is_parsed=True,
+            rendered_html='<h1 class="reader-chapter-title">Page 1</h1><p>First</p>',
+            parse_source="text",
+        )
+        out1 = routes.render_chapter_html(ch)
+        out2 = routes.render_chapter_html(ch)
+        self.assertIs(out1, out2)
+        self.assertIn("Direct Text", out1)
+        ch.parse_source = "vision:qwen"
+        out3 = routes.render_chapter_html(ch)
+        self.assertIn("Vision · qwen", out3)
+        ch.rendered_html = '<h1 class="reader-chapter-title">Page 1</h1><p>Updated</p>'
+        out4 = routes.render_chapter_html(ch)
+        self.assertIn("Updated", out4)
+
+    def test_tts_voice_states_bounded_lru(self) -> None:
+        """TTSEngine._voice_states evicts least-recently-used voice states beyond max_voice_states."""
+        import tts as reader_tts
+
+        engine = reader_tts.TTSEngine(max_voice_states=2)
+
+        class _FakeModel:
+            def get_state_for_audio_prompt(self, name: str):
+                return f"state:{name}"
+
+        model = _FakeModel()
+        v1, v2, v3 = reader_tts.BUILTIN_VOICES[:3]
+        engine._get_voice_state(model, v1)
+        engine._get_voice_state(model, v2)
+        engine._get_voice_state(model, v1)  # touch v1 so v2 is oldest
+        engine._get_voice_state(model, v3)
+        self.assertEqual(len(engine._voice_states), 2)
+        self.assertIn(v1, engine._voice_states)
+        self.assertIn(v3, engine._voice_states)
+        self.assertNotIn(v2, engine._voice_states)
+
 
 if __name__ == "__main__":
     unittest.main()

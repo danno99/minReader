@@ -75,27 +75,53 @@ def format_parse_source_badge(parse_source: str) -> str:
     return f'<span class="{cls}" title="{html.escape(tip)}">{html.escape(label)}</span>'
 
 
+_chapter_html_cache: OrderedDict[tuple[int, bool, str, str, str, int], tuple[str, str]] = OrderedDict()
+_CHAPTER_HTML_CACHE_MAX = 128
+
+
 def render_chapter_html(chapter: Chapter) -> str:
     """Render a chapter's pre-built HTML (or waiting placeholder for unparsed PDF pages)."""
+    cache_key = (
+        chapter.chapter_id,
+        chapter.is_parsed,
+        chapter.parse_source,
+        chapter.title,
+        chapter.group_title,
+        id(chapter.rendered_html),
+    )
+    cached = _chapter_html_cache.get(cache_key)
+    if cached is not None and cached[0] is chapter.rendered_html:
+        _chapter_html_cache.move_to_end(cache_key)
+        return cached[1]
     label = chapter_divider_label(chapter)
     if not chapter.is_parsed:
-        return (
+        out = (
             f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>\n'
             f'<p class="reader-placeholder">'
             f"<span>Waiting to parse {html.escape(chapter.title)}...</span>"
             f"</p>"
         )
-    rendered = chapter.rendered_html or f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>'
-    badge = format_parse_source_badge(chapter.parse_source)
-    if badge:
-        marker = '<h1 class="reader-chapter-title">'
-        start = rendered.find(marker)
-        if start != -1:
-            end = rendered.find("</h1>", start + len(marker))
-            if end != -1:
-                return f"{rendered[:end]} {badge}{rendered[end:]}"
-        return f'<div class="parse-source-row">{badge}</div>\n{rendered}'
-    return rendered
+    else:
+        rendered = chapter.rendered_html or f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>'
+        badge = format_parse_source_badge(chapter.parse_source)
+        if badge:
+            marker = '<h1 class="reader-chapter-title">'
+            start = rendered.find(marker)
+            if start != -1:
+                end = rendered.find("</h1>", start + len(marker))
+                if end != -1:
+                    out = f"{rendered[:end]} {badge}{rendered[end:]}"
+                else:
+                    out = f'<div class="parse-source-row">{badge}</div>\n{rendered}'
+            else:
+                out = f'<div class="parse-source-row">{badge}</div>\n{rendered}'
+        else:
+            out = rendered
+    _chapter_html_cache[cache_key] = (chapter.rendered_html, out)
+    _chapter_html_cache.move_to_end(cache_key)
+    while len(_chapter_html_cache) > _CHAPTER_HTML_CACHE_MAX:
+        _chapter_html_cache.popitem(last=False)
+    return out
 
 
 def register_media_items(items: dict[str, MediaItem] | list[tuple[str, MediaItem]]) -> None:
@@ -132,8 +158,8 @@ logger = logging.getLogger(__name__)
 async def _on_app_shutdown() -> None:
     """Flush pending cache writes and close shared HTTP/PDF/TTS resources cleanly."""
     logger.info("Shutting down minReader — flushing pending caches")
-    flush_pending_saves()
-    close_cached_pdf_doc()
+    await asyncio.to_thread(flush_pending_saves)
+    await asyncio.to_thread(close_cached_pdf_doc)
     await close_http_client_async()
     await close_hc_client_async()
     tts_engine.shutdown()

@@ -321,7 +321,17 @@ class LibraryMixin:
         self._cancel_hc_sync_debounce()
         register_media_items(book.media)
         self.state.book = book
-        self.state.hardcover_book = load_hardcover_link(book.book_id)
+        def _load_book_state() -> tuple[object, tuple[int, int], dict, bool]:
+            hc = load_hardcover_link(book.book_id)
+            pos = load_reading_position(book.book_id)
+            ann = load_annotations(book.book_id)
+            pdf_ok = book.source_format == "pdf" and has_pdf_source(book)
+            return hc, pos, ann, pdf_ok
+
+        hc_link, (pos_ch, pos_sent), loaded_ann, pdf_has_src = await asyncio.to_thread(_load_book_state)
+        if expected_gen != self.book_generation:
+            return
+        self.state.hardcover_book = hc_link  # type: ignore[assignment]
         resume_sent = 0
         if (
             self.state.hardcover_token.strip()
@@ -335,7 +345,7 @@ class LibraryMixin:
                 len(book.chapters),
             )
         else:
-            resume_ch, resume_sent = load_reading_position(book.book_id)
+            resume_ch, resume_sent = pos_ch, pos_sent
         resume_ch = min(resume_ch, max(0, len(book.chapters) - 1))
         self.state.chapter_idx = resume_ch
         self.opened_chapter_idx = resume_ch
@@ -348,7 +358,7 @@ class LibraryMixin:
             len(book.chapters),
             from_cache,
         )
-        self.book_annotations = load_annotations(book.book_id)
+        self.book_annotations = loaded_ann
         self._annotations_base_book_id = book.book_id
         self._annotations_base_snap = {
             "bookmarks": [dict(b) for b in self.book_annotations["bookmarks"]],
@@ -378,7 +388,7 @@ class LibraryMixin:
         if prev_boot is not None and not prev_boot.done():
             prev_boot.cancel()
         self._bootstrap_task = None
-        if book.source_format == "pdf" and has_pdf_source(book):
+        if pdf_has_src:
             self._bootstrap_task = asyncio.create_task(self._bootstrap_structured_pages_bg(book))
 
         tts_engine.warmup_in_background(self.state.voice)
