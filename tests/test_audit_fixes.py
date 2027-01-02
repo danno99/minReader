@@ -2889,6 +2889,41 @@ class TestAuditFixes(unittest.TestCase):
         self.assertNotIn("<p>></p>", ch_bq_fig.rendered_html)
         self.assertIn("<figure", ch_bq_fig.rendered_html)
 
+    def test_figure_captioned_box_diagram_not_classified_as_table(self) -> None:
+        """A grid/struct diagram captioned 'Figure 4.21 ...' must extract as a figure, never as a table."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        # Outer divider + 3 side-by-side stacked struct columns (resembles OSC Figure 4.21)
+        p.draw_line((60, 70), (60, 234), color=(0.2, 0.2, 0.2), width=0.8)
+        p.draw_line((310, 70), (310, 234), color=(0.2, 0.2, 0.2), width=0.8)
+        p.draw_line((440, 70), (440, 234), color=(0.2, 0.2, 0.2), width=0.8)
+        for cx, label, items in (
+            (72, "ETHREAD", ["thread start address", "pointer to parent", "other fields"]),
+            (192, "KTHREAD", ["scheduling info", "kernel stack", "other fields"]),
+            (325, "TEB", ["thread identifier", "user stack", "thread-local storage"]),
+        ):
+            p.insert_text((cx + 12, 108), label, fontsize=8.5, fontname="hebo")
+            for ri, txt in enumerate(items):
+                y0 = 118 + ri * 34
+                p.draw_rect(pymupdf.Rect(cx, y0, cx + 100, y0 + 34), color=(0.15, 0.15, 0.15), fill=(0.85, 0.85, 0.85), width=0.8)
+                p.insert_text((cx + 6, y0 + 20), txt, fontsize=7.5, fontname="helv")
+        p.draw_line((172, 175), (192, 145), color=(0.1, 0.1, 0.1), width=1.0)
+        p.draw_line((292, 175), (325, 145), color=(0.1, 0.1, 0.1), width=1.0)
+        p.insert_text((130, 256), "Figure 4.21  Data structures of a Windows thread.", fontsize=8.5, fontname="hebo")
+        p.insert_text((60, 290), "The KTHREAD includes scheduling and synchronization information for the thread.", fontsize=9.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "osc_fig421.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                self.assertGreaterEqual(len(plan.img_items), 1)
+                self.assertFalse(any(r.kind == "table" for r in plan.regions))
+                self.assertTrue(any(r.kind == "figure" for r in plan.regions))
+                storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

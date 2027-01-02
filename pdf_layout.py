@@ -1375,6 +1375,35 @@ def _extract_figures_and_icons(
                 for t, rows_ok in found_tables:
                     tr = pymupdf.Rect(t.bbox) & page.rect  # type: ignore[attr-defined]
                     if not tr.is_empty and tr.width >= pw * 0.25 and tr.height >= 24.0:
+                        # Reject diagrams explicitly captioned as "Figure ..." that contain arrows/curves or sparse grids
+                        # (while preserving dense, arrow-free data tables captioned as "Figure X.Y").
+                        has_fig_caption = any(
+                            (tr.y1 - 8.0 <= fy0 <= tr.y1 + 56.0 or tr.y0 - 44.0 <= fy1 <= tr.y0 + 8.0)
+                            and fx1 >= tr.x0 - 30.0
+                            and fx0 <= tr.x1 + 30.0
+                            for _ri, fx0, fy0, fx1, fy1 in fig_captions
+                        )
+                        if has_fig_caption:
+                            has_diagram_stroke = any(
+                                it[0] == "c"
+                                or (
+                                    it[0] == "l"
+                                    and abs(it[1].x - it[2].x) > 3.0
+                                    and abs(it[1].y - it[2].y) > 3.0
+                                )
+                                for d in body_drawings
+                                if (dr := d.get("rect")) is not None
+                                and tr.x0 - 6.0 <= dr.x0
+                                and dr.x1 <= tr.x1 + 6.0
+                                and tr.y0 - 6.0 <= dr.y0
+                                and dr.y1 <= tr.y1 + 6.0
+                                for it in (d.get("items") or ())
+                            )
+                            total_cells = sum(len(r) for r in rows_ok)
+                            filled_cells = sum(1 for r in rows_ok for c in r if c and c.strip())
+                            is_sparse_grid = total_cells > 0 and (filled_cells / total_cells) < 0.55
+                            if has_diagram_stroke or is_sparse_grid:
+                                continue
                         # Snap table rect to enclose its dark header fill bar & full-width row rules.
                         tx0, ty0, tx1, ty1 = tr.x0, tr.y0, tr.x1, tr.y1
                         for d in body_drawings:
