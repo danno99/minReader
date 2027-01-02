@@ -2694,9 +2694,11 @@ class TestAuditFixes(unittest.TestCase):
         self.assertAlmostEqual(timings[1].end_sec, 0.95)
         self.assertAlmostEqual(timings[2].end_sec, 1.40)
 
-    def test_neutts_custom_voice_requires_transcript_or_mtv(self) -> None:
-        """TTSEngine._scan_custom_voices registers .wav with matching .txt sidecar and .mtv files."""
+    def test_neutts_custom_voice_lists_audio_and_auto_transcribes(self) -> None:
+        """TTSEngine lists .wav clips without .txt and auto-transcribes missing transcripts on first use."""
         import tempfile
+        from unittest.mock import patch
+
         import tts as reader_tts
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2709,7 +2711,20 @@ class TestAuditFixes(unittest.TestCase):
             voices = engine.get_voices()
             self.assertIn("narrator", voices)
             self.assertIn("saved", voices)
-            self.assertNotIn("orphan", voices)
+            self.assertIn("orphan", voices)
+
+            added: list[tuple[str, str, str]] = []
+
+            class _FakeModel:
+                def add_voice(self, name: str, audio: str, transcript: str) -> None:
+                    added.append((name, audio, transcript))
+
+            with patch.object(reader_tts, "_transcribe_voice_clip", return_value="Hello from orphan.") as mock_tr:
+                resolved = engine._resolve_speaker(_FakeModel(), "orphan")
+            self.assertEqual(resolved, "orphan")
+            mock_tr.assert_called_once()
+            self.assertEqual(added[0][0], "orphan")
+            self.assertEqual(added[0][2], "Hello from orphan.")
 
     def test_enqueue_page_upgrades_priority_on_requeue(self) -> None:
         """Re-enqueueing a pending page after its priority improves pushes an updated heap entry."""

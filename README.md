@@ -137,7 +137,7 @@ The 20 built-in NeuTTS Mini voices across 9 languages (`arthur`, `nora`, `jonas`
 
 To clone a custom voice:
 
-1. Drop a clean 5–8 second `.wav`, `.mp3`, `.flac`, or `.ogg` recording into `~/.cache/minreader/voices/` **along with a matching `.txt` file containing the exact transcript** (e.g. `narrator.wav` + `narrator.txt`), or drop a saved `.mtv` voice file.
+1. Drop a clean 5–8 second `.wav`, `.mp3`, `.flac`, or `.ogg` recording into `~/.cache/minreader/voices/` (or a saved `.mtv` voice file). If no matching `<name>.txt` transcript exists, minReader automatically generates and saves one on first use with `faster-whisper`.
 2. Refresh the browser and select the voice name from the dropdown.
 
 ---

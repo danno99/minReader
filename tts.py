@@ -150,6 +150,25 @@ def _map_written_words_to_timings(
     return timings
 
 
+def _transcribe_voice_clip(audio_path: Path) -> str:
+    """Auto-transcribe a voice-cloning reference clip with faster-whisper and save a .txt sidecar."""
+    from faster_whisper import WhisperModel
+
+    logger.info("Transcribing custom voice clip with faster-whisper: %s", audio_path.name)
+    whisper = WhisperModel("base", device="cpu", compute_type="int8")
+    try:
+        segments, _info = whisper.transcribe(str(audio_path), beam_size=1)
+        transcript = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+    finally:
+        del whisper
+    if not transcript:
+        raise RuntimeError(f"Could not transcribe speech from voice clip: {audio_path.name}")
+    txt_path = audio_path.with_suffix(".txt")
+    txt_path.write_text(transcript + "\n", encoding="utf-8")
+    logger.info("Saved transcript for %s -> %s", audio_path.name, txt_path.name)
+    return transcript
+
+
 class TTSEngine:
     """Thread-safe NeuTTS Mini engine with native word timestamps, voice cloning, prefetching, and LRU cache."""
 
@@ -217,21 +236,17 @@ class TTSEngine:
         self._executor.submit(_run)
 
     def _scan_custom_voices(self) -> list[str]:
-        """Scan CUSTOM_VOICES_DIR for cloneable voices (.wav/.mp3/.flac/.ogg with matching .txt transcript, or .mtv)."""
+        """Scan CUSTOM_VOICES_DIR for cloneable audio clips (.wav/.mp3/.flac/.ogg) and .mtv voice files."""
         found: dict[str, tuple[Path, str]] = {}
         if self.voices_dir.exists():
             for p in sorted(self.voices_dir.iterdir()):
                 if not p.is_file():
                     continue
                 ext = p.suffix.lower()
-                txt_path = p.with_suffix(".txt")
-                if ext == ".mtv":
+                if ext == ".mtv" or ext in _CUSTOM_AUDIO_EXTS:
+                    txt_path = p.with_suffix(".txt")
                     transcript = txt_path.read_text(encoding="utf-8").strip() if txt_path.is_file() else ""
                     found[p.stem] = (p, transcript)
-                elif ext in _CUSTOM_AUDIO_EXTS and txt_path.is_file():
-                    transcript = txt_path.read_text(encoding="utf-8").strip()
-                    if transcript:
-                        found[p.stem] = (p, transcript)
         self._custom_voices = found
         return list(found.keys())
 
@@ -255,6 +270,9 @@ class TTSEngine:
             return DEFAULT_VOICE
         if name not in self._registered_voices:
             audio_path, transcript = entry
+            if not transcript and audio_path.suffix.lower() != ".mtv":
+                transcript = _transcribe_voice_clip(audio_path)
+                self._custom_voices[name] = (audio_path, transcript)
             logger.info("Registering NeuTTS Mini custom voice: %s (%s)", name, audio_path.name)
             model.add_voice(name, str(audio_path), transcript)
             self._registered_voices.add(name)
