@@ -251,7 +251,7 @@ async def llm_parse_page_async(
         "- Merge wrapped prose lines and de-hyphenate split words into smooth sentences.\n"
         "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections, `####` for minor bold/italic subheadings like `On Windows`) for every heading—never leave headings as plain or italic paragraphs.\n"
         "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), bullet/numbered lists, and tables.\n"
-        "- Wrap ANY visually distinct shaded, tinted, colored-background, or bordered sidebar/callout/exercise box (such as NOTE, TIP, WARNING, TRY IT YOURSELF, or titled topic boxes) in a single Markdown `>` blockquote—prefix its heading, every paragraph/list item, and every blank line inside the box with `>`. Never render a shaded/colored box as plain unquoted text.\n"
+        "- Wrap ANY visually distinct shaded, tinted, colored-background, or bordered sidebar/callout/exercise box (such as NOTE, TIP, WARNING, TRY IT YOURSELF, or titled topic boxes) in a single Markdown `>` blockquote—prefix its heading, every paragraph/list item, and every blank line inside the box with `>`. Never render a shaded/colored box as plain unquoted text. Keep every sidebar/callout box in its exact top-to-bottom visual position on the page—never move a top-of-page box to the bottom even if the prose below it continues mid-sentence from the previous page.\n"
         "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks with an accurate language tag (e.g. ```yaml, ```bash, ```python, ```json, ```dockerfile, ```javascript).\n"
         "- Use LaTeX math ($...$ inline, $$...$$ display) for mathematical equations and formulas.\n"
         "- Omit running page headers, footers (such as `68 | Chapter 5: Runners`, `Chapter 5 | 69`, section titles, or roman/arabic page numbers in the top/bottom margin), and standalone page numbers.\n"
@@ -300,7 +300,8 @@ async def llm_parse_page_async(
     if has_callout:
         user_text += (
             " Note: This page contains a shaded/colored sidebar or callout box—"
-            "wrap its title heading and every paragraph inside it in a single Markdown `>` blockquote."
+            "keep it in its exact top-to-bottom visual position on the page (do NOT move it to the bottom), "
+            "and wrap its title heading (e.g. `> **Title**`) and every paragraph inside it in a single Markdown `>` blockquote."
         )
 
     return await post_vision_completion_async(

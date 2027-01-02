@@ -437,8 +437,14 @@ def is_running_margin_row(
         if learned_band.bottom_cutoff_frac < 1.0 and y_mid >= learned_band.bottom_cutoff_frac * ph:
             if (below_bot_rule or (bot_rule_y is None and band_separated)) and max_sz <= body_sz * 1.25 and not (len(plain) >= 55 and plain.rstrip().endswith(".")):
                 return True
-    in_top = above_top_rule or (top_rule_y is None and y_mid < ph * (0.145 if is_first else 0.105))
-    in_bot = below_bot_rule or (bot_rule_y is None and y_mid > ph * (0.82 if is_last else 0.88))
+    has_learned_top = learned_band is not None and learned_band.top_cutoff_frac > 0.0
+    has_learned_bot = learned_band is not None and learned_band.bottom_cutoff_frac < 1.0
+    in_top = above_top_rule or (
+        top_rule_y is None and (y_mid < ph * 0.145 if is_first else (not has_learned_top and y_mid < ph * 0.105))
+    )
+    in_bot = below_bot_rule or (
+        bot_rule_y is None and (y_mid > ph * 0.82 if is_last else (not has_learned_bot and y_mid > ph * 0.88))
+    )
     if not (in_top or in_bot):
         return False
     if PAGE_NUM_ONLY_RE.match(plain) or PIPE_RUNNING_MARGIN_RE.match(plain):

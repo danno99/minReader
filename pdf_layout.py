@@ -223,6 +223,7 @@ class PagePlan:
     admonition_hints: list[str] = field(default_factory=list)
     admonition_specs: list[tuple[str, str, str]] = field(default_factory=list)
     margin_lines: list[str] = field(default_factory=list)
+    vision_rows: list[tuple[float, float, float, float, str]] = field(default_factory=list)
     clip_rect: pymupdf.Rect | None = None
     page_jpg: bytes | None = None
     has_callout: bool = False
@@ -1543,6 +1544,39 @@ def _extract_figures_and_icons(
     min_clip_y0 = 0.0
     max_clip_y1 = ph
     if page_rows:
+        shaded_box_candidates: list[pymupdf.Rect] = []
+        for d in body_drawings:
+            dr = d.get("rect")
+            fill = d.get("fill")
+            if (
+                dr is not None
+                and dr.width >= 90.0
+                and dr.height >= 36.0
+                and not (dr.width >= pw * 0.88 and dr.height >= ph * 0.88)
+                and fill is not None
+                and not all(float(c) >= 0.985 for c in fill)
+            ):
+                shaded_box_candidates.append(dr)
+        if raw_images:
+            for rr, _xr, iw, ih in iter_page_image_rects(page, raw_images=raw_images, min_px=1):
+                if (
+                    (iw <= 16 or ih <= 16)
+                    and rr.width >= 90.0
+                    and rr.height >= 36.0
+                    and not (rr.width >= pw * 0.88 and rr.height >= ph * 0.88)
+                ):
+                    shaded_box_candidates.append(rr)
+        shaded_box_rects = [
+            br
+            for br in shaded_box_candidates
+            if sum(
+                1
+                for r in page_rows
+                if br.x0 - 2.0 <= (r[0] + r[2]) * 0.5 <= br.x1 + 2.0
+                and br.y0 - 2.0 <= (r[1] + r[3]) * 0.5 <= br.y1 + 2.0
+            )
+            >= 2
+        ]
         pr_sizes = sorted(r[5] for r in page_rows if r[5] > 0)
         est_body_sz = pr_sizes[len(pr_sizes) // 2] if pr_sizes else profile.body_size
         pr_bounds = [(r[1], r[3], r[4].strip(), r[5]) for r in page_rows]
@@ -1550,7 +1584,13 @@ def _extract_figures_and_icons(
         margin_y_ranges: list[tuple[float, float]] = []
         for r_i, _r in enumerate(page_rows):
             ry0, ry1, r_txt, r_sz = pr_bounds[r_i]
+            rcx = (_r[0] + _r[2]) * 0.5
             y_mid = (ry0 + ry1) * 0.5
+            if shaded_box_rects and any(
+                br.x0 - 2.0 <= rcx <= br.x1 + 2.0 and br.y0 - 2.0 <= y_mid <= br.y1 + 2.0
+                for br in shaded_box_rects
+            ):
+                continue
             gap_b = (
                 (page_rows[r_i + 1][1] - ry1)
                 if y_mid < ph * 0.5 and r_i + 1 < len(page_rows)
@@ -2073,6 +2113,29 @@ def _extract_page_regions(
     ]
     top_rule_y, bot_rule_y = detect_pdf_margin_rules(drawings, merged_bounds, pw, ph, body_size)
     merged: list[tuple[float, float, float, float, list[tuple[str, float, bool, bool, bool, float, float]]]] = []
+    callout_box_rects = [
+        cr
+        for cr, _lbl in direct_shaded_callouts
+        if cr.height >= 36.0
+        and sum(
+            1
+            for r in merged_all
+            if cr.x0 - 2.0 <= (r[0] + r[2]) * 0.5 <= cr.x1 + 2.0
+            and cr.y0 - 2.0 <= (r[1] + r[3]) * 0.5 <= cr.y1 + 2.0
+        )
+        >= 2
+    ] + [
+        cr
+        for cr in merged_callouts
+        if cr.height >= 36.0
+        and sum(
+            1
+            for r in merged_all
+            if cr.x0 - 2.0 <= (r[0] + r[2]) * 0.5 <= cr.x1 + 2.0
+            and cr.y0 - 2.0 <= (r[1] + r[3]) * 0.5 <= cr.y1 + 2.0
+        )
+        >= 2
+    ]
     for row_i, row in enumerate(merged_all):
         _rx0, ry0, _rx1, ry1, r_spans = row
         r_plain = merged_bounds[row_i][2]
@@ -2080,7 +2143,14 @@ def _extract_page_regions(
             continue
         r_max_sz = merged_bounds[row_i][3]
         r_all_italic = all(s[4] or not s[0].strip() for s in r_spans)
+        rcx = (_rx0 + _rx1) * 0.5
         y_mid = (ry0 + ry1) * 0.5
+        if callout_box_rects and any(
+            cr.x0 - 2.0 <= rcx <= cr.x1 + 2.0 and cr.y0 - 2.0 <= y_mid <= cr.y1 + 2.0
+            for cr in callout_box_rects
+        ):
+            merged.append(row)
+            continue
         gap_to_body = (
             (merged_all[row_i + 1][1] - ry1)
             if y_mid < ph * 0.5 and row_i + 1 < len(merged_all)
@@ -3151,6 +3221,12 @@ def prepare_pdf_page_plan(
         admonition_hints=admon_hints,
         admonition_specs=admon_specs,
         margin_lines=margin_lines,
+        vision_rows=[
+            (r[0], r[1], r[2], r[3], r[4])
+            for r in vision_rows
+            if r[4].strip()
+            and (vision_clip is None or (r[3] >= vision_clip.y0 - 2.0 and r[1] <= vision_clip.y1 + 2.0))
+        ],
         clip_rect=vision_clip,
         page_jpg=page_jpg,
         has_callout=has_callout,
@@ -3533,11 +3609,258 @@ def _wrap_blocks_as_callout(span_blocks: list[tuple[str, str]], label: str) -> s
     return "\n".join(out_lines)
 
 
+def _quote_has_title_line(bq_raw: str) -> bool:
+    for ln in bq_raw.splitlines():
+        content = _BQ_PREFIX_RE.sub("", ln).strip()
+        if not content:
+            continue
+        if _MD_HEADING_RE.match(content):
+            return True
+        if content.startswith("**") and content.endswith("**") and len(content) > 4 and "**" not in content[2:-2]:
+            return True
+        return False
+    return False
+
+
+def _restore_vision_callout_order(
+    blocks: list[tuple[str, str]],
+    block_words: list[list[str]],
+    page_rows: list[tuple[float, float, float, float, str]],
+) -> tuple[list[tuple[str, str]], list[list[str]], bool]:
+    """Restore misplaced Vision blockquotes to their true PDF top-to-bottom reading order."""
+    if len(blocks) < 2 or len(page_rows) < 2 or not any(bk == "quote" for bk, _ in blocks):
+        return blocks, block_words, False
+
+    sorted_rows = sorted(page_rows, key=lambda r: (r[1], r[0]))
+    pdf_tokens: list[tuple[str, int]] = []
+    row_words: list[list[str]] = []
+    prev_hyphen_tail = False
+    for ri, (_rx0, _ry0, _rx1, _ry1, rtxt) in enumerate(sorted_rows):
+        rwords = _md_alpha_words(rtxt)
+        row_words.append(rwords)
+        stripped = rtxt.rstrip()
+        lstripped = rtxt.lstrip()
+        start_idx = 0
+        if prev_hyphen_tail and lstripped and lstripped[0].islower() and pdf_tokens and rwords:
+            pdf_tokens[-1] = (pdf_tokens[-1][0] + rwords[0], pdf_tokens[-1][1])
+            start_idx = 1
+        for w in rwords[start_idx:]:
+            pdf_tokens.append((w, ri))
+        prev_hyphen_tail = len(stripped) >= 2 and stripped[-1] == "-" and stripped[-2].isalpha()
+
+    if len(pdf_tokens) < 3:
+        return blocks, block_words, False
+
+    gram3: dict[tuple[str, str, str], list[int]] = {}
+    for ti in range(len(pdf_tokens) - 2):
+        g = (pdf_tokens[ti][0], pdf_tokens[ti + 1][0], pdf_tokens[ti + 2][0])
+        gram3.setdefault(g, []).append(ti)
+
+    def _locate_bbox(words: list[str]) -> tuple[float, float, float, float] | None:
+        nw = len(words)
+        if nw >= 4:
+            hits: list[tuple[int, int, int]] = []  # (diag, ti, k)
+            for k in range(nw - 2):
+                tis = gram3.get((words[k], words[k + 1], words[k + 2]))
+                if tis:
+                    for ti in tis:
+                        hits.append((ti - k, ti, k))
+            if hits:
+                hits.sort(key=lambda h: h[0])
+                max_diag_spread = max(10, int(nw * 0.30))
+                best_key: tuple[int, int] | None = None
+                best_span: tuple[int, int] | None = None
+                k_counts: dict[int, int] = {}
+                left = 0
+                for right, (d_r, _ti_r, k_r) in enumerate(hits):
+                    k_counts[k_r] = k_counts.get(k_r, 0) + 1
+                    while d_r - hits[left][0] > max_diag_spread:
+                        k_l = hits[left][2]
+                        cnt_l = k_counts[k_l] - 1
+                        if cnt_l == 0:
+                            del k_counts[k_l]
+                        else:
+                            k_counts[k_l] = cnt_l
+                        left += 1
+                    spread = d_r - hits[left][0]
+                    cand_key = (len(k_counts), -spread)
+                    if best_key is None or cand_key > best_key:
+                        best_key = cand_key
+                        best_span = (left, right)
+                if best_span is not None:
+                    win = hits[best_span[0] : best_span[1] + 1]
+                    distinct_ks = {h[2] for h in win}
+                    min_distinct = 3 if nw >= 8 else 2
+                    if len(distinct_ks) >= min_distinct:
+                        covered_words: set[int] = set()
+                        row_idxs: set[int] = set()
+                        for _d, ti, k in win:
+                            covered_words.add(k)
+                            covered_words.add(k + 1)
+                            covered_words.add(k + 2)
+                            row_idxs.add(pdf_tokens[ti][1])
+                            row_idxs.add(pdf_tokens[ti + 1][1])
+                            row_idxs.add(pdf_tokens[ti + 2][1])
+                        if (len(covered_words) / nw) >= 0.35 and row_idxs:
+                            return (
+                                min(sorted_rows[ri][0] for ri in row_idxs),
+                                min(sorted_rows[ri][1] for ri in row_idxs),
+                                max(sorted_rows[ri][2] for ri in row_idxs),
+                                max(sorted_rows[ri][3] for ri in row_idxs),
+                            )
+        if 1 <= nw <= 10:
+            matches = [ri for ri, rw in enumerate(row_words) if rw == words]
+            if len(matches) == 1:
+                rx0, ry0, rx1, ry1, _rt = sorted_rows[matches[0]]
+                return (rx0, ry0, rx1, ry1)
+        return None
+
+    def _same_column(
+        a: tuple[float, float, float, float],
+        b: tuple[float, float, float, float],
+    ) -> bool:
+        ov_x = min(a[2], b[2]) - max(a[0], b[0])
+        min_w = max(1.0, min(a[2] - a[0], b[2] - b[0]))
+        return ov_x >= 0.35 * min_w
+
+    blocks = list(blocks)
+    block_words = list(block_words)
+    # Assign stable IDs to each block so moved/folded quotes are processed at most once.
+    block_ids = list(range(len(blocks)))
+    processed_qids: set[int] = set()
+    changed = False
+
+    while True:
+        bboxes = [_locate_bbox(bw) for bw in block_words]
+        cand_qi: int | None = None
+        cand_y0 = float("inf")
+        for idx, (bk, _braw) in enumerate(blocks):
+            if bk != "quote" or block_ids[idx] in processed_qids:
+                continue
+            qb = bboxes[idx]
+            if qb is None:
+                processed_qids.add(block_ids[idx])
+                continue
+            if qb[1] < cand_y0:
+                cand_y0 = qb[1]
+                cand_qi = idx
+        if cand_qi is None:
+            break
+        qi = cand_qi
+        qid = block_ids[qi]
+        processed_qids.add(qid)
+        qb = bboxes[qi]
+        assert qb is not None
+
+        unit_start = qi
+        unit_end = qi
+        ub = qb
+        if qi > 0:
+            prev_kind, prev_raw = blocks[qi - 1]
+            prev_s = prev_raw.strip()
+            is_title_cand = prev_kind == "heading" or (
+                prev_kind == "other" and "\n" not in prev_s and len(prev_s) <= 95
+            )
+            hb = bboxes[qi - 1]
+            if (
+                is_title_cand
+                and hb is not None
+                and hb[0] >= qb[0] - 16.0
+                and hb[2] <= qb[2] + 16.0
+                and hb[3] <= qb[1] + 4.0
+                and (qb[1] - hb[3]) <= 36.0
+                and not any(
+                    k not in (qi - 1, qi)
+                    and bboxes[k] is not None
+                    and _same_column(hb, bboxes[k])  # type: ignore[arg-type]
+                    and bboxes[k][1] < qb[1] - 1.0  # type: ignore[index]
+                    and bboxes[k][3] > hb[3] + 1.0  # type: ignore[index]
+                    for k in range(len(blocks))
+                )
+            ):
+                unit_start = qi - 1
+                ub = (min(hb[0], qb[0]), hb[1], max(hb[2], qb[2]), qb[3])
+
+        # Move upward if an earlier located block in the same column belongs below this unit.
+        up_j = next(
+            (
+                j
+                for j in range(unit_start)
+                if bboxes[j] is not None
+                and _same_column(ub, bboxes[j])  # type: ignore[arg-type]
+                and ub[3] <= bboxes[j][1] + 6.0  # type: ignore[index]
+            ),
+            None,
+        )
+        if up_j is not None:
+            target = up_j
+            while target > 0 and bboxes[target - 1] is None and (
+                blocks[target - 1][0] == "heading"
+                or (
+                    "[[FIGURE" in blocks[target - 1][1]
+                    and bool(CAPTION_PREFIX_RE.match(blocks[target][1].strip()))
+                )
+            ):
+                target -= 1
+            unit_blocks = blocks[unit_start : unit_end + 1]
+            unit_words = block_words[unit_start : unit_end + 1]
+            unit_ids = block_ids[unit_start : unit_end + 1]
+            if unit_start < unit_end and not _quote_has_title_line(unit_blocks[1][1]):
+                tkind, traw = unit_blocks[0]
+                t_s = traw.strip()
+                hm = _MD_HEADING_RE.match(t_s) if tkind == "heading" else None
+                title_clean = (
+                    hm.group(1).strip().strip("*_")
+                    if hm
+                    else t_s.strip("*_").strip()
+                )
+                folded = f"> **{title_clean}**\n>\n{unit_blocks[1][1]}"
+                unit_blocks = [("quote", folded)]
+                unit_words = [_md_alpha_words(folded)]
+                unit_ids = [qid]
+            del blocks[unit_start : unit_end + 1]
+            del block_words[unit_start : unit_end + 1]
+            del block_ids[unit_start : unit_end + 1]
+            blocks[target:target] = unit_blocks
+            block_words[target:target] = unit_words
+            block_ids[target:target] = unit_ids
+            changed = True
+            continue
+
+        # Move downward if a later located block in the same column belongs above this unit.
+        down_j = next(
+            (
+                j
+                for j in range(len(blocks) - 1, unit_end, -1)
+                if bboxes[j] is not None
+                and _same_column(ub, bboxes[j])  # type: ignore[arg-type]
+                and bboxes[j][3] <= ub[1] + 6.0  # type: ignore[index]
+            ),
+            None,
+        )
+        if down_j is not None:
+            unit_len = unit_end - unit_start + 1
+            unit_blocks = blocks[unit_start : unit_end + 1]
+            unit_words = block_words[unit_start : unit_end + 1]
+            unit_ids = block_ids[unit_start : unit_end + 1]
+            del blocks[unit_start : unit_end + 1]
+            del block_words[unit_start : unit_end + 1]
+            del block_ids[unit_start : unit_end + 1]
+            insert_at = down_j + 1 - unit_len
+            blocks[insert_at:insert_at] = unit_blocks
+            block_words[insert_at:insert_at] = unit_words
+            block_ids[insert_at:insert_at] = unit_ids
+            changed = True
+
+    return blocks, block_words, changed
+
+
 def reconcile_vision_callouts(
     md_text: str,
     admonition_specs: list[tuple[str, str, str]] | None = None,
     *,
     is_original: bool = True,
+    page_rows: list[tuple[float, float, float, float, str]] | None = None,
 ) -> str:
     """Deduplicate Vision plain+blockquote callout echoes, enforce icon labels, and wrap missed icon callouts."""
     if not md_text or not md_text.strip():
@@ -3673,5 +3996,10 @@ def reconcile_vision_callouts(
                 blocks = blocks[:s] + [("quote", wrapped_q)] + blocks[e + 1 :]
                 block_words = block_words[:s] + [_md_alpha_words(wrapped_q)] + block_words[e + 1 :]
                 changed = True
+
+    if is_original and page_rows:
+        blocks, block_words, order_changed = _restore_vision_callout_order(blocks, block_words, page_rows)
+        if order_changed:
+            changed = True
 
     return "\n\n".join(btxt for _bk, btxt in blocks) if changed else md_text

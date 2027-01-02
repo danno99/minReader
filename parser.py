@@ -1260,6 +1260,7 @@ async def _parse_pdf_page_impl(
                     md_text,
                     plan.admonition_specs or None,
                     is_original=is_original_language(target_language),
+                    page_rows=plan.vision_rows or None,
                 )
             else:
                 parse_kind = "blank"

@@ -2520,6 +2520,158 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(ps[0].get_text(strip=True), "Hello world")
         self.assertEqual(len(body.find_all("div")), 2)
 
+    def test_top_shaded_callout_title_preserved_and_order_restored(self) -> None:
+        """Top-of-page shaded callout boxes keep their all-caps title and restore to the top when Vision defers them."""
+        from bs4 import BeautifulSoup
+
+        callout_lines = [
+            "The basic unit of computer storage is the bit. A bit can contain one of two values,",
+            "zero and one. All other storage in a computer is based on collections of bits.",
+            "Given enough bits, it is amazing how many things a computer can represent.",
+        ]
+        prose_lines = [
+            "can be changed but cannot be changed frequently. In addition, it is low speed,",
+            "and so it contains mostly static programs and data that are not frequently used.",
+            "All forms of memory provide an array of bytes. Each byte has its own address.",
+        ]
+
+        def _make_osc_pdf(use_tint_image: bool) -> bytes:
+            doc = pymupdf.open()
+            # Add 6 body pages with recurring header so BookProfile learns top_cutoff_frac
+            for i in range(6):
+                pg = doc.new_page(width=504, height=666)
+                pg.insert_text((54, 42), f"{6 + i}   Chapter 1   Introduction", fontsize=8.5, fontname="helv")
+                pg.insert_text((54, 96), "Normal body prose introducing operating system memory hierarchy concepts.", fontsize=10.0, fontname="helv")
+                pg.insert_text((54, 112), "Each storage device provides a distinct tradeoff between speed and capacity.", fontsize=10.0, fontname="helv")
+            # Target page (index 6): running header + top-of-page shaded box (title at y=68, < 0.105*666!) + mid-sentence prose
+            p = doc.new_page(width=504, height=666)
+            p.insert_text((54, 42), "12   Chapter 1   Introduction", fontsize=8.5, fontname="helv")
+            box = pymupdf.Rect(54, 56, 450, 152)
+            if use_tint_image:
+                tint = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 2, 2), False)
+                tint.set_rect(tint.irect, (215, 224, 232))
+                p.insert_image(box, pixmap=tint, overlay=False, keep_proportion=False)
+            else:
+                p.draw_rect(box, fill=(0.84, 0.88, 0.91), color=None)
+            p.insert_text((170, 68), "STORAGE DEFINITIONS AND NOTATION", fontsize=9.0, fontname="hebo")
+            for li, line in enumerate(callout_lines):
+                p.insert_text((66, 92 + li * 16), line, fontsize=9.5, fontname="helv")
+            for li, line in enumerate(prose_lines):
+                p.insert_text((54, 190 + li * 16), line, fontsize=10.0, fontname="helv")
+            data = doc.tobytes()
+            doc.close()
+            return data
+
+        vision_bq_only = (
+            "can be changed but cannot be changed frequently. In addition, it is low speed, "
+            "and so it contains mostly static programs and data that are not frequently used.\n\n"
+            "All forms of memory provide an array of bytes. Each byte has its own address.\n\n"
+            "> The basic unit of computer storage is the bit. A bit can contain one of two values, "
+            "zero and one. All other storage in a computer is based on collections of bits. "
+            "Given enough bits, it is amazing how many things a computer can represent."
+        )
+        vision_detached_title = (
+            "can be changed but cannot be changed frequently. In addition, it is low speed, "
+            "and so it contains mostly static programs and data that are not frequently used.\n\n"
+            "All forms of memory provide an array of bytes. Each byte has its own address.\n\n"
+            "### STORAGE DEFINITIONS AND NOTATION\n\n"
+            "> The basic unit of computer storage is the bit. A bit can contain one of two values, "
+            "zero and one. All other storage in a computer is based on collections of bits. "
+            "Given enough bits, it is amazing how many things a computer can represent."
+        )
+
+        for use_tint in (False, True):
+            pdf_bytes = _make_osc_pdf(use_tint)
+            for label, vision_md, check_title in (
+                ("bq_only", vision_bq_only, False),
+                ("detached_title", vision_detached_title, True),
+            ):
+                with self.subTest(use_tint_image=use_tint, variant=label):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                            book = parser.open_pdf_lazy(pdf_bytes, f"osc_{use_tint}_{label}.pdf")
+                            plan = pdf_layout.prepare_pdf_page_plan(book, 6, "Page 7", "", "Original", use_text_layer=True)
+                            self.assertEqual(plan.mode, "vision-page")
+                            self.assertTrue(any("Chapter 1" in m for m in plan.margin_lines))
+                            self.assertFalse(any("STORAGE DEFINITIONS" in m for m in plan.margin_lines))
+                            assert plan.clip_rect is not None
+                            self.assertLessEqual(plan.clip_rect.y0, 62.0)
+                            self.assertTrue(any("STORAGE DEFINITIONS AND NOTATION" in r[4] for r in plan.vision_rows))
+
+                            with mock.patch.object(
+                                parser,
+                                "llm_parse_page_async",
+                                new=mock.AsyncMock(return_value=vision_md),
+                            ):
+                                ch = asyncio.run(parser.parse_pdf_page_async(book, 6, use_text_layer=True))
+                            plain = BeautifulSoup(ch.rendered_html, "html.parser").get_text(" ", strip=True)
+                            self.assertLess(plain.index("The basic unit"), plain.index("can be changed"))
+                            self.assertIn("<blockquote", ch.rendered_html)
+                            self.assertLess(ch.rendered_html.index("<blockquote"), ch.rendered_html.index(">can<"))
+                            if check_title:
+                                self.assertIn('class="callout-note"', ch.rendered_html)
+                                self.assertIn("STORAGE DEFINITIONS AND NOTATION", plain)
+                                self.assertLess(ch.rendered_html.index('class="callout-note"'), ch.rendered_html.index(">can<"))
+                                self.assertLess(plain.index("STORAGE DEFINITIONS AND NOTATION"), plain.index("The basic unit"))
+                            storage.delete_cached_book(book.book_id)
+
+    def test_reconcile_vision_callout_order_mid_bottom_twocol_and_heading_safety(self) -> None:
+        """PDF-grounded reordering handles mid/bottom moves, ignores cross-column quotes, and preserves unmatched headings."""
+        # 1. Mid-page callout moved to bottom -> restored between Para 1 and Para 2
+        rows_mid = [
+            (54.0, 80.0, 450.0, 94.0, "Alpha paragraph begins the topic with clear introductory context for readers."),
+            (54.0, 120.0, 450.0, 134.0, "Middle callout explains an important subtlety about memory alignment rules here."),
+            (54.0, 160.0, 450.0, 174.0, "Beta paragraph continues after the callout box with concrete follow up details."),
+        ]
+        md_mid = (
+            "Alpha paragraph begins the topic with clear introductory context for readers.\n\n"
+            "Beta paragraph continues after the callout box with concrete follow up details.\n\n"
+            "> Middle callout explains an important subtlety about memory alignment rules here."
+        )
+        res_mid = pdf_layout.reconcile_vision_callouts(md_mid, page_rows=rows_mid)
+        self.assertLess(res_mid.index("Alpha paragraph"), res_mid.index("> Middle callout"))
+        self.assertLess(res_mid.index("> Middle callout"), res_mid.index("Beta paragraph"))
+
+        # 2. Bottom-of-page callout moved to top -> restored to bottom
+        rows_bot = [
+            (54.0, 80.0, 450.0, 94.0, "Opening paragraph discusses scheduling queues across multi core processor systems."),
+            (54.0, 120.0, 450.0, 134.0, "Second paragraph compares round robin behavior against priority based dispatch."),
+            (54.0, 200.0, 450.0, 214.0, "Bottom summary box captures the key takeaway about starvation prevention logic."),
+        ]
+        md_bot = (
+            "> Bottom summary box captures the key takeaway about starvation prevention logic.\n\n"
+            "Opening paragraph discusses scheduling queues across multi core processor systems.\n\n"
+            "Second paragraph compares round robin behavior against priority based dispatch."
+        )
+        res_bot = pdf_layout.reconcile_vision_callouts(md_bot, page_rows=rows_bot)
+        self.assertLess(res_bot.index("Second paragraph"), res_bot.index("> Bottom summary"))
+
+        # 3. Two-column layout: Column 2 top callout must NOT jump above Column 1 prose
+        rows_2col = [
+            (40.0, 180.0, 240.0, 194.0, "Left column prose discusses basic virtual memory paging tables and translation."),
+            (280.0, 80.0, 480.0, 94.0, "Right column sidebar highlights hardware TLB flush overhead during context switches."),
+        ]
+        md_2col = (
+            "Left column prose discusses basic virtual memory paging tables and translation.\n\n"
+            "> Right column sidebar highlights hardware TLB flush overhead during context switches."
+        )
+        res_2col = pdf_layout.reconcile_vision_callouts(md_2col, page_rows=rows_2col)
+        self.assertLess(res_2col.index("Left column prose"), res_2col.index("> Right column sidebar"))
+
+        # 4. Heading-attachment safety: unmatched heading stays glued to its body paragraph
+        rows_hdr = [
+            (54.0, 70.0, 450.0, 84.0, "Top note reminds readers that kernel space addresses remain protected from user mode."),
+            (54.0, 140.0, 450.0, 154.0, "Body text directly below the section heading explains privilege rings in modern CPUs."),
+        ]
+        md_hdr = (
+            "## Unmatched Section Title\n\n"
+            "Body text directly below the section heading explains privilege rings in modern CPUs.\n\n"
+            "> Top note reminds readers that kernel space addresses remain protected from user mode."
+        )
+        res_hdr = pdf_layout.reconcile_vision_callouts(md_hdr, page_rows=rows_hdr)
+        self.assertLess(res_hdr.index("> Top note"), res_hdr.index("## Unmatched Section Title"))
+        self.assertLess(res_hdr.index("## Unmatched Section Title"), res_hdr.index("Body text directly below"))
+
 
 if __name__ == "__main__":
     unittest.main()
