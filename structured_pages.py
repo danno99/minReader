@@ -17,13 +17,14 @@ from dataclasses import dataclass, field
 
 import pymupdf
 
+from config import format_chapter_label
 from models import Chapter, Sentence
 
-_TEXT_ONLY_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+TEXT_ONLY_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 
 # --- Shared patterns ---
 
-_WS_RE = re.compile(r"\s+")
+WS_RE = re.compile(r"\s+")
 _ALPHA_ONLY_RE = re.compile(r"[^a-z]+")
 _COMMA_SPLIT_RE = re.compile(r"\s*,\s*")
 _REF_START_RE = re.compile(r"^([a-z]{1,4}-\d{1,4}|\d{1,4}|[ivxlcdm]{1,7})", re.IGNORECASE)
@@ -80,7 +81,7 @@ _CANONICAL_INDEX_HEADINGS = {
     "authorindex": "Author Index",
     "generalindex": "General Index",
 }
-_UNMAPPED_GLYPH_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]+")
+UNMAPPED_GLYPH_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]+")
 _PLAIN_INDEX_NUM_RE = re.compile(r"^\d[\d,\s\-\u2010-\u2015\u2212]*$")
 _DOT_LEADER_RUN_RE = re.compile(r"\s*(?:[.\ufffd\ue000-\uf8ff]\s*){3,}")
 _LEADER_SPAN_ONLY_RE = re.compile(r"^[\s.•·—–\-\x00-\x1f\x7f\ufffd\ue000-\uf8ff]+$")
@@ -156,8 +157,58 @@ INDEX_LLM_SYSTEM_PROMPT = (
 )
 
 
-def _norm_ws(text: str) -> str:
-    return _WS_RE.sub(" ", text).strip()
+def norm_ws(text: str) -> str:
+    return WS_RE.sub(" ", text).strip()
+
+
+def is_visible_drawing(d: dict, pw: float, ph: float) -> bool:
+    """Return True if a PyMuPDF drawing dict paints visible ink (skips invisible paths and huge white backdrops)."""
+    dr = d.get("rect")
+    if dr is None:
+        return False
+    fill = d.get("fill")
+    stroke = d.get("color")
+    fill_op = d.get("fill_opacity")
+    stroke_op = d.get("stroke_opacity")
+    has_fill = fill is not None and (fill_op is None or float(fill_op) > 0.02)
+    has_stroke = stroke is not None and (stroke_op is None or float(stroke_op) > 0.02)
+    if not has_fill and not has_stroke:
+        return False
+    if not has_stroke and has_fill:
+        if all(float(c) >= 0.985 for c in fill):
+            return False
+        if dr.width >= pw * 0.90 and dr.height >= ph * 0.90 and all(float(c) >= 0.85 for c in fill):
+            return False
+    return True
+
+
+def iter_horizontal_rule_rects(
+    drawings: list[dict],
+    pw: float,
+    ph: float,
+    *,
+    max_height: float = 3.0,
+) -> list[tuple[float, float, float, float]]:
+    """Yield (x0, y0, x1, y1) for visible horizontal rules, unpacking batched multi-line PyMuPDF drawings."""
+    out: list[tuple[float, float, float, float]] = []
+    for d in drawings:
+        dr = d.get("rect")
+        if dr is None or not is_visible_drawing(d, pw, ph):
+            continue
+        if dr.height <= max_height:
+            out.append((dr.x0, dr.y0, dr.x1, dr.y1))
+            continue
+        for it in d.get("items") or ():
+            op = it[0] if it else ""
+            if op == "l" and len(it) >= 3:
+                p1, p2 = it[1], it[2]
+                if abs(p1.y - p2.y) <= 1.5:
+                    out.append((min(p1.x, p2.x), min(p1.y, p2.y), max(p1.x, p2.x), max(p1.y, p2.y)))
+            elif op == "re" and len(it) >= 2:
+                rr = it[1]
+                if rr.height <= max_height:
+                    out.append((rr.x0, rr.y0, rr.x1, rr.y1))
+    return out
 
 
 def _match_canonical_heading(text: str, table: dict[str, str]) -> str | None:
@@ -241,11 +292,11 @@ _PART_NUM_RE = re.compile(r"^part\s+([ivxlcdm]+|\d+|one|two|three|four|five|six|
 
 
 def _norm_outline_title(text: str) -> str:
-    return _WS_RE.sub(" ", _OUTLINE_NORM_RE.sub(" ", (text or "").lower())).strip()
+    return WS_RE.sub(" ", _OUTLINE_NORM_RE.sub(" ", (text or "").lower())).strip()
 
 
 def _outline_code_key(text: str) -> str:
-    t = _norm_ws(text)
+    t = norm_ws(text)
     m = _APPENDIX_SUBSEC_RE.match(t)
     if m:
         return f"{m.group(1).lower()}.{m.group(2)}"
@@ -433,7 +484,7 @@ def _probe_margin_offset(doc: pymupdf.Document) -> int | None:
     for p_idx in sample_indices:
         page = doc[p_idx]
         ph = max(1.0, page.rect.height)
-        for blk in page.get_text("dict", flags=_TEXT_ONLY_DICT_FLAGS).get("blocks", ()):
+        for blk in page.get_text("dict", flags=TEXT_ONLY_DICT_FLAGS).get("blocks", ()):
             if blk.get("type") != 0:
                 continue
             for ln in blk.get("lines", ()):
@@ -443,7 +494,7 @@ def _probe_margin_offset(doc: pymupdf.Document) -> int | None:
                 y_mid = (bbox[1] + bbox[3]) / 2.0
                 if 0.10 * ph < y_mid < 0.90 * ph:
                     continue
-                txt = _norm_ws("".join(sp.get("text", "") for sp in ln.get("spans", ())))
+                txt = norm_ws("".join(sp.get("text", "") for sp in ln.get("spans", ())))
                 cleaned_hdr = _HDR_SECTION_NUM_RE.sub("", txt)
                 nums = [int(tok) for tok in _INT_TOKEN_RE.findall(cleaned_hdr) if 1 <= int(tok) <= n + 50]
                 if len(nums) == 1:
@@ -578,7 +629,7 @@ def is_italic_font(font: str, flags: int) -> bool:
 def collect_page_spans(page: pymupdf.Page, *, text_dict: dict | None = None) -> list[PageSpan]:
     """Return raw text spans (x0, y0, x1, y1, text, size, is_bold, is_italic) on `page`."""
     out: list[PageSpan] = []
-    raw_dict = page.get_text("dict", flags=_TEXT_ONLY_DICT_FLAGS) if text_dict is None else text_dict
+    raw_dict = page.get_text("dict", flags=TEXT_ONLY_DICT_FLAGS) if text_dict is None else text_dict
     for blk in raw_dict.get("blocks", ()):
         if blk.get("type") != 0:
             continue
@@ -611,6 +662,9 @@ _RUNNING_HDR_LEFT_NUM_RE = re.compile(r"^(?:[A-Z]{1,3}-\d{1,4}|\d{1,4}|[ivxlcdm]
 _RUNNING_HDR_RIGHT_NUM_RE = re.compile(r"^(.+?)\s+(?:[A-Z]{1,3}-\d{1,4}|\d{1,4}|[ivxlcdm]{1,7})$", re.IGNORECASE)
 _RUNNING_PIPE_LEFT_RE = re.compile(r"^(?:[A-Z]{1,3}-\d{1,4}|\d{1,5}|[ivxlcdm]{1,7})\s*[|│¦/]\s*\S", re.IGNORECASE)
 _RUNNING_PIPE_RIGHT_RE = re.compile(r"\S\s*[|│¦/]\s*(?:[A-Z]{1,3}-\d{1,4}|\d{1,5}|[ivxlcdm]{1,7})$", re.IGNORECASE)
+_PAGE_FRAC_RE = re.compile(r"^\d{1,4}\s*/\s*\d{1,4}$")
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_URL_SCHEME_RE = re.compile(r"\b(?:https?|file)://", re.IGNORECASE)
 
 
 def _detect_margin_rules(
@@ -629,11 +683,10 @@ def _detect_margin_rules(
         return None, None
     top_cand: float | None = None
     bot_cand: float | None = None
-    for d in src_draws:
-        dr = d.get("rect")
-        if dr is None or dr.width < pw * 0.45 or dr.height > 3.0:
+    for rx0, ry0, rx1, ry1 in iter_horizontal_rule_rects(src_draws, pw, ph, max_height=3.0):
+        if (rx1 - rx0) < pw * 0.45:
             continue
-        ry = (dr.y0 + dr.y1) * 0.5
+        ry = (ry0 + ry1) * 0.5
         if 0.03 * ph <= ry <= 0.14 * ph:
             above = [r for r in rows if r.y1 <= ry + 2.0]
             if 1 <= len(above) <= 2 and all(
@@ -682,10 +735,10 @@ def _is_margin_artifact(
         return True
     # Browser/Chrome print-to-PDF running headers (filename + YYYY-MM-DD / URL) and footers ("3 / 157")
     if row.size <= median_size * 1.05:
-        if (y_mid > 0.90 * ph or y_mid < 0.065 * ph) and re.match(r"^\d{1,4}\s*/\s*\d{1,4}$", txt):
+        if (y_mid > 0.90 * ph or y_mid < 0.065 * ph) and _PAGE_FRAC_RE.match(txt):
             return True
         if (y_mid < 0.065 * ph or y_mid > 0.935 * ph) and (
-            re.search(r"\b\d{4}-\d{2}-\d{2}\b", txt) or re.search(r"\b(?:https?|file)://", txt, re.IGNORECASE)
+            _ISO_DATE_RE.search(txt) or _URL_SCHEME_RE.search(txt)
         ):
             return True
     if row.size <= median_size * 1.15 and len(txt) <= 84:
@@ -762,7 +815,7 @@ def _merge_spans_into_rows(
             parts.append(txt)
             prev_x1 = max(prev_x1, x1) if prev_x1 is not None else x1
             prev_sz = sz
-        merged_text = _norm_ws("".join(parts))
+        merged_text = norm_ws("".join(parts))
         if not merged_text:
             continue
         non_dot = [s for s in grp if not _DOT_LEADER_RUN_RE.fullmatch(s[4].strip()) and s[4].strip() != "."]
@@ -1014,15 +1067,15 @@ def _partition_spans_by_splits(spans: list[PageSpan], splits: list[float]) -> li
 def _split_toc_row_parts(row: _VisualRow) -> tuple[str, str]:
     """Split a visual TOC row into (clean_title, page_label) using span geometry + separator regex."""
     def _clean_title(raw: str) -> str:
-        t = _UNMAPPED_GLYPH_RE.sub(" ", _DOT_LEADER_RUN_RE.sub(" ", raw))
-        return _LEADING_BULLET_RE.sub("", _norm_ws(t)).rstrip(" .•·—–-")
+        t = UNMAPPED_GLYPH_RE.sub(" ", _DOT_LEADER_RUN_RE.sub(" ", raw))
+        return _LEADING_BULLET_RE.sub("", norm_ws(t)).rstrip(" .•·—–-")
 
     spans = list(row.spans)
-    while spans and not _UNMAPPED_GLYPH_RE.sub("", spans[-1][2]).strip():
+    while spans and not UNMAPPED_GLYPH_RE.sub("", spans[-1][2]).strip():
         spans.pop()
     if len(spans) >= 2:
         rx0, _rx1, rtxt, _rsz, _rb, _rit = spans[-1]
-        rtok = _UNMAPPED_GLYPH_RE.sub("", rtxt).strip()
+        rtok = UNMAPPED_GLYPH_RE.sub("", rtxt).strip()
         if _is_valid_page_token(rtok):
             # Look at the span immediately before the page number (skipping dot-leader / tab-glyph spans)
             left_spans = list(spans[:-1])
@@ -1040,7 +1093,7 @@ def _split_toc_row_parts(row: _VisualRow) -> tuple[str, str]:
                     if title:
                         return title, rtok
 
-    cleaned = _UNMAPPED_GLYPH_RE.sub(" — ", _DOT_LEADER_RUN_RE.sub(" — ", row.text))
+    cleaned = UNMAPPED_GLYPH_RE.sub(" — ", _DOT_LEADER_RUN_RE.sub(" — ", row.text))
     m = _TRAILING_PAGE_SEP_RE.search(cleaned)
     if m and m.start() > 0 and _is_valid_page_token(m.group(1)):
         title = _clean_title(cleaned[: m.start()])
@@ -1069,6 +1122,49 @@ class PageGeometry:
     top_rule_y: float | None
     bot_rule_y: float | None
     filtered_rows: list[_VisualRow]
+    col_splits: list[float] | None = None
+
+
+def _filtered_col_rows(bucket: list[PageSpan], geom: PageGeometry) -> list[_VisualRow]:
+    return [
+        r
+        for r in _merge_spans_into_rows(bucket)
+        if not _is_margin_artifact(
+            r,
+            geom.ph,
+            geom.median_size,
+            top_rule_y=geom.top_rule_y,
+            bottom_rule_y=geom.bot_rule_y,
+        )
+    ]
+
+
+def _column_rows_from_spans(
+    spans: list[PageSpan],
+    splits: list[float],
+    geom: PageGeometry,
+) -> list[_VisualRow]:
+    return [
+        r
+        for bucket in _partition_spans_by_splits(spans, splits)
+        for r in _filtered_col_rows(bucket, geom)
+    ]
+
+
+def _calibrate_arabic_offset(
+    pairs: list[tuple[str, int | None]],
+    resolver: PageResolver,
+) -> None:
+    if resolver.arabic_offset is not None:
+        return
+    deltas: Counter[int] = Counter()
+    for p_lbl, dest in pairs:
+        if p_lbl.isdigit() and dest is not None:
+            deltas[dest - int(p_lbl)] += 1
+    if deltas:
+        best_d, cnt = deltas.most_common(1)[0]
+        if cnt >= 2:
+            resolver.arabic_offset = best_d
 
 
 def analyze_page_geometry(
@@ -1113,7 +1209,7 @@ def classify_pdf_page(
     geometry: PageGeometry | None = None,
 ) -> str:
     """Classify a PDF page as 'toc', 'index', or 'prose' using outline + native layout geometry."""
-    gt = _norm_ws(group_title)
+    gt = norm_ws(group_title)
     gt_is_toc = bool(_TOC_HEADING_RE.match(gt))
     gt_is_index = bool(_INDEX_HEADING_RE.match(gt))
 
@@ -1139,16 +1235,13 @@ def classify_pdf_page(
         if (top_rule_y is None or s[3] > top_rule_y + 2.0) and (bot_rule_y is None or s[1] < bot_rule_y - 2.0)
     ]
     col_splits = _detect_column_splits(split_spans, pw, ph, allow_three=True)
+    geom.col_splits = col_splits
     if col_splits:
-        col_buckets = _partition_spans_by_splits(
-            [s for s in split_spans if (s[1] + s[3]) / 2.0 >= 0.08 * ph], col_splits
+        col_rows = _column_rows_from_spans(
+            [s for s in split_spans if (s[1] + s[3]) / 2.0 >= 0.08 * ph],
+            col_splits,
+            geom,
         )
-        col_rows = [
-            r
-            for bucket in col_buckets
-            for r in _merge_spans_into_rows(bucket)
-            if not _is_margin_artifact(r, ph, median_size, top_rule_y=top_rule_y, bottom_rule_y=bot_rule_y)
-        ]
     else:
         col_rows = []
 
@@ -1267,7 +1360,7 @@ _TOC_TOP_CODE_RE = re.compile(
 
 def _toc_section_code(title: str) -> tuple[str, ...] | None:
     """Extract normalized hierarchical section tuple (e.g. 'A.9.1' -> ('a', '9', '1'), 'Chapter 3' -> ('3',))."""
-    t = _norm_ws(title)
+    t = norm_ws(title)
     m = _TOC_DOTTED_CODE_RE.match(t)
     if m:
         head = m.group(1).lower()
@@ -1350,18 +1443,10 @@ def extract_toc_from_pdf_page(
         for s in page_spans
         if s[1] >= body_min_y and (bot_rule_y is None or s[1] < bot_rule_y - 2.0)
     ]
-    split_x = _detect_column_split(body_spans, pw, ph)
+    split_x = geom.col_splits[0] if (geom.col_splits and len(geom.col_splits) == 1) else _detect_column_split(body_spans, pw, ph)
     if split_x is not None:
-        l_rows = [
-            r
-            for r in _merge_spans_into_rows([s for s in body_spans if s[2] <= split_x + 4.0])
-            if not _is_margin_artifact(r, ph, median_size, top_rule_y=top_rule_y, bottom_rule_y=bot_rule_y)
-        ]
-        r_rows = [
-            r
-            for r in _merge_spans_into_rows([s for s in body_spans if s[0] >= split_x - 4.0])
-            if not _is_margin_artifact(r, ph, median_size, top_rule_y=top_rule_y, bottom_rule_y=bot_rule_y)
-        ]
+        l_rows = _filtered_col_rows([s for s in body_spans if s[2] <= split_x + 4.0], geom)
+        r_rows = _filtered_col_rows([s for s in body_spans if s[0] >= split_x - 4.0], geom)
         l_hits = sum(1 for r in l_rows if _split_toc_row_parts(r)[1])
         r_hits = sum(1 for r in r_rows if _split_toc_row_parts(r)[1])
         r_alpha = sum(1 for r in r_rows if any(ch.isalpha() for ch in r.text))
@@ -1429,29 +1514,16 @@ def extract_toc_from_pdf_page(
     )
 
     # Calibrate local arabic offset from any LINK_GOTO annotations on this TOC page
-    if resolver.arabic_offset is None and links:
-        link_deltas: Counter[int] = Counter()
-        for (_t, p_lbl), dest in zip(row_parts, row_links):
-            if p_lbl.isdigit() and dest is not None:
-                link_deltas[dest - int(p_lbl)] += 1
-        if link_deltas:
-            best_d, cnt = link_deltas.most_common(1)[0]
-            if cnt >= 2:
-                resolver.arabic_offset = best_d
+    if links:
+        _calibrate_arabic_offset([(p_lbl, dest) for (_t, p_lbl), dest in zip(row_parts, row_links)], resolver)
 
     # Fallback calibration: match extracted TOC titles against PDF outline (Book.toc) when offset is unknown
     if resolver.arabic_offset is None and not resolver.label_map and outline_toc:
-        outline_by_title = {_norm_ws(t).lower(): p_idx for _lvl, t, p_idx in outline_toc if t}
-        outline_deltas: Counter[int] = Counter()
-        for t_str, p_lbl in row_parts:
-            if p_lbl.isdigit():
-                dest = outline_by_title.get(_norm_ws(t_str).lower())
-                if dest is not None:
-                    outline_deltas[dest - int(p_lbl)] += 1
-        if outline_deltas:
-            best_d, cnt = outline_deltas.most_common(1)[0]
-            if cnt >= 2:
-                resolver.arabic_offset = best_d
+        outline_by_title = {norm_ws(t).lower(): p_idx for _lvl, t, p_idx in outline_toc if t}
+        _calibrate_arabic_offset(
+            [(p_lbl, outline_by_title.get(norm_ws(t_str).lower())) for t_str, p_lbl in row_parts],
+            resolver,
+        )
 
     # Merge multi-line wrapped TOC titles (unnumbered row immediately followed by indented/same-style numbered row)
     merged: list[tuple[_VisualRow, str, str, int | None]] = []
@@ -1498,7 +1570,7 @@ def extract_toc_from_pdf_page(
                 t_html_parts: list[str] = []
                 t_texts: list[str] = []
                 for tr, _tt, _tp, _td in tail:
-                    txt = _norm_ws(_UNMAPPED_GLYPH_RE.sub(" ", tr.text))
+                    txt = norm_ws(UNMAPPED_GLYPH_RE.sub(" ", tr.text))
                     if not txt:
                         continue
                     t_texts.append(txt)
@@ -1603,7 +1675,7 @@ def _parse_index_refs_in_text(
         before_see = text[: m_see.start()].strip()
         if _INDEX_REFS_COMMA_RE.search(before_see) or _INDEX_REFS_SPACE_RE.search(before_see):
             core_text = before_see
-            see_tail = f"{m_see.group(1)} {_norm_ws(_UNMAPPED_GLYPH_RE.sub(' ', m_see.group(2)))}"
+            see_tail = f"{m_see.group(1)} {norm_ws(UNMAPPED_GLYPH_RE.sub(' ', m_see.group(2)))}"
 
     # Support both classic comma-separated ("lists, 33–45, 71") and Packt space/tab-separated ("preparing 168, 169")
     m_comma = _INDEX_REFS_COMMA_RE.search(core_text)
@@ -1618,8 +1690,8 @@ def _parse_index_refs_in_text(
     else:
         m = m_comma or m_space
     if not m:
-        return _norm_ws(_UNMAPPED_GLYPH_RE.sub(" ", text)), [], ""
-    term = _norm_ws(_UNMAPPED_GLYPH_RE.sub(" ", core_text[: m.start()]))
+        return norm_ws(UNMAPPED_GLYPH_RE.sub(" ", text)), [], ""
+    term = norm_ws(UNMAPPED_GLYPH_RE.sub(" ", core_text[: m.start()]))
     ref_chunk = m.group(1)
     raw_parts = [p.strip() for p in _COMMA_SPLIT_RE.split(ref_chunk) if p.strip()]
     refs: list[tuple[str, int | None]] = []
@@ -1676,7 +1748,7 @@ def extract_index_from_pdf_page(
         for s in page_spans
         if s[1] >= body_min_y and (bot_rule_y is None or s[1] < bot_rule_y - 2.0)
     ]
-    col_splits = _detect_column_splits(body_spans, pw, ph, allow_three=True)
+    col_splits = geom.col_splits if geom.col_splits is not None else _detect_column_splits(body_spans, pw, ph, allow_three=True)
     columns = _partition_spans_by_splits(body_spans, col_splits)
 
     links = _extract_goto_links(page)
@@ -1684,26 +1756,19 @@ def extract_index_from_pdf_page(
 
     # Calibrate arabic offset from LINK_GOTO spans on this Index page when not already resolved
     if resolver.arabic_offset is None and not resolver.label_map and links:
-        idx_deltas: Counter[int] = Counter()
-        for sp in body_spans:
-            tok = sp[4].strip().rstrip(",;")
-            if tok.isdigit():
-                dest = _find_link_for_rect(pymupdf.Rect(sp[0], sp[1], sp[2], sp[3]), links)
-                if dest is not None:
-                    idx_deltas[dest - int(tok)] += 1
-        if idx_deltas:
-            best_d, cnt = idx_deltas.most_common(1)[0]
-            if cnt >= 2:
-                resolver.arabic_offset = best_d
+        _calibrate_arabic_offset(
+            [
+                (sp[4].strip().rstrip(",;"), _find_link_for_rect(pymupdf.Rect(sp[0], sp[1], sp[2], sp[3]), links))
+                for sp in body_spans
+                if sp[4].strip().rstrip(",;").isdigit()
+            ],
+            resolver,
+        )
 
     entries: list[IndexEntry] = []
     max_wrap_dy = max(14.0, median_size * 1.8)
     for col_spans in columns:
-        rows = [
-            r
-            for r in _merge_spans_into_rows(col_spans)
-            if not _is_margin_artifact(r, ph, median_size, top_rule_y=top_rule_y, bottom_rule_y=bot_rule_y)
-        ]
+        rows = _filtered_col_rows(col_spans, geom)
         if not rows:
             continue
 
@@ -1977,18 +2042,10 @@ def extract_glossary_text_from_pdf_page(
         for s in geom.spans
         if s[1] >= body_min_y and (bot_rule_y is None or s[1] < bot_rule_y - 2.0)
     ]
-    split_x = _detect_column_split(body_spans, pw, ph)
+    split_x = geom.col_splits[0] if (geom.col_splits and len(geom.col_splits) == 1) else _detect_column_split(body_spans, pw, ph)
     if split_x is not None:
-        left_rows = [
-            r
-            for r in _merge_spans_into_rows([s for s in body_spans if s[2] <= split_x + 4.0])
-            if not _is_margin_artifact(r, ph, median_size, top_rule_y=top_rule_y, bottom_rule_y=bot_rule_y)
-        ]
-        right_rows = [
-            r
-            for r in _merge_spans_into_rows([s for s in body_spans if s[0] >= split_x - 4.0])
-            if not _is_margin_artifact(r, ph, median_size, top_rule_y=top_rule_y, bottom_rule_y=bot_rule_y)
-        ]
+        left_rows = _filtered_col_rows([s for s in body_spans if s[2] <= split_x + 4.0], geom)
+        right_rows = _filtered_col_rows([s for s in body_spans if s[0] >= split_x - 4.0], geom)
         ordered = left_rows + right_rows
     else:
         ordered = [r for r in rows if r.y0 >= body_min_y - 1.0]
@@ -1997,7 +2054,7 @@ def extract_glossary_text_from_pdf_page(
         parts: list[str] = []
         prev_x1: float | None = None
         for sx0, sx1, stxt, ssz, sbold, _sit in r.spans:
-            t = _UNMAPPED_GLYPH_RE.sub("", stxt)
+            t = UNMAPPED_GLYPH_RE.sub("", stxt)
             if not t.strip():
                 continue
             if prev_x1 is not None and (sx0 - prev_x1) > max(1.6, ssz * 0.20) and parts and not parts[-1].endswith(" "):
@@ -2005,7 +2062,7 @@ def extract_glossary_text_from_pdf_page(
             clean = t.strip()
             parts.append(f"**{clean}**" if sbold and not r.is_bold else clean)
             prev_x1 = max(prev_x1, sx1) if prev_x1 is not None else sx1
-        line = _norm_ws("".join(parts))
+        line = norm_ws("".join(parts))
         return f"**{line}**" if (r.is_bold and line and not line.startswith("**")) else line
 
     out_lines: list[str] = []
@@ -2023,8 +2080,7 @@ def extract_glossary_text_from_pdf_page(
 
 
 def _chapter_header_html(title: str, group_title: str) -> str:
-    label = f"{group_title} · {title}" if (group_title and group_title != title) else title
-    return f'<h1 class="reader-chapter-title">{html.escape(label)}</h1>\n'
+    return f'<h1 class="reader-chapter-title">{html.escape(format_chapter_label(title, group_title))}</h1>\n'
 
 
 def _build_searchable_sentences(texts: list[str]) -> list[Sentence]:
@@ -2032,7 +2088,7 @@ def _build_searchable_sentences(texts: list[str]) -> list[Sentence]:
     sentences: list[Sentence] = []
     word_id = 0
     for raw in texts:
-        clean = _norm_ws(raw)
+        clean = norm_ws(raw)
         if not clean:
             continue
         wc = len(clean.split())
@@ -2181,7 +2237,7 @@ def _finalize_sidebar_toc(
     for lvl, raw_title, page_idx in entries:
         if not (0 <= page_idx < num_pages):
             continue
-        title = _norm_ws(str(raw_title))
+        title = norm_ws(str(raw_title))
         if not title or _PROMO_NOISE_RE.search(title):
             continue
         cleaned.append((1 if lvl <= 1 else 2, title, page_idx))
@@ -2248,7 +2304,7 @@ def _finalize_sidebar_toc(
 def _clean_raw_outline(raw_toc: list, num_pages: int) -> tuple[list[tuple[int, str, int]], dict[str, float]]:
     """Clean a raw PyMuPDF doc.get_toc() list and measure structural noise metrics."""
     valid = [
-        (int(lvl), _norm_ws(str(title)), int(page) - 1)
+        (int(lvl), norm_ws(str(title)), int(page) - 1)
         for lvl, title, page in raw_toc
         if title and 1 <= int(page) <= num_pages
     ]

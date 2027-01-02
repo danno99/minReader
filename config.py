@@ -420,8 +420,13 @@ def safe_filename_slug(
     return slug or fallback
 
 
+def format_chapter_label(title: str, group_title: str = "") -> str:
+    """Format a chapter/page divider title combining parent chapter group when distinct."""
+    if group_title and group_title != title:
+        return f"{group_title} · {title}"
+    return title
+
+
 def chapter_divider_label(chapter: Chapter) -> str:
     """Format a chapter/page divider title combining parent chapter group when distinct."""
-    if chapter.group_title and chapter.group_title != chapter.title:
-        return f"{chapter.group_title} · {chapter.title}"
-    return chapter.title
+    return format_chapter_label(chapter.title, chapter.group_title)

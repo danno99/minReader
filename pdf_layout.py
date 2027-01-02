@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import logging
 import re
@@ -14,23 +15,26 @@ from config import PDF_RENDER_DPI, is_original_language
 from models import Book, Chapter, MediaItem
 from pdf_code import CODE_RULE_LINE_RE, YAML_KV_RE, detect_code_language
 from pdf_profile import (
+    ADMONITION_BADGE_LABELS,
     PAGE_NUM_ONLY_RE,
     PIPE_RUNNING_MARGIN_RE,
     BookProfile,
     detect_pdf_margin_rules,
     effective_dark_pill_rect,
+    extract_badge_label_from_spans,
     get_clean_text_dict,
     get_or_build_book_profile,
     group_spans_into_rows,
+    is_left_of_icon,
     is_mono_font,
+    is_right_of_icon,
     is_running_margin_row,
     is_small_icon_rect,
-    is_visible_drawing,
-    iter_horizontal_rule_rects,
     iter_page_image_rects,
 )
 from storage import cache_write_lock, get_cached_pdf_doc, pdf_doc_lock
 from structured_pages import (
+    UNMAPPED_GLYPH_RE,
     IndexEntry,
     PageResolver,
     PageSpan,
@@ -44,6 +48,9 @@ from structured_pages import (
     extract_toc_from_pdf_page,
     is_bold_font,
     is_italic_font,
+    is_visible_drawing,
+    iter_horizontal_rule_rects,
+    norm_ws,
     render_index_chapter,
     render_toc_chapter,
 )
@@ -114,7 +121,6 @@ _SOFT_MATH_FONT_KEYWORDS = (
 )
 _MATH_OP_RE = re.compile(r"[=<>±×÷∑∫∮√∞≈≠≤≥∂∇∈∉∋∪∩⊂⊃⊆⊇∀∃⇒⇔^_]")
 _MATH_CHAR_RE = re.compile(r"[∑∫∮√∞≈≠≤≥∂∇∈∉∋∪∩⊂⊃⊆⊇∀∃⇒⇔±×÷⋅∙αβγδεζηθικλμνξπρστυφχψωΔΘΛΞΠΣΦΨΩ]")
-_GARBLED_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]")
 _BULLET_PREFIX_RE = re.compile(r"^([•▪▸◦‣●○■□❖➤➢✓✔]\s*|[–—\-*]\s+)(.+)$")
 _ORDERED_PREFIX_RE = re.compile(r"^(?:\((\d+)\)|(\d+)[.)])\s+(.*)$")
 _SUP_FOOTNOTE_RE = re.compile(r"^[\d,\s\-–—†‡*]+$")
@@ -160,7 +166,28 @@ _PREFIXED_ADMON_LINE_RE = re.compile(
     r"^\s*(?:#{1,6}\s+)?(?:\*{1,3}|_{1,3})?\s*(?:note|tip|hint|warning|caution|important)\s*:\s*",
     re.IGNORECASE,
 )
-_WS_RE = re.compile(r"\s+")
+_ALPHA_WORD_RE = re.compile(r"[a-z0-9]+")
+_BQ_PREFIX_RE = re.compile(r"^\s*>\s?")
+_MD_LEAD_PUNCT_RE = re.compile(r"^[#*_`\s]+")
+_MD_TRIM_PUNCT_RE = re.compile(r"^[#*_`\s]+|[*_`\s]+$")
+_BQ_ADMON_REPLACE_RE = re.compile(
+    r"(^\s*>\s*(?:#{1,6}\s+)?(?:\*{1,3}|_{1,3})?)(?:note|tip|hint|warning|caution|important)\b",
+    re.IGNORECASE,
+)
+_HR_LINE_RE = re.compile(r"^[-_*]{3,}$")
+
+
+def _rect_overlap_ratio(a: pymupdf.Rect, b: pymupdf.Rect, *, denom: str = "min") -> float:
+    inter = a & b
+    if inter.is_empty:
+        return 0.0
+    if denom == "a":
+        d = max(1.0, a.get_area())
+    elif denom == "b":
+        d = max(1.0, b.get_area())
+    else:
+        d = max(1.0, min(a.get_area(), b.get_area()))
+    return inter.get_area() / d
 
 
 @dataclass(slots=True)
@@ -190,7 +217,7 @@ class PagePlan:
     mode: str  # "blank"|"direct-toc"|"direct-index"|"direct-glossary"|"direct-regions"|"hybrid-tables"|"translate-regions"|"vision-toc"|"vision-index"|"vision-page"
     regions: list[PageRegion] = field(default_factory=list)
     table_crops: list[tuple[int, bytes]] = field(default_factory=list)
-    img_items: list[tuple[str, str]] = field(default_factory=list)
+    img_items: list[str] = field(default_factory=list)
     img_hints: list[str] = field(default_factory=list)
     img_rects: list[pymupdf.Rect] = field(default_factory=list)
     admonition_hints: list[str] = field(default_factory=list)
@@ -556,12 +583,26 @@ def classify_page_rows(
     prose_rows: list[tuple[float, float, float, float]] = []
     row_is_prose: list[bool] = []
     row_is_caption_line: list[bool] = []
+    if diagram_box_rects:
+        dr_sorted = sorted(diagram_box_rects, key=lambda dr: dr.y0)
+        dr_y0s = [dr.y0 for dr in dr_sorted]
+        max_dr_h = max(dr.height for dr in dr_sorted)
+    else:
+        dr_sorted = []
+        dr_y0s = []
+        max_dr_h = 0.0
     for r_idx, (rx0, ry0, rx1, ry1, rtxt, rsz, rbold) in enumerate(page_rows):
         in_margin = ry1 < ph * 0.09 or ry0 > ph * 0.91
         max_seg = row_seg_lens[r_idx] if r_idx < len(row_seg_lens) else len(rtxt)
         rcx, rcy = (rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5
-        in_diagram_box = bool(diagram_box_rects) and (rx1 - rx0) < pw * 0.60 and any(
-            dr.x0 - 2.0 <= rcx <= dr.x1 + 2.0 and dr.y0 - 2.0 <= rcy <= dr.y1 + 2.0 for dr in diagram_box_rects
+        if dr_sorted:
+            dr_lo = bisect.bisect_left(dr_y0s, ry0 - max_dr_h - 6.0)
+            dr_hi = bisect.bisect_right(dr_y0s, ry1 + 6.0)
+            dr_window = dr_sorted[dr_lo:dr_hi]
+        else:
+            dr_window = ()
+        in_diagram_box = bool(dr_window) and (rx1 - rx0) < pw * 0.60 and any(
+            dr.x0 - 2.0 <= rcx <= dr.x1 + 2.0 and dr.y0 - 2.0 <= rcy <= dr.y1 + 2.0 for dr in dr_window
         )
         is_caption = bool(CAPTION_PREFIX_RE.match(rtxt)) and not bool(FIG_PROSE_REF_RE.match(rtxt))
         is_caption_cont = (
@@ -584,8 +625,8 @@ def classify_page_rows(
             and (ry0 - page_rows[r_idx - 1][3]) <= 16.0
             and rtxt.endswith((".", "?", "!", ":", "”", '"'))
         )
-        near_drawing = bool(diagram_box_rects) and any(
-            dr.y1 >= ry0 - 6.0 and dr.y0 <= ry1 + 6.0 for dr in diagram_box_rects
+        near_drawing = bool(dr_window) and any(
+            dr.y1 >= ry0 - 6.0 and dr.y0 <= ry1 + 6.0 for dr in dr_window
         )
         is_heading = (
             not in_diagram_box
@@ -654,10 +695,8 @@ def _extract_figures_and_icons(
                     continue
             raster_rects.append(vis_rect)
             merged_cluster = None
-            vis_area = max(1.0, vis_rect.get_area())
             for cl in raster_clusters:
-                inter = vis_rect & cl["rect"]
-                if not inter.is_empty and inter.get_area() / min(vis_area, max(1.0, cl["rect"].get_area())) >= 0.45:
+                if _rect_overlap_ratio(vis_rect, cl["rect"], denom="min") >= 0.45:
                     merged_cluster = cl
                     break
             if merged_cluster is not None:
@@ -679,14 +718,20 @@ def _extract_figures_and_icons(
         drawings = []
         body_drawings = []
 
+    nonempty_spans_y = sorted((s for s in spans if s[4].strip()), key=lambda s: s[1])
+    span_y0s = [s[1] for s in nonempty_spans_y]
+    max_span_h = max((s[3] - s[1] for s in nonempty_spans_y), default=0.0)
+
     def _is_vector_bullet_dot(dr: pymupdf.Rect) -> bool:
         """Return True for tiny glyph-sized vector bullet dots/squares/circles (e.g. Chrome/HTML-to-PDF lists)."""
-        if dr.width > 9.0 or dr.height > 9.0:
+        if dr.width > 9.0 or dr.height > 9.0 or not nonempty_spans_y:
             return False
         cy = (dr.y0 + dr.y1) * 0.5
+        lo = bisect.bisect_left(span_y0s, cy - max_span_h - 4.0)
+        hi = bisect.bisect_right(span_y0s, cy + 4.0)
         return any(
-            s[1] - 4.0 <= cy <= s[3] + 4.0 and (dr.x1 - 2.0) <= s[0] <= (dr.x1 + 30.0) and s[4].strip()
-            for s in spans
+            s[1] - 4.0 <= cy <= s[3] + 4.0 and (dr.x1 - 2.0) <= s[0] <= (dr.x1 + 30.0)
+            for s in nonempty_spans_y[lo:hi]
         )
 
     # Exclude vector bullet dots from body_drawings before clustering so nested bullet columns
@@ -726,16 +771,12 @@ def _extract_figures_and_icons(
             max_aspect = 8.5 if rect.height < 16.0 else 2.4
             if not (0.40 <= aspect <= max_aspect):
                 return None
-            if any(r[2] <= rect.x0 + 2.0 and r[3] >= rect.y0 - 4.0 and r[1] <= rect.y1 + 4.0 for r in page_rows):
+            if any(is_left_of_icon(rect, r[2], r[1], r[3]) for r in page_rows):
                 return None
             near_right = [
                 r
                 for r in page_rows
-                if (rect.x1 - 8.0) <= r[0] <= (rect.x1 + 96.0)
-                and r[0] >= rect.x0 + rect.width * 0.50
-                and r[3] >= rect.y0 - 12.0
-                and r[1] <= rect.y1 + 20.0
-                and len(r[4]) >= 8
+                if len(r[4]) >= 8 and is_right_of_icon(rect, r[0], r[1], r[3])
             ]
             if not near_right:
                 return None
@@ -839,39 +880,19 @@ def _extract_figures_and_icons(
     except Exception:
         clusters = []
 
-    # Composite raster figures via page.get_pixmap(..., alpha=False) for exact PDF color/mask fidelity + QR quiet zone.
-    seen_raster_hashes: set[str] = set()
-    for cl in raster_clusters:
+    # Defer raster figure get_pixmap/PNG encoding until after Tier 1/Tier 2 vector bands and tables
+    # decide which rasters are superseded.
+    pending_rasters: list[tuple[str, pymupdf.Rect, dict]] = []
+    for cl_i, cl in enumerate(raster_clusters):
         xref = int(cl.get("xref") or 0)
         if xref and xref in seen_xrefs:
             continue
         if xref:
             seen_xrefs.add(xref)
         img_rect = cl["rect"]
-        try:
-            nat_dpi = max(
-                cl["max_w"] / max(1.0, img_rect.width),
-                cl["max_h"] / max(1.0, img_rect.height),
-            ) * 72.0
-            target_dpi = min(192, max(144, round(nat_dpi)))
-            rpix = page.get_pixmap(dpi=target_dpi, clip=img_rect, alpha=False)
-            allow_quiet_pad = (img_rect.get_area() / page_area) <= 0.65
-            png_bytes = trim_pixmap_margins(
-                rpix,
-                pad=(12 if allow_quiet_pad else 0),
-                min_ink_pixels=12,
-                ensure_white_quiet_zone=allow_quiet_pad,
-            )
-        except Exception:
-            png_bytes = None
-        if not png_bytes:
-            continue
-        r_hash = hashlib.sha1(png_bytes).hexdigest()[:8]
-        if r_hash in seen_raster_hashes:
-            continue
-        seen_raster_hashes.add(r_hash)
-        mid = _store_image("img", png_bytes, img_rect, img_rect)
-        raster_entries.append((img_rect, mid))
+        placeholder_id = f"__pending_raster_{cl_i}"
+        pending_rasters.append((placeholder_id, img_rect, cl))
+        raster_entries.append((img_rect, placeholder_id))
 
     # Tier 1 (Caption-Anchored Band Extraction) & Tier 2 (Prose-Bounded Slot Union) for vector/composite diagrams.
     vec_candidates: list[tuple[pymupdf.Rect, list[str]]] = []
@@ -968,11 +989,14 @@ def _extract_figures_and_icons(
         pymupdf.Rect(rc)
         for rc in clusters
         if not ((rc.width < 8.0 and rc.height < 8.0) or (rc.width >= pw * 0.45 and rc.height <= 3.0))
-        and not any(
-            not (rc & cov).is_empty and (rc & cov).get_area() / max(1.0, rc.get_area()) > 0.50
-            for cov in tier1_covered
-        )
+        and not any(_rect_overlap_ratio(rc, cov, denom="a") > 0.50 for cov in tier1_covered)
     ]
+    b_sorted = sorted(boundary_ys, key=lambda b: b[0])
+    b_y0s = [b[0] for b in b_sorted]
+    max_b_h = max((b[1] - b[0] for b in b_sorted), default=0.0)
+    p_sorted = sorted(prose_rows, key=lambda p: p[1])
+    p_y0s = [p[1] for p in p_sorted]
+    max_p_h = max((p[3] - p[1] for p in p_sorted), default=0.0)
 
     def _can_merge_slot(a: pymupdf.Rect, b: pymupdf.Rect) -> bool:
         uy0, uy1 = min(a.y0, b.y0), max(a.y1, b.y1)
@@ -980,13 +1004,21 @@ def _extract_figures_and_icons(
         v_gap = max(a.y0, b.y0) - min(a.y1, b.y1)
         if v_gap > 44.0:
             return False
-        if v_gap > 0.0:
+        if v_gap > 0.0 and b_sorted:
             low_y, high_y = min(a.y1, b.y1), max(a.y0, b.y0)
-            if any(by1 > low_y - 1.0 and by0 < high_y + 1.0 for by0, by1 in boundary_ys):
+            b_lo = bisect.bisect_left(b_y0s, low_y - max_b_h - 1.0)
+            b_hi = bisect.bisect_right(b_y0s, high_y + 1.0)
+            if any(by1 > low_y - 1.0 and by0 < high_y + 1.0 for by0, by1 in b_sorted[b_lo:b_hi]):
                 return False
-        return not any(
-            p[3] > uy0 + 4.0 and p[1] < uy1 - 4.0 and p[2] > ux0 + 2.0 and p[0] < ux1 - 2.0 for p in prose_rows
-        )
+        if p_sorted:
+            p_lo = bisect.bisect_left(p_y0s, uy0 - max_p_h + 4.0)
+            p_hi = bisect.bisect_right(p_y0s, uy1 - 4.0)
+            if any(
+                p[3] > uy0 + 4.0 and p[1] < uy1 - 4.0 and p[2] > ux0 + 2.0 and p[0] < ux1 - 2.0
+                for p in p_sorted[p_lo:p_hi]
+            ):
+                return False
+        return True
 
     merged_t2 = sorted(tier2_clusters, key=lambda r: (r.y0, r.x0))
     changed = True
@@ -1000,8 +1032,12 @@ def _extract_figures_and_icons(
             cur = pymupdf.Rect(merged_t2[i])
             used[i] = True
             for j in range(i + 1, len(merged_t2)):
-                if not used[j] and _can_merge_slot(cur, merged_t2[j]):
-                    nxt = merged_t2[j]
+                if used[j]:
+                    continue
+                nxt = merged_t2[j]
+                if nxt.y0 - cur.y1 > 44.0:
+                    break
+                if _can_merge_slot(cur, nxt):
                     cur = pymupdf.Rect(
                         min(cur.x0, nxt.x0),
                         min(cur.y0, nxt.y0),
@@ -1011,7 +1047,7 @@ def _extract_figures_and_icons(
                     used[j] = True
                     changed = True
             next_t2.append(cur)
-        merged_t2 = next_t2
+        merged_t2 = sorted(next_t2, key=lambda r: (r.y0, r.x0)) if changed else next_t2
 
     span_mono_boxes: list[tuple[float, float, float, float, int, bool]] | None = None
 
@@ -1169,7 +1205,7 @@ def _extract_figures_and_icons(
                     merged = lines[0]
                     for nxt in lines[1:]:
                         merged = join_prose_lines(merged, nxt)
-                    return _escape_md_angles(_WS_RE.sub(" ", merged).strip().replace("|", "\\|"))
+                    return _escape_md_angles(norm_ws(merged).replace("|", "\\|"))
 
                 # Split unruled multi-row blocks (e.g. a 2-row table where Row 1 holds N parallel lines per column).
                 expanded_rows: list[list[str | None]] = []
@@ -1214,7 +1250,7 @@ def _extract_figures_and_icons(
                                 if col_bounds[ci][0] - 4.0 <= scx <= col_bounds[ci][1] + 4.0
                                 else min(abs(scx - col_bounds[ci][0]), abs(scx - col_bounds[ci][1])),
                             )
-                            tok = _escape_md_angles(_WS_RE.sub(" ", s[4]).strip().replace("|", "\\|"))
+                            tok = _escape_md_angles(norm_ws(s[4]).replace("|", "\\|"))
                             if tok:
                                 hdr_cells[best_ci] = f"{hdr_cells[best_ci]} {tok}".strip() if hdr_cells[best_ci] else tok
                         if sum(1 for c in hdr_cells if c) >= 2:
@@ -1347,11 +1383,7 @@ def _extract_figures_and_icons(
     for rect in merged_t2:
         if rect.width < 48 or rect.height < 14 or rect.get_area() < 1800:
             continue
-        inner_drs = [
-            dr
-            for dr in non_rule_drawings
-            if not (rect & dr).is_empty and (rect & dr).get_area() / max(1.0, dr.get_area()) > 0.5
-        ]
+        inner_drs = [dr for dr in non_rule_drawings if _rect_overlap_ratio(rect, dr, denom="b") > 0.5]
         sub_count = len(inner_drs)
         if inner_drs and all(dr.width <= 10.0 and dr.height <= 10.0 for dr in inner_drs):
             continue
@@ -1360,12 +1392,12 @@ def _extract_figures_and_icons(
             continue
         if (rect.get_area() / page_area) > 0.72 and _clip_text_len(spans, rect) > 120:
             continue
-        if any(not (rect & tr).is_empty and (rect & tr).get_area() / max(1.0, rect.get_area()) > 0.45 for tr in table_rects):
+        if any(_rect_overlap_ratio(rect, tr, denom="a") > 0.45 for tr in table_rects):
             continue
         overlapping_rasters = [
             (rr, mid)
             for rr, mid in raster_entries
-            if not (rect & rr).is_empty and (rect & rr).get_area() / max(1.0, min(rect.get_area(), rr.get_area())) > 0.40
+            if _rect_overlap_ratio(rect, rr, denom="min") > 0.40
         ]
         if overlapping_rasters and sum(rr.get_area() for rr, _m in overlapping_rasters) >= rect.get_area() * 0.65:
             continue
@@ -1377,8 +1409,7 @@ def _extract_figures_and_icons(
                     for d in body_drawings
                     if (dr := d.get("rect")) is not None
                     and not (dr.width >= pw * 0.45 and dr.height <= 3.0)
-                    and not (rect & dr).is_empty
-                    and (rect & dr).get_area() / max(1.0, dr.get_area()) > 0.5
+                    and _rect_overlap_ratio(rect, dr, denom="b") > 0.5
                 ]
                 # Single fill-only vector glyph outline at the very top of a page above all body text
                 # (e.g. cursive "Glossary" / "Index" opener heading under a rule) is decorative typography, not a figure.
@@ -1394,9 +1425,7 @@ def _extract_figures_and_icons(
                 sub_items = sum(
                     len(d.get("items") or ())
                     for d in body_drawings
-                    if (dr := d.get("rect")) is not None
-                    and not (rect & dr).is_empty
-                    and (rect & dr).get_area() / max(1.0, dr.get_area()) > 0.5
+                    if (dr := d.get("rect")) is not None and _rect_overlap_ratio(rect, dr, denom="b") > 0.5
                 )
                 if sub_items < 4:
                     continue
@@ -1453,13 +1482,48 @@ def _extract_figures_and_icons(
         _store_image("vec", png_bytes, ink_rect, band_rect)
 
     if extracted_tables:
+        for placeholder_id, img_rect, _cl in pending_rasters:
+            if placeholder_id in superseded_ids:
+                continue
+            for tbl in extracted_tables:
+                if _rect_overlap_ratio(img_rect, tbl.rect, denom="min") > 0.40:
+                    superseded_ids.add(placeholder_id)
+                    break
         for y0, x0, y1, x1, mid, _band_r in positioned:
             f_rect = pymupdf.Rect(x0, y0, x1, y1)
             for tbl in extracted_tables:
-                inter = f_rect & tbl.rect
-                if not inter.is_empty and inter.get_area() / max(1.0, min(f_rect.get_area(), tbl.rect.get_area())) > 0.40:
+                if _rect_overlap_ratio(f_rect, tbl.rect, denom="min") > 0.40:
                     superseded_ids.add(mid)
                     break
+
+    # Render only non-superseded raster figures (avoids get_pixmap/PNG work discarded by vector composites/tables).
+    seen_raster_hashes: set[str] = set()
+    for placeholder_id, img_rect, cl in pending_rasters:
+        if placeholder_id in superseded_ids:
+            continue
+        try:
+            nat_dpi = max(
+                cl["max_w"] / max(1.0, img_rect.width),
+                cl["max_h"] / max(1.0, img_rect.height),
+            ) * 72.0
+            target_dpi = min(192, max(144, round(nat_dpi)))
+            rpix = page.get_pixmap(dpi=target_dpi, clip=img_rect, alpha=False)
+            allow_quiet_pad = (img_rect.get_area() / page_area) <= 0.65
+            png_bytes = trim_pixmap_margins(
+                rpix,
+                pad=(12 if allow_quiet_pad else 0),
+                min_ink_pixels=12,
+                ensure_white_quiet_zone=allow_quiet_pad,
+            )
+        except Exception:
+            png_bytes = None
+        if not png_bytes:
+            continue
+        r_hash = hashlib.sha1(png_bytes).hexdigest()[:8]
+        if r_hash in seen_raster_hashes:
+            continue
+        seen_raster_hashes.add(r_hash)
+        _store_image("img", png_bytes, img_rect, img_rect)
 
     if superseded_ids:
         positioned = [p for p in positioned if p[4] not in superseded_ids]
@@ -1587,7 +1651,8 @@ def _extract_page_regions(
     admonitions: list[tuple[pymupdf.Rect, str]],
     all_icon_rects: list[pymupdf.Rect],
     *,
-    has_raw_images: bool = True,
+    spans: list[PageSpan] = (),  # type: ignore[assignment]
+    painted_img_rects: list[pymupdf.Rect] | None = None,
     out_callout: list[bool] | None = None,
     out_reason: list[str] | None = None,
 ) -> list[PageRegion] | None:
@@ -1676,7 +1741,7 @@ def _extract_page_regions(
                 if not s_strip:
                     continue
                 total_chars += len(s_strip)
-                garbled_chars += len(_GARBLED_CHAR_RE.findall(s_strip))
+                garbled_chars += len(UNMAPPED_GLYPH_RE.findall(s_strip))
                 math_chars += len(_MATH_CHAR_RE.findall(s_strip))
                 if not is_mono:
                     rz = round(sz * 2) / 2
@@ -1827,7 +1892,7 @@ def _extract_page_regions(
         )
         first_box_txt = "".join(s[0] for s in box_raw[0][4]).strip() if box_raw else ""
         norm_first = first_box_txt.rstrip(":!").lower()
-        is_known_label = norm_first in ("note", "tip", "warning", "caution", "important")
+        is_known_label = norm_first in ADMONITION_BADGE_LABELS
         if (
             not has_extra_draw
             and len(box_raw) >= 2
@@ -2178,12 +2243,7 @@ def _extract_page_regions(
                 or any(not (dr & ir).is_empty for ir in all_icon_rects)
             ):
                 continue
-            badge_txt = ""
-            try:
-                badge_txt = "".join(page.get_text("text", clip=dr + (-2, -2, 2, 2)).split()).rstrip(":!").lower()
-            except Exception:
-                pass
-            explicit_lbl = badge_txt.title() if badge_txt in ("note", "tip", "warning", "caution", "important") else ""
+            explicit_lbl = extract_badge_label_from_spans(spans, dr)
             # Check if this pill is registered in BookProfile.icons (honors Warning/Tip/Ignore overrides!).
             matched_entry, _chint = profile.match_icon(page, dr, 0)
             if matched_entry is not None and (not explicit_lbl or matched_entry.source == "user" or matched_entry.role == "Ignore"):
@@ -2247,21 +2307,18 @@ def _extract_page_regions(
             all_prose_boxes = [(ln[0], ln[1], ln[2], ln[3]) for ln, is_c in zip(merged, line_is_code) if not is_c]
 
     def _beside_icon(lx0: float, ly0: float, ly1: float) -> bool:
-        return bool(all_icon_rects) and any(
-            (ir.x1 - 8.0) <= lx0 <= (ir.x1 + 96.0)
-            and lx0 >= (ir.x0 + ir.width * 0.50)
-            and ly1 >= (ir.y0 - 12.0)
-            and ly0 <= (ir.y1 + 20.0)
-            for ir in all_icon_rects
-        )
+        return bool(all_icon_rects) and any(is_right_of_icon(ir, lx0, ly0, ly1) for ir in all_icon_rects)
 
     def _in_shaded_callout_box(bx0: float, by0: float, bx1: float, by1: float) -> bool:
         cx, cy = (bx0 + bx1) * 0.5, (by0 + by1) * 0.5
         return any(cr.x0 - 2.0 <= cx <= cr.x1 + 2.0 and cr.y0 - 2.0 <= cy <= cr.y1 + 2.0 for cr, _lbl in direct_shaded_callouts)
 
     probe_boxes = [b for b in all_prose_boxes if not _beside_icon(b[0], b[1], b[3]) and not _in_shaded_callout_box(*b)]
-    # Skip expensive 72-DPI page rasterization on clean digital pages with neither raster images nor left-margin vectors.
+    # Skip expensive 72-DPI page rasterization unless an unaccounted raster image or left-margin drawing
+    # actually overlaps or sits immediately left of a prose probe box.
     has_left_margin_draws = False
+    has_prose_bg_img = False
+    has_left_margin_img = False
     if probe_boxes and drawings:
         left_vis_rects = [
             dr
@@ -2279,9 +2336,30 @@ def _extract_page_regions(
                 if (bx1 - bx0) >= 60.0
                 for dr in left_vis_rects
             )
-    if probe_boxes and (has_raw_images or has_left_margin_draws):
+    if probe_boxes:
+        eff_img_rects = (
+            [rr for rr, _xr, _iw, _ih in iter_page_image_rects(page, min_px=1)]
+            if painted_img_rects is None
+            else painted_img_rects
+        )
+        unaccounted_img_rects = [ir for ir in eff_img_rects if not _inside_accounted(ir)] if eff_img_rects else []
+        if unaccounted_img_rects:
+            has_prose_bg_img = any(
+                ir.x0 <= bx1 + 2.0 and ir.x1 >= bx0 - 2.0 and ir.y0 <= by1 + 2.0 and ir.y1 >= by0 - 2.0
+                for bx0, by0, bx1, by1 in probe_boxes
+                for ir in unaccounted_img_rects
+            )
+            has_left_margin_img = any(
+                (bx0 - 44.0) <= ir.x1 and ir.x0 <= (bx0 - 2.0) and ir.y1 >= by0 and ir.y0 <= by1
+                for bx0, by0, bx1, by1 in probe_boxes
+                if (bx1 - bx0) >= 60.0
+                for ir in unaccounted_img_rects
+            )
+    if probe_boxes and (has_prose_bg_img or has_left_margin_img or has_left_margin_draws):
         shaded, unextracted_ink = inspect_prose_page_pixels(
-            page, probe_boxes, check_left_ink=has_left_margin_draws
+            page,
+            probe_boxes,
+            check_left_ink=(has_left_margin_draws or has_left_margin_img),
         )
     else:
         shaded, unextracted_ink = False, False
@@ -2318,13 +2396,19 @@ def _extract_page_regions(
         and dr.width <= 9.0
         and dr.height <= 9.0
     ]
+    vec_bullets_sorted = sorted(
+        (((br.y0 + br.y1) * 0.5, br) for br in vec_bullet_rects),
+        key=lambda item: item[0],
+    )
+    vec_bullet_cys = [item[0] for item in vec_bullets_sorted]
     vec_bullet_min_x0: float | None = None
 
     def _has_vec_bullet(lx0: float, ly0: float, ly1: float) -> bool:
-        return bool(vec_bullet_rects) and any(
-            (ly0 - 4.0) <= (br.y0 + br.y1) * 0.5 <= (ly1 + 4.0) and (br.x1 - 2.0) <= lx0 <= (br.x1 + 30.0)
-            for br in vec_bullet_rects
-        )
+        if not vec_bullets_sorted:
+            return False
+        lo = bisect.bisect_left(vec_bullet_cys, ly0 - 4.0)
+        hi = bisect.bisect_right(vec_bullet_cys, ly1 + 4.0)
+        return any((br.x1 - 2.0) <= lx0 <= (br.x1 + 30.0) for _cy, br in vec_bullets_sorted[lo:hi])
 
     def _plain_with_gaps(sp_list: list[tuple[str, float, bool, bool, bool, float, float]]) -> str:
         out: list[str] = []
@@ -2529,10 +2613,7 @@ def _extract_page_regions(
             return sum(len(s[0].strip()) for s in sp_list if s[1] >= min_sz_thresh) / non_ws_total
 
         beside_unused_admon = bool(admonitions) and any(
-            ai not in used_admon_indices
-            and (ar.x1 - 8.0) <= x0 <= (ar.x1 + 96.0)
-            and x0 >= (ar.x0 + ar.width * 0.50)
-            and (ar.y0 - 12.0) <= y0 <= (ar.y1 + 20.0)
+            ai not in used_admon_indices and is_right_of_icon(ar, x0, y0, y0)
             for ai, (ar, _albl) in enumerate(admonitions)
         )
         heading_kind: str | None = None
@@ -2651,18 +2732,14 @@ def _extract_page_regions(
             for ai, (ar, albl) in enumerate(admonitions):
                 if ai in used_admon_indices:
                     continue
-                if (
-                    (ar.x1 - 8.0) <= x0 <= (ar.x1 + 96.0)
-                    and x0 >= (ar.x0 + ar.width * 0.50)
-                    and (ar.y0 - 12.0) <= y0 <= (ar.y1 + 20.0)
-                ):
+                if is_right_of_icon(ar, x0, y0, y0):
                     matched_admon = (ai, albl)
                     break
             if matched_admon is not None:
                 ai, albl = matched_admon
                 used_admon_indices.add(ai)
                 active_admon_x0 = x0
-                if plain.strip().rstrip(":!").lower() in ("note", "tip", "warning", "caution", "important"):
+                if plain.strip().rstrip(":!").lower() in ADMONITION_BADGE_LABELS:
                     q_md = f"> **{plain.strip().rstrip(':!').title()}**"
                 elif UNBOXED_CALLOUT_RE.match(plain):
                     q_md = f"> {line_md}"
@@ -2795,7 +2872,7 @@ def prepare_pdf_page_plan(
     vision_page_rect: pymupdf.Rect | None = None
     vision_rows: list[tuple[float, float, float, float, str, float, bool]] = []
     vision_callout_probe: list[bool] = []
-    img_items: list[tuple[str, str]] = []
+    img_items: list[str] = []
     img_hints: list[str] = []
     img_rects: list[pymupdf.Rect] = []
     admon_hints: list[str] = []
@@ -2903,7 +2980,7 @@ def prepare_pdf_page_plan(
             )
             if not has_content:
                 return PagePlan(mode="blank", profile=profile)
-            img_items = [("image", f.media_id) for f in figures]
+            img_items = [f.media_id for f in figures]
             img_rects = [f.ink_rect for f in figures] + list(all_icon_rects)
 
             if admonitions:
@@ -2916,10 +2993,7 @@ def prepare_pdf_page_plan(
                     adj = [
                         r
                         for r in sorted_rows
-                        if (ar.x1 - 8.0) <= r[0] <= (ar.x1 + 96.0)
-                        and r[0] >= ar.x0 + ar.width * 0.50
-                        and r[3] >= ar.y0 - 12.0
-                        and r[1] <= min(ar.y1 + 20.0, next_y0)
+                        if is_right_of_icon(ar, r[0], r[1], r[3], max_y1=next_y0)
                     ]
                     lead = ""
                     full_callout = ""
@@ -2936,7 +3010,7 @@ def prepare_pdf_page_plan(
                             c_lines.append(r[4])
                             prev_ry1 = r[3]
                             prev_rh = max(8.0, r[3] - r[1])
-                        lead = _WS_RE.sub(" ", c_lines[0]).strip()[:72]
+                        lead = norm_ws(c_lines[0])[:72]
                     admon_hints.append(
                         f'{lbl} ({band}, ~{pct}% down, starts with "{lead}")' if lead else f"{lbl} ({band}, ~{pct}% down)"
                     )
@@ -2945,6 +3019,11 @@ def prepare_pdf_page_plan(
 
             if use_text_layer and not uncaptured_fig_gap:
                 vision_reason: list[str] = []
+                painted_img_rects = (
+                    [rr for rr, _xr, _iw, _ih in iter_page_image_rects(page, raw_images=raw_images, min_px=1)]
+                    if raw_images
+                    else []
+                )
                 regions = _extract_page_regions(
                     page,
                     page_idx,
@@ -2955,7 +3034,8 @@ def prepare_pdf_page_plan(
                     extracted_tables,
                     admonitions,
                     all_icon_rects,
-                    has_raw_images=bool(raw_images),
+                    spans=spans,
+                    painted_img_rects=painted_img_rects,
                     out_callout=vision_callout_probe,
                     out_reason=vision_reason,
                 )
@@ -3084,11 +3164,11 @@ def crop_vlm_figure_boxes(
     md_text: str,
     clip_rect: pymupdf.Rect,
     *,
-    existing_img_items: list[tuple[str, str]] | None = None,
+    existing_img_items: list[str] | None = None,
     existing_rects: list[pymupdf.Rect] | None = None,
-) -> tuple[str, list[tuple[str, str]]]:
+) -> tuple[str, list[str]]:
     """Tier 3 fallback/supplement: crop VLM-reported [[FIGURE_BOX: ymin, xmin, ymax, xmax]] regions at 150 DPI."""
-    all_img_items: list[tuple[str, str]] = list(existing_img_items or ())
+    all_img_items: list[str] = list(existing_img_items or ())
     matches = list(FIGURE_BOX_RE.finditer(md_text))
     if not matches:
         return ANY_FIGURE_BOX_RE.sub("", md_text), all_img_items
@@ -3121,11 +3201,11 @@ def crop_vlm_figure_boxes(
             pass
         page_raster_rects = [rr for rr, _xr, _iw, _ih in iter_page_image_rects(page, min_px=32)]
 
-        md_tokens = re.findall(r"[a-z0-9]+", ANY_FIGURE_BOX_RE.sub(" ", md_text).lower())
+        md_tokens = _ALPHA_WORD_RE.findall(ANY_FIGURE_BOX_RE.sub(" ", md_text).lower())
         md_token_set = {t for t in md_tokens if len(t) >= 4}
         md_4grams = {tuple(md_tokens[k : k + 4]) for k in range(max(0, len(md_tokens) - 3))}
         md_code_blob = "\n".join(
-            re.sub(r"\s+", " ", blk_body).strip().lower()
+            norm_ws(blk_body).lower()
             for _kind, blk_body in _split_md_blocks(md_text)
             if _kind == "code"
         )
@@ -3138,10 +3218,10 @@ def crop_vlm_figure_boxes(
                     continue
                 rcx, rcy = (row[0] + row[2]) * 0.5, (row[1] + row[3]) * 0.5
                 if r.x0 - 2.0 <= rcx <= r.x1 + 2.0 and r.y0 - 2.0 <= rcy <= r.y1 + 2.0:
-                    norm_row = re.sub(r"\s+", " ", row[4]).strip().lower()
+                    norm_row = norm_ws(row[4]).lower()
                     if norm_row:
                         box_rows_txt.append(norm_row)
-                    box_tokens.extend(re.findall(r"[a-z0-9]+", norm_row))
+                    box_tokens.extend(_ALPHA_WORD_RE.findall(norm_row))
             if not has_raster and md_code_blob and box_rows_txt:
                 if sum(len(t) for t in box_rows_txt) >= 4 and all(t in md_code_blob for t in box_rows_txt):
                     return True
@@ -3261,7 +3341,7 @@ def crop_vlm_figure_boxes(
             seen_hashes.add(img_hash)
             accepted_rects.append(base_rect)
             media_id = register_page_media(book, page_idx, "vlm", idx, png_bytes, img_hash=img_hash)
-            all_img_items.append(("image", media_id))
+            all_img_items.append(media_id)
             added_any = True
             replacements.append((m.start(), m.end(), f"\n\n[[FIGURE_{len(all_img_items)}]]\n\n"))
 
@@ -3277,7 +3357,7 @@ def crop_vlm_figure_boxes(
     out_parts.append(md_text[pos:])
     updated_md = ANY_FIGURE_BOX_RE.sub("", "".join(out_parts))
     if added_any:
-        purge_page_media(book, page_idx, keep_ids={mid for _k, mid in all_img_items})
+        purge_page_media(book, page_idx, keep_ids=set(all_img_items))
     return updated_md, all_img_items
 
 
@@ -3330,11 +3410,11 @@ def _split_md_blocks(md_text: str) -> list[tuple[str, str]]:
 
 
 def _md_alpha_words(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9]+", text.lower())
+    return _ALPHA_WORD_RE.findall(text.lower())
 
 
 def _quote_body_words(bq_raw: str) -> list[str]:
-    inner = [re.sub(r"^\s*>\s?", "", ln) for ln in bq_raw.splitlines()]
+    inner = [_BQ_PREFIX_RE.sub("", ln) for ln in bq_raw.splitlines()]
     while inner and not inner[0].strip():
         inner.pop(0)
     if inner:
@@ -3357,21 +3437,15 @@ def _canonical_callout_label(kind: str) -> str:
 def _ensure_quote_label(bq_raw: str, label: str) -> str:
     lines = bq_raw.splitlines()
     for idx, ln in enumerate(lines):
-        content = re.sub(r"^\s*>\s?", "", ln).strip()
+        content = _BQ_PREFIX_RE.sub("", ln).strip()
         if not content:
             continue
-        plain_first = re.sub(r"^[#*_`\s]+", "", content)
+        plain_first = _MD_LEAD_PUNCT_RE.sub("", content)
         pm = CALLOUT_PREFIX_RE.match(plain_first)
         if pm:
             if _canonical_callout_label(pm.group(1)) == label:
                 return bq_raw
-            lines[idx] = re.sub(
-                r"(^\s*>\s*(?:#{1,6}\s+)?(?:\*{1,3}|_{1,3})?)(?:note|tip|hint|warning|caution|important)\b",
-                rf"\g<1>{label}",
-                ln,
-                count=1,
-                flags=re.IGNORECASE,
-            )
+            lines[idx] = _BQ_ADMON_REPLACE_RE.sub(rf"\g<1>{label}", ln, count=1)
             return "\n".join(lines)
         hm = _MD_HEADING_RE.match(content)
         if hm:
@@ -3391,8 +3465,7 @@ def strip_vision_margin_lines(md_text: str, margin_lines: list[str] | None = Non
     blocks = _split_md_blocks(md_text)
     if not blocks:
         return md_text
-    norm_margins = {_WS_RE.sub(" ", m).strip().lower() for m in (margin_lines or ()) if m and m.strip()}
-    hr_re = re.compile(r"^[-_*]{3,}$")
+    norm_margins = {norm_ws(m).lower() for m in (margin_lines or ()) if m and m.strip()}
 
     def _is_margin_block(kind: str, raw: str) -> bool:
         if kind in ("code", "quote"):
@@ -3400,23 +3473,23 @@ def strip_vision_margin_lines(md_text: str, margin_lines: list[str] | None = Non
         s = raw.strip()
         if "\n" in s or len(s) > 105:
             return False
-        plain = re.sub(r"^[#*_`\s]+|[*_`\s]+$", "", s).strip()
+        plain = _MD_TRIM_PUNCT_RE.sub("", s).strip()
         if not plain:
             return True
         if PAGE_NUM_ONLY_RE.match(plain) or PIPE_RUNNING_MARGIN_RE.match(plain):
             return True
-        return _WS_RE.sub(" ", plain).strip().lower() in norm_margins
+        return norm_ws(plain).lower() in norm_margins
 
     changed = False
     while blocks and _is_margin_block(*blocks[0]):
         blocks.pop(0)
         changed = True
-        if blocks and blocks[0][0] == "other" and hr_re.match(blocks[0][1].strip()):
+        if blocks and blocks[0][0] == "other" and _HR_LINE_RE.match(blocks[0][1].strip()):
             blocks.pop(0)
     while blocks and _is_margin_block(*blocks[-1]):
         blocks.pop()
         changed = True
-        if blocks and blocks[-1][0] == "other" and hr_re.match(blocks[-1][1].strip()):
+        if blocks and blocks[-1][0] == "other" and _HR_LINE_RE.match(blocks[-1][1].strip()):
             blocks.pop()
     return "\n\n".join(btxt for _bk, btxt in blocks) if changed else md_text
 
@@ -3447,7 +3520,7 @@ def _wrap_blocks_as_callout(span_blocks: list[tuple[str, str]], label: str) -> s
         out_lines.append(header_line)
         body_blocks = rest
     else:
-        plain_first = re.sub(r"^[#*_`\s]+", "", first_clean)
+        plain_first = _MD_LEAD_PUNCT_RE.sub("", first_clean)
         if not CALLOUT_PREFIX_RE.match(plain_first):
             out_lines.append(f"> **{label}**")
         body_blocks = span_blocks
@@ -3472,6 +3545,7 @@ def reconcile_vision_callouts(
     blocks = _split_md_blocks(md_text)
     if not blocks:
         return md_text
+    block_words = [_md_alpha_words(b[1]) for b in blocks]
     changed = False
 
     while True:
@@ -3492,7 +3566,7 @@ def reconcile_vision_callouts(
                 for e in range(s, min(n_b, s + 6)):
                     if e == qi or blocks[e][0] in ("quote", "code") or "[[FIGURE" in blocks[e][1]:
                         break
-                    acc_words.extend(_md_alpha_words(blocks[e][1]))
+                    acc_words.extend(block_words[e])
                     if len(acc_words) < max(8, int(len(bq_words) * 0.55)):
                         continue
                     if len(acc_words) > int(len(bq_words) * 1.45):
@@ -3514,13 +3588,15 @@ def reconcile_vision_callouts(
                     blocks[s - 1][0] == "heading"
                     or (blocks[s - 1][0] == "other" and "\n" not in blocks[s - 1][1].strip() and len(blocks[s - 1][1].strip()) <= 95)
                 ):
-                    h_words = _md_alpha_words(blocks[s - 1][1])
+                    h_words = block_words[s - 1]
                     if h_words and all(w in bq_words[:20] for w in h_words):
                         s -= 1
                 if s < qi:
                     blocks = blocks[:s] + [("quote", qraw)] + blocks[e + 1 : qi] + blocks[qi + 1 :]
+                    block_words = block_words[:s] + [block_words[qi]] + block_words[e + 1 : qi] + block_words[qi + 1 :]
                 else:
                     blocks = blocks[:s] + blocks[e + 1 :]
+                    block_words = block_words[:s] + block_words[e + 1 :]
                 changed = True
                 found_dup = True
                 break
@@ -3548,13 +3624,15 @@ def reconcile_vision_callouts(
                         matched_qi = qi
                         break
                 elif len(spec_words) < 10:
-                    if (sum(1 for w in spec_set if w in set(qw)) / max(1, len(spec_set))) >= 0.70:
+                    qw_set = set(qw)
+                    if (sum(1 for w in spec_set if w in qw_set) / max(1, len(spec_set))) >= 0.70:
                         matched_qi = qi
                         break
             if matched_qi is not None:
                 fixed_q = _ensure_quote_label(blocks[matched_qi][1], label)
                 if fixed_q != blocks[matched_qi][1]:
                     blocks[matched_qi] = ("quote", fixed_q)
+                    block_words[matched_qi] = _md_alpha_words(fixed_q)
                     changed = True
                 continue
 
@@ -3564,10 +3642,13 @@ def reconcile_vision_callouts(
                 if blocks[s][0] in ("quote", "code"):
                     continue
                 acc_words: list[str] = []
+                acc_set: set[str] = set()
                 for e in range(s, min(n_b, s + 6)):
                     if blocks[e][0] in ("quote", "code") or "[[FIGURE" in blocks[e][1]:
                         break
-                    acc_words.extend(_md_alpha_words(blocks[e][1]))
+                    ew = block_words[e]
+                    acc_words.extend(ew)
+                    acc_set.update(ew)
                     if len(acc_words) > max(12, int(len(spec_words) * 1.45)):
                         break
                     if spec_4grams and len(acc_words) >= 6:
@@ -3581,14 +3662,16 @@ def reconcile_vision_callouts(
                                 if best_wrap is None or score > best_wrap[0]:
                                     best_wrap = (score, s, e)
                     elif len(spec_words) < 10 and len(acc_words) >= max(4, int(len(spec_words) * 0.65)):
-                        ov = sum(1 for w in spec_set if w in set(acc_words)) / max(1, len(spec_set))
+                        ov = sum(1 for w in spec_set if w in acc_set) / max(1, len(spec_set))
                         if ov >= 0.75:
                             score = ov - 0.01 * (e - s)
                             if best_wrap is None or score > best_wrap[0]:
                                 best_wrap = (score, s, e)
             if best_wrap is not None:
                 _sc, s, e = best_wrap
-                blocks = blocks[:s] + [("quote", _wrap_blocks_as_callout(blocks[s : e + 1], label))] + blocks[e + 1 :]
+                wrapped_q = _wrap_blocks_as_callout(blocks[s : e + 1], label)
+                blocks = blocks[:s] + [("quote", wrapped_q)] + blocks[e + 1 :]
+                block_words = block_words[:s] + [_md_alpha_words(wrapped_q)] + block_words[e + 1 :]
                 changed = True
 
     return "\n\n".join(btxt for _bk, btxt in blocks) if changed else md_text

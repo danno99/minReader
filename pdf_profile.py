@@ -19,7 +19,13 @@ from llm import llm_classify_conventions_page_async
 from pdf_code import infer_book_code_languages
 from models import atomic_write_json, read_json_dict
 from storage import book_profile_path, cache_write_lock, get_cached_pdf_doc, pdf_doc_lock
-from structured_pages import PageSpan, collect_page_spans
+from structured_pages import (
+    TEXT_ONLY_DICT_FLAGS,
+    PageSpan,
+    collect_page_spans,
+    is_visible_drawing,
+    iter_horizontal_rule_rects,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +43,6 @@ def _get_conventions_lock(book_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _conventions_locks[key] = lock
     return lock
-
-TEXT_ONLY_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 
 MONO_FONT_KEYWORDS = (
     "mono", "courier", "consola", "menlo", "fira", "jetbrains", "inconsolata",
@@ -70,25 +74,47 @@ def is_mono_font(font: str, flags: int) -> bool:
     return any(kw in fl for kw in MONO_FONT_KEYWORDS)
 
 
-def is_visible_drawing(d: dict, pw: float, ph: float) -> bool:
-    """Return True if a PyMuPDF drawing dict paints visible ink (skips invisible paths and huge white backdrops)."""
-    dr = d.get("rect")
-    if dr is None:
-        return False
-    fill = d.get("fill")
-    stroke = d.get("color")
-    fill_op = d.get("fill_opacity")
-    stroke_op = d.get("stroke_opacity")
-    has_fill = fill is not None and (fill_op is None or float(fill_op) > 0.02)
-    has_stroke = stroke is not None and (stroke_op is None or float(stroke_op) > 0.02)
-    if not has_fill and not has_stroke:
-        return False
-    if not has_stroke and has_fill:
-        if all(float(c) >= 0.985 for c in fill):
-            return False
-        if dr.width >= pw * 0.90 and dr.height >= ph * 0.90 and all(float(c) >= 0.85 for c in fill):
-            return False
-    return True
+ADMONITION_BADGE_LABELS = frozenset({"note", "tip", "warning", "caution", "important"})
+
+
+def is_left_of_icon(rect: pymupdf.Rect, x1: float, y0: float, y1: float) -> bool:
+    """Return True if a text box sits immediately left of a candidate margin icon."""
+    return x1 <= rect.x0 + 2.0 and y1 >= rect.y0 - 4.0 and y0 <= rect.y1 + 4.0
+
+
+def is_right_of_icon(
+    rect: pymupdf.Rect,
+    x0: float,
+    y0: float,
+    y1: float,
+    *,
+    max_y1: float | None = None,
+) -> bool:
+    """Return True if a text box sits immediately right of a candidate margin icon."""
+    upper_y = rect.y1 + 20.0 if max_y1 is None else min(rect.y1 + 20.0, max_y1)
+    return (
+        (rect.x1 - 8.0) <= x0 <= (rect.x1 + 96.0)
+        and x0 >= rect.x0 + rect.width * 0.50
+        and y1 >= rect.y0 - 12.0
+        and y0 <= upper_y
+    )
+
+
+def extract_badge_label_from_spans(spans: list[PageSpan], rect: pymupdf.Rect) -> str:
+    """Extract an explicit Note/Tip/Warning/Caution/Important label from already-extracted page spans."""
+    pad_rect = rect + (-2, -2, 2, 2)
+    parts: list[str] = []
+    for sp in spans:
+        cx = (sp[0] + sp[2]) * 0.5
+        cy = (sp[1] + sp[3]) * 0.5
+        if pad_rect.x0 <= cx <= pad_rect.x1 and pad_rect.y0 <= cy <= pad_rect.y1:
+            txt = sp[4].strip()
+            if txt:
+                parts.append(txt)
+    if not parts:
+        return ""
+    norm = "".join(parts).replace(" ", "").rstrip(":!").lower()
+    return norm.title() if norm in ADMONITION_BADGE_LABELS else ""
 
 
 def iter_page_image_rects(
@@ -345,46 +371,20 @@ def group_spans_into_rows(
     return rows
 
 
-def iter_horizontal_rule_rects(
-    drawings: list[dict],
-    pw: float,
-    ph: float,
-    *,
-    max_height: float = 3.0,
-) -> list[tuple[float, float, float, float]]:
-    """Yield (x0, y0, x1, y1) for visible horizontal rules, unpacking batched multi-line PyMuPDF drawings."""
-    out: list[tuple[float, float, float, float]] = []
-    for d in drawings:
-        dr = d.get("rect")
-        if dr is None or not is_visible_drawing(d, pw, ph):
-            continue
-        if dr.height <= max_height:
-            out.append((dr.x0, dr.y0, dr.x1, dr.y1))
-            continue
-        for it in d.get("items") or ():
-            op = it[0] if it else ""
-            if op == "l" and len(it) >= 3:
-                p1, p2 = it[1], it[2]
-                if abs(p1.y - p2.y) <= 1.5:
-                    out.append((min(p1.x, p2.x), min(p1.y, p2.y), max(p1.x, p2.x), max(p1.y, p2.y)))
-            elif op == "re" and len(it) >= 2:
-                rr = it[1]
-                if rr.height <= max_height:
-                    out.append((rr.x0, rr.y0, rr.x1, rr.y1))
-    return out
-
-
 def detect_pdf_margin_rules(
     drawings: list[dict],
     row_bounds: list[tuple[float, float, str, float]],
     pw: float,
     ph: float,
     body_size: float,
+    *,
+    h_rules: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[float | None, float | None]:
     """Detect wide horizontal header/footer rules in outer margins (e.g. O'Reilly '68 | Chapter 5: Runners')."""
     top_rule_y: float | None = None
     bot_rule_y: float | None = None
-    for rx0, ry0, rx1, ry1 in iter_horizontal_rule_rects(drawings, pw, ph, max_height=3.0):
+    rules = iter_horizontal_rule_rects(drawings, pw, ph, max_height=3.0) if h_rules is None else h_rules
+    for rx0, ry0, rx1, ry1 in rules:
         if (rx1 - rx0) < pw * 0.45:
             continue
         ry = (ry0 + ry1) * 0.5
@@ -708,7 +708,6 @@ class IconEntry:
 class BookProfile:
     book_id: str
     page_count: int
-    version: int = PROFILE_VERSION
     body_size: float = 10.5
     even_body_x0: float = 72.0
     odd_body_x0: float = 72.0
@@ -767,7 +766,7 @@ class BookProfile:
 
     def to_dict(self) -> dict:
         return {
-            "version": self.version,
+            "version": PROFILE_VERSION,
             "book_id": self.book_id,
             "page_count": self.page_count,
             "body_size": round(self.body_size, 2),
@@ -794,7 +793,6 @@ class BookProfile:
                 for k in ("toc", "index", "glossary")
             }
         return cls(
-            version=PROFILE_VERSION,
             book_id=str(data.get("book_id") or ""),
             page_count=int(data.get("page_count") or 0),
             body_size=float(data.get("body_size") or 10.5),
@@ -1010,9 +1008,7 @@ def _scan_conventions_icons(doc: pymupdf.Document) -> tuple[list[IconEntry], lis
             best_ci: int | None = None
             best_dy = 999.0
             for ci, (g_rect, _xr) in enumerate(cands):
-                if row[0] < g_rect.x1 - 8.0 or row[0] < g_rect.x0 + g_rect.width * 0.50 or row[0] > g_rect.x1 + 110.0:
-                    continue
-                if row[3] < g_rect.y0 - 12.0 or row[1] > g_rect.y1 + 18.0:
+                if not is_right_of_icon(g_rect, row[0], row[1], row[3]):
                     continue
                 dy = abs(r_mid_y - (g_rect.y0 + g_rect.y1) * 0.5)
                 if dy < best_dy:
@@ -1091,21 +1087,15 @@ def build_book_profile(
         p: pymupdf.Page,
         p_idx: int,
         p_rows: list,
+        p_spans: list[PageSpan],
         drawings: list[dict],
         cands: list[tuple[pymupdf.Rect, int]] | None = None,
     ) -> None:
         if cands is None:
             cands = extract_small_icon_candidates(p, drawings=drawings, max_x1_frac=0.52)
         for g_rect, xref in cands:
-            has_left_txt = any(r[2] <= g_rect.x0 + 2.0 and r[3] >= g_rect.y0 - 4.0 and r[1] <= g_rect.y1 + 4.0 for r in p_rows)
-            has_right_txt = any(
-                (g_rect.x1 - 8.0) <= r[0] <= (g_rect.x1 + 96.0)
-                and r[0] >= g_rect.x0 + g_rect.width * 0.50
-                and r[3] >= g_rect.y0 - 12.0
-                and r[1] <= g_rect.y1 + 20.0
-                and len(r[4]) >= 12
-                for r in p_rows
-            )
+            has_left_txt = any(is_left_of_icon(g_rect, r[2], r[1], r[3]) for r in p_rows)
+            has_right_txt = any(len(r[4]) >= 12 and is_right_of_icon(g_rect, r[0], r[1], r[3]) for r in p_rows)
             if has_left_txt or not has_right_txt:
                 continue
             if xref > 0:
@@ -1121,13 +1111,7 @@ def build_book_profile(
                 continue
             # Check if the badge itself contains an explicit label (e.g. "NOTE", "TIP", "WARNING")
             # before merging by visual fingerprint so distinct text badges don't collapse together.
-            badge_lbl = ""
-            try:
-                b_txt = "".join(p.get_text("text", clip=g_rect + (-2, -2, 2, 2)).split()).rstrip(":!").lower()
-                if b_txt in ("note", "tip", "warning", "caution", "important"):
-                    badge_lbl = b_txt.title()
-            except Exception:
-                pass
+            badge_lbl = extract_badge_label_from_spans(p_spans, g_rect)
             matched = _find_matching_icon(learned_icons, xref, sig, rgb_mean, aspect) or _find_matching_icon(
                 recurring_unseen, xref, sig, rgb_mean, aspect
             )
@@ -1162,9 +1146,10 @@ def build_book_profile(
             probe_cands = extract_small_icon_candidates(p, drawings=drawings, max_x1_frac=0.52)
             if not probe_cands:
                 continue
-            p_rows = group_spans_into_rows(collect_page_spans(p))
+            p_spans = collect_page_spans(p)
+            p_rows = group_spans_into_rows(p_spans)
             if p_rows:
-                _scan_page_recurring_icons(p, p_idx, p_rows, drawings, cands=probe_cands)
+                _scan_page_recurring_icons(p, p_idx, p_rows, p_spans, drawings, cands=probe_cands)
             continue
 
         td = p.get_text("dict", flags=TEXT_ONLY_DICT_FLAGS)
@@ -1223,7 +1208,7 @@ def build_book_profile(
                 x0_bucket.append(r[0])
 
         # Cross-book recurring icon scan (catches repeating Note/Tip/Warning icons even without a Conventions page)
-        _scan_page_recurring_icons(p, p_idx, p_rows, drawings)
+        _scan_page_recurring_icons(p, p_idx, p_rows, spans, drawings)
 
     # Promote icons that repeated >= 2 times across sampled pages (or explicit text-labeled margin badges on 1+ hit).
     for ic in recurring_unseen:

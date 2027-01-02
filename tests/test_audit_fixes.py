@@ -2415,6 +2415,111 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(boot_calls, [])
         self.assertFalse(q.parse_paused)
 
+    def test_deferred_raster_render_skips_superseded_image(self) -> None:
+        """A raster image superseded by a caption-anchored composite vector band must never be registered."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 120, 80), False)
+        pix.set_rect(pix.irect, (220, 230, 240))
+        p.insert_image(pymupdf.Rect(100, 100, 240, 180), pixmap=pix)
+        # Surrounding vector diagram elements in the same caption band so Tier 1 produces a composite vec figure.
+        p.draw_rect(pymupdf.Rect(90, 90, 360, 200), color=(0.2, 0.2, 0.2), width=1.2)
+        p.draw_line((245, 140), (330, 140), color=(0.1, 0.4, 0.8), width=1.5)
+        p.insert_text((100, 222), "Figure 1-1. Composite architecture diagram", fontsize=10, fontname="helv")
+        p.insert_text((72, 260), "This paragraph explains the architecture shown in the diagram above.", fontsize=10.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "deferred_raster.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(len(plan.img_items), 1)
+                self.assertIn("-vec", plan.img_items[0])
+                self.assertFalse(any("-img" in mid for mid in book.media))
+                storage.delete_cached_book(book.book_id)
+
+    def test_pixel_inspection_gated_by_unaccounted_raster_proximity(self) -> None:
+        """Clean digital pages with an extracted figure away from prose skip 72-DPI pixel inspection."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 120, 80), False)
+        pix.set_rect(pix.irect, (80, 120, 180))
+        p.insert_image(pymupdf.Rect(100, 80, 260, 170), pixmap=pix)
+        p.insert_text(
+            (72, 240),
+            "This is a clean paragraph of digital body text well below the extracted figure above.",
+            fontsize=10.5,
+            fontname="helv",
+        )
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "gated_pixels.pdf")
+                with mock.patch("pdf_layout.inspect_prose_page_pixels", wraps=pdf_layout.inspect_prose_page_pixels) as spy:
+                    plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                self.assertEqual(spy.call_count, 0)
+                storage.delete_cached_book(book.book_id)
+
+        # Full-page background raster behind prose stays unaccounted and MUST trigger pixel inspection.
+        doc2 = pymupdf.open()
+        p2 = doc2.new_page(width=595, height=842)
+        bg = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 100, 100), False)
+        bg.set_rect(bg.irect, (238, 240, 245))
+        p2.insert_image(pymupdf.Rect(10, 10, 585, 832), pixmap=bg, overlay=False, keep_proportion=False)
+        for i in range(6):
+            p2.insert_text(
+                (72, 120 + i * 24),
+                f"Background-backed paragraph line {i} with enough characters to count as real body prose text.",
+                fontsize=10.5,
+                fontname="helv",
+            )
+        pdf_bytes2 = doc2.tobytes()
+        doc2.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book2 = parser.open_pdf_lazy(pdf_bytes2, "bg_raster.pdf")
+                with mock.patch("pdf_layout.inspect_prose_page_pixels", wraps=pdf_layout.inspect_prose_page_pixels) as spy2:
+                    pdf_layout.prepare_pdf_page_plan(book2, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertGreaterEqual(spy2.call_count, 1)
+                storage.delete_cached_book(book2.book_id)
+
+    def test_structured_detect_margin_rules_unpacks_batched_drawings(self) -> None:
+        """structured_pages._detect_margin_rules must unpack batched multi-line PyMuPDF drawings."""
+        batched = [
+            {
+                "rect": pymupdf.Rect(40, 60, 550, 760),
+                "color": (0.2, 0.2, 0.2),
+                "fill": None,
+                "items": [
+                    ("l", pymupdf.Point(50, 62), pymupdf.Point(540, 62)),
+                    ("l", pymupdf.Point(50, 748), pymupdf.Point(540, 748)),
+                ],
+            }
+        ]
+        rows = [
+            structured_pages._VisualRow(y0=40, y1=52, x0=50, x1=200, text="Contents", size=9.0, is_bold=False, is_italic=False, spans=[]),
+            structured_pages._VisualRow(y0=120, y1=134, x0=50, x1=300, text="1. Intro", size=10.5, is_bold=False, is_italic=False, spans=[]),
+            structured_pages._VisualRow(y0=760, y1=772, x0=280, x1=310, text="12", size=9.0, is_bold=False, is_italic=False, spans=[]),
+        ]
+        top_y, bot_y = structured_pages._detect_margin_rules(None, rows, 595.0, 842.0, 10.5, drawings=batched)
+        self.assertEqual(top_y, 62.0)
+        self.assertEqual(bot_y, 748.0)
+
+    def test_prepare_epub_soup_nested_divs_convert_only_leaves(self) -> None:
+        """_prepare_epub_soup must convert leaf text <div>s to <p> while keeping wrapper <div>s intact."""
+        raw_html = b"<html><body><div id='outer'><div id='inner'><div id='leaf'>Hello world</div></div></div></body></html>"
+        _hd, _soup, body, has_content = parser._prepare_epub_soup(raw_html, "ch1.xhtml", {})
+        self.assertTrue(has_content)
+        ps = body.find_all("p")
+        self.assertEqual(len(ps), 1)
+        self.assertEqual(ps[0].get_text(strip=True), "Hello world")
+        self.assertEqual(len(body.find_all("div")), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

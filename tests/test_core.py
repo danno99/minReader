@@ -181,7 +181,7 @@ class TestCore(unittest.TestCase):
             "- **4-1. Pizzas:** Think of three kinds of pizza.\n\n"
             "Next line."
         )
-        ch = reader_parser._build_chapter_from_markdown(0, "Page 1", md, [("image", "fig-1")])
+        ch = reader_parser._build_chapter_from_markdown(0, "Page 1", md, ["fig-1"])
         texts = [s.text for s in ch.sentences]
         self.assertIn("Costs $100 and $200, while is math.", texts)
         self.assertIn("On Windows", texts)
@@ -1140,7 +1140,7 @@ class TestCore(unittest.TestCase):
             "[[FIGURE]]\n\n"
             "*Figure 1. Export diagram.*"
         )
-        ch0 = reader_parser._build_chapter_from_markdown(0, "Page 1", md_p1, [("image", "exp-fig1")])
+        ch0 = reader_parser._build_chapter_from_markdown(0, "Page 1", md_p1, ["exp-fig1"])
         ch0.group_title = "Chapter 1: Intro"
         ch1 = reader_parser._build_chapter_from_markdown(1, "Page 2", "Second page continuation.", [])
         ch1.group_title = "Chapter 1: Intro"
@@ -1664,7 +1664,7 @@ class TestCore(unittest.TestCase):
                 cp_book, _ = reader_parser.parse_book_bytes(comp_bytes, "vec_comp.pdf")
                 plan_cp = pdf_layout.prepare_pdf_page_plan(cp_book, 0, "Page 1", "", "Original", use_text_layer=True)
                 self.assertEqual(len(plan_cp.img_items), 1)
-                self.assertIn("-vec", plan_cp.img_items[0][1])
+                self.assertIn("-vec", plan_cp.img_items[0])
                 storage.delete_cached_book(cp_book.book_id)
 
         # Short horizontal linked-list vector diagram (~320x28pt, Figure 1.17) must be extracted as a vector figure
@@ -1685,7 +1685,7 @@ class TestCore(unittest.TestCase):
                 ll_book, _ = reader_parser.parse_book_bytes(ll_bytes, "vec_ll.pdf")
                 plan_ll = pdf_layout.prepare_pdf_page_plan(ll_book, 0, "Page 1", "", "Original", use_text_layer=True)
                 self.assertEqual(len(plan_ll.img_items), 1)
-                self.assertIn("-vec", plan_ll.img_items[0][1])
+                self.assertIn("-vec", plan_ll.img_items[0])
                 storage.delete_cached_book(ll_book.book_id)
 
         # Figure 1.21 style diagram: floating label "hash map" sitting >55pt to the right of vector array
@@ -1705,7 +1705,7 @@ class TestCore(unittest.TestCase):
                 hm_book, _ = reader_parser.parse_book_bytes(hm_bytes, "vec_hm.pdf")
                 plan_hm = pdf_layout.prepare_pdf_page_plan(hm_book, 0, "Page 1", "", "Original", use_text_layer=True)
                 self.assertEqual(len(plan_hm.img_items), 1)
-                png_pix = pymupdf.Pixmap(hm_book.media[plan_hm.img_items[0][1]].data)
+                png_pix = pymupdf.Pixmap(hm_book.media[plan_hm.img_items[0]].data)
                 self.assertGreater(png_pix.width, 580)
                 self.assertEqual(png_pix.pixel(0, 0), (255, 255, 255))
                 self.assertEqual(png_pix.pixel(png_pix.width - 1, png_pix.height - 1), (255, 255, 255))
@@ -1748,7 +1748,7 @@ class TestCore(unittest.TestCase):
                 fc_book, _ = reader_parser.parse_book_bytes(fc_bytes, "vec_fc.pdf")
                 plan_fc = pdf_layout.prepare_pdf_page_plan(fc_book, 0, "Page 1", "", "Original", use_text_layer=True)
                 self.assertEqual(len(plan_fc.img_items), 1)
-                self.assertIn("-vec", plan_fc.img_items[0][1])
+                self.assertIn("-vec", plan_fc.img_items[0])
                 storage.delete_cached_book(fc_book.book_id)
 
         pdf_bytes = doc.tobytes()
@@ -2064,22 +2064,22 @@ class TestCore(unittest.TestCase):
                 plan0 = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
                 self.assertEqual(plan0.mode, "direct-regions")
                 self.assertEqual(len(plan0.img_items), 1)
-                self.assertIn("-vec", plan0.img_items[0][1])
-                pix0 = pymupdf.Pixmap(book.media[plan0.img_items[0][1]].data)
+                self.assertIn("-vec", plan0.img_items[0])
+                pix0 = pymupdf.Pixmap(book.media[plan0.img_items[0]].data)
                 self.assertGreater(pix0.width, 500)
 
                 # Page 1: Tier 1 caption-above extracts 1 unified -vec figure
                 plan1 = pdf_layout.prepare_pdf_page_plan(book, 1, "Page 2", "", "Original", use_text_layer=True)
                 self.assertEqual(plan1.mode, "direct-regions")
                 self.assertEqual(len(plan1.img_items), 1)
-                self.assertIn("-vec", plan1.img_items[0][1])
+                self.assertIn("-vec", plan1.img_items[0])
 
                 # Page 2: Tier 2 uncaptioned 3 narrow stacks merge via slot union into 1 unified -vec figure
                 plan2 = pdf_layout.prepare_pdf_page_plan(book, 2, "Page 3", "", "Original", use_text_layer=True)
                 self.assertEqual(plan2.mode, "direct-regions")
                 self.assertEqual(len(plan2.img_items), 1)
-                self.assertIn("-vec", plan2.img_items[0][1])
-                pix2 = pymupdf.Pixmap(book.media[plan2.img_items[0][1]].data)
+                self.assertIn("-vec", plan2.img_items[0])
+                pix2 = pymupdf.Pixmap(book.media[plan2.img_items[0]].data)
                 self.assertGreater(pix2.width, 500)
 
                 # Page 3: Prose mention "Figure 9.9 shows..." stays fast direct-regions with 0 images
@@ -2114,8 +2114,8 @@ class TestCore(unittest.TestCase):
                 plan5 = pdf_layout.prepare_pdf_page_plan(book, 5, "Page 6", "", "Original", use_text_layer=True)
                 self.assertEqual(plan5.mode, "direct-regions")
                 self.assertEqual(len(plan5.img_items), 1)
-                self.assertIn("-vec", plan5.img_items[0][1])
-                pix5 = pymupdf.Pixmap(book.media[plan5.img_items[0][1]].data)
+                self.assertIn("-vec", plan5.img_items[0])
+                pix5 = pymupdf.Pixmap(book.media[plan5.img_items[0]].data)
                 self.assertGreater(pix5.width, 400)
                 self.assertEqual(pix5.pixel(pix5.width - 1, pix5.height // 2), (255, 255, 255))
 
@@ -2188,7 +2188,7 @@ class TestCore(unittest.TestCase):
                 qr_book, _ = reader_parser.parse_book_bytes(qr_bytes, "qr_spam.pdf")
                 plan_qr = pdf_layout.prepare_pdf_page_plan(qr_book, 0, "Page 1", "", "Original", use_text_layer=True)
                 self.assertEqual(len(plan_qr.img_items), 1)
-                qr_out = pymupdf.Pixmap(qr_book.media[plan_qr.img_items[0][1]].data)
+                qr_out = pymupdf.Pixmap(qr_book.media[plan_qr.img_items[0]].data)
                 self.assertEqual(qr_out.pixel(1, 1)[:3], (255, 255, 255))
                 center_rgb = qr_out.pixel(qr_out.width // 2, qr_out.height // 2)[:3]
                 self.assertLess(max(center_rgb), 80)
@@ -2210,11 +2210,11 @@ class TestCore(unittest.TestCase):
                 tight_book, _ = reader_parser.parse_book_bytes(tight_bytes, "tight_qr.pdf")
                 plan_tq = pdf_layout.prepare_pdf_page_plan(tight_book, 0, "Page 1", "", "Original", use_text_layer=True)
                 self.assertEqual(len(plan_tq.img_items), 2)
-                tight_qr_pix = pymupdf.Pixmap(tight_book.media[plan_tq.img_items[0][1]].data)
+                tight_qr_pix = pymupdf.Pixmap(tight_book.media[plan_tq.img_items[0]].data)
                 self.assertEqual(tight_qr_pix.pixel(2, 2)[:3], (255, 255, 255))
                 self.assertEqual(tight_qr_pix.pixel(tight_qr_pix.width - 2, tight_qr_pix.height - 2)[:3], (255, 255, 255))
                 self.assertLess(max(tight_qr_pix.pixel(14, 14)[:3]), 60)
-                dark_out_pix = pymupdf.Pixmap(tight_book.media[plan_tq.img_items[1][1]].data)
+                dark_out_pix = pymupdf.Pixmap(tight_book.media[plan_tq.img_items[1]].data)
                 self.assertLess(max(dark_out_pix.pixel(1, 1)[:3]), 60)
                 storage.delete_cached_book(tight_book.book_id)
 
@@ -2272,9 +2272,9 @@ class TestCore(unittest.TestCase):
                 self.assertIn("bottom", plan_dual.img_hints[1])
                 dual_md = pdf_layout.assemble_regions_markdown(plan_dual.regions)
                 ch_dual = reader_parser._build_chapter_from_markdown(0, "Page 490", dual_md, plan_dual.img_items)
-                pos_fig1 = ch_dual.rendered_html.find(plan_dual.img_items[0][1])
+                pos_fig1 = ch_dual.rendered_html.find(plan_dual.img_items[0])
                 pos_cap1 = ch_dual.rendered_html.find("9.26")
-                pos_fig2 = ch_dual.rendered_html.find(plan_dual.img_items[1][1])
+                pos_fig2 = ch_dual.rendered_html.find(plan_dual.img_items[1])
                 pos_cap2 = ch_dual.rendered_html.find("9.27")
                 self.assertTrue(0 <= pos_fig1 < pos_cap1 < pos_fig2 < pos_cap2)
                 storage.delete_cached_book(dual_book.book_id)

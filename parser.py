@@ -81,6 +81,7 @@ from structured_pages import (
     classify_pdf_page,
     collect_page_spans,
     extract_toc_from_pdf_page,
+    norm_ws as _normalize_whitespace,
     parse_index_llm_output,
     parse_toc_llm_output,
     render_index_chapter,
@@ -98,7 +99,6 @@ _ABBREVIATIONS = frozenset({
 
 _SENTENCE_END_RE = re.compile(r'([.!?]["\')\]]*)\s+(?=[A-Z0-9"\'(\[“‘])')
 _SUB_SENTENCE_SPLIT_RE = re.compile(r"(?<=[;:—])\s+")
-_WHITESPACE_RE = re.compile(r"\s+")
 _FIGURE_MARKER_RE = re.compile(r"\[\[\s*(?:FIGURE|IMAGE)(?:[_\s-]*(\d+))?\s*\]\]", re.IGNORECASE)
 _WORD_TOKEN_RE = re.compile(r"\S+")
 _WORD_SLOT_RE = re.compile(r"\x00W(\d+)\x00")
@@ -121,6 +121,7 @@ _GH_ALERT_RE = re.compile(r"^\s*\[!(NOTE|TIP|WARNING|CAUTION|IMPORTANT)\]\s*", r
 _BLOCK_TAGS = frozenset({
     "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "figcaption", "dt", "dd",
 })
+_EPUB_DIV_BLOCK_TAGS = _BLOCK_TAGS | frozenset({"pre", "figure", "table", "ul", "ol", "div"})
 _EPUB_STRIP_ATTRS = frozenset({"style", "class", "id", "width", "height", "bgcolor", "color", "align", "valign"})
 _EPUB_DROP_TAGS = ("script", "style", "nav", "noscript", "iframe", "object", "embed", "link", "meta", "title", "head")
 
@@ -135,10 +136,6 @@ class _InflightPageParse:
 
 
 _inflight_page_parses: dict[tuple[str, int, str, bool, str, str], _InflightPageParse] = {}
-
-
-def _normalize_whitespace(text: str) -> str:
-    return _WHITESPACE_RE.sub(" ", text).strip()
 
 
 def _split_into_sentences(paragraph: str, max_words: int = 55) -> list[str]:
@@ -563,7 +560,7 @@ def _build_chapter_from_markdown(
     chapter_id: int,
     title: str,
     md_text: str,
-    img_items: list[tuple[str, str]],
+    img_items: list[str],
     *,
     book_langs: tuple[str, ...] = (),
     reclassify_fences: bool = True,
@@ -716,10 +713,10 @@ def _build_chapter_from_markdown(
         if chosen is None:
             return ""
         used_img_indices.add(chosen)
-        return _figure_html(img_items[chosen][1])
+        return _figure_html(img_items[chosen])
 
     md_with_figs = ANY_FIGURE_BOX_RE.sub("", _FIGURE_MARKER_RE.sub(_replace_figure, cleaned_md))
-    leftovers = "".join(_figure_html(mid) for i, (_k, mid) in enumerate(img_items) if i not in used_img_indices)
+    leftovers = "".join(_figure_html(mid) for i, mid in enumerate(img_items) if i not in used_img_indices)
 
     protected_md, math_slots = _protect_markdown_math(md_with_figs + leftovers)
     raw_html = PlainMarkdown(extras=_MD_EXTRAS).convert(protected_md)
@@ -1450,8 +1447,8 @@ def _prepare_epub_soup(
             if attr in _EPUB_STRIP_ATTRS or attr.startswith("on") or attr.startswith("epub:"):
                 del tag.attrs[attr]
 
-    for div in body.find_all("div"):
-        if not div.find(_BLOCK_TAGS) and not div.find(["pre", "figure", "table", "ul", "ol", "div"]):
+    for div in reversed(body.find_all("div")):
+        if not div.find(_EPUB_DIV_BLOCK_TAGS):
             if _normalize_whitespace(div.get_text(" ", strip=True)):
                 div.name = "p"
 
