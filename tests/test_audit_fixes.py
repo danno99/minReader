@@ -3007,6 +3007,19 @@ class TestAuditFixes(unittest.TestCase):
             self.assertIn("**Figure 3.1  A simple application** **architecture**", md)
             storage.delete_cached_book(book.book_id)
 
+    def test_vision_unfenced_json_continuation_gets_fenced(self) -> None:
+        """Vision-emitted unfenced JSON/ARM continuation fragments at page top are wrapped in ```json fences."""
+        raw_md = (
+            '"properties": { "value": "↪\n'
+            "[listKeys(resourceId('Microsoft.Storage/storageAccounts', "
+            "parameters('storageAccountName')), '2019-04-01').key1]\" } } ]\n\n"
+            "This snippet adds a secret with the name `secretName`."
+        )
+        out = pdf_layout.reconcile_vision_callouts(raw_md, is_original=True)
+        self.assertIn("```json\n", out)
+        self.assertNotIn("↪", out)
+        self.assertIn("This snippet adds a secret", out)
+
 
 if __name__ == "__main__":
     unittest.main()

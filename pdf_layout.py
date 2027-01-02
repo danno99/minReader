@@ -3766,6 +3766,33 @@ def _quote_has_title_line(bq_raw: str) -> bool:
     return False
 
 
+_UNFENCED_JSON_START_RE = re.compile(r'^\s*(?:"[\w.@$-]+"\s*:\s*[\[{"\dtfn-]|[\]}]\s*[,}\]]?)')
+_UNFENCED_JSON_KEY_RE = re.compile(r'"[\w.@$-]+"\s*:')
+_WRAP_ARROW_RE = re.compile(r"[↪↵]\s*\n\s*")
+
+
+def _fence_unwrapped_json_blocks(blocks: list[tuple[str, str]]) -> tuple[list[tuple[str, str]], bool]:
+    """Fence raw JSON/template continuation paragraphs emitted by Vision without ``` fences."""
+    changed = False
+    out: list[tuple[str, str]] = []
+    for bkind, btxt in blocks:
+        if bkind == "other":
+            stripped = btxt.strip()
+            if (
+                stripped
+                and _UNFENCED_JSON_START_RE.match(stripped)
+                and stripped.endswith(("}", "]", ",", '"'))
+                and len(_UNFENCED_JSON_KEY_RE.findall(stripped)) >= 1
+                and sum(1 for ch in stripped if ch in "{}[]") >= 2
+            ):
+                cleaned = _WRAP_ARROW_RE.sub("", stripped)
+                out.append(("code", f"```json\n{cleaned}\n```"))
+                changed = True
+                continue
+        out.append((bkind, btxt))
+    return out, changed
+
+
 def _restore_vision_callout_order(
     blocks: list[tuple[str, str]],
     block_words: list[list[str]],
@@ -4145,5 +4172,9 @@ def reconcile_vision_callouts(
         blocks, block_words, order_changed = _restore_vision_callout_order(blocks, block_words, page_rows)
         if order_changed:
             changed = True
+
+    blocks, json_changed = _fence_unwrapped_json_blocks(blocks)
+    if json_changed:
+        changed = True
 
     return "\n\n".join(btxt for _bk, btxt in blocks) if changed else md_text
