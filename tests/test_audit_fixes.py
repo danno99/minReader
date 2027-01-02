@@ -3068,7 +3068,7 @@ class TestAuditFixes(unittest.TestCase):
         p.insert_text((360, 80), "Part 1", fontsize=22.0, fontname="heit")
         p.insert_text((320, 118), "Core PyTorch", fontsize=22.0, fontname="heit")
         p.insert_text((72, 210), "W", fontsize=34.0, fontname="tiro")
-        p.insert_text((106, 206), "elcome to the first part of this book. This is where we start.", fontsize=10.0, fontname="tiro")
+        p.insert_text((96, 206), "elcome to the first part of this book. This is where we start.", fontsize=10.0, fontname="tiro")
         p.insert_text((72, 220), "steps with PyTorch, gaining the fundamental skills needed.", fontsize=10.0, fontname="tiro")
         pdf_bytes = doc.tobytes()
         doc.close()

@@ -2311,11 +2311,11 @@ def _extract_page_regions(
                     and n_txt[0].islower()
                     and ny0 <= ly1 + 6.0
                     and ny1 >= ly0 - 6.0
-                    and -4.0 <= (nx0 - lx1) <= body_size * 2.0
+                    and -max(16.0, l_sz * 0.45) <= (nx0 - lx1) <= body_size * 2.0
                 ):
-                    first_s = nsp[0]
+                    first_i, first_s = next((si, s) for si, s in enumerate(nsp) if s[0].strip())
                     merged_first = (l_txt + first_s[0].lstrip(),) + first_s[1:]
-                    folded_merged.append((lx0, ny0, nx1, ny1, [merged_first] + nsp[1:]))
+                    folded_merged.append((lx0, ny0, nx1, ny1, nsp[:first_i] + [merged_first] + nsp[first_i + 1 :]))
                     mi += 2
                     continue
             folded_merged.append(merged[mi])
