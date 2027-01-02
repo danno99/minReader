@@ -126,6 +126,7 @@ async def post_chat_completion_async(
                         **body,
                         "chat_template_kwargs": {"enable_thinking": False},
                         "thinking_budget_tokens": 0,
+                        "reasoning_effort": "none",
                     }
                     resp = await client.post(endpoint, json=req_payload, headers=headers)
                     if resp.status_code in (400, 422):
