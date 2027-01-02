@@ -318,6 +318,21 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
     async def _advance_to_next_spoken_chapter(self, *, seamless: bool = False) -> bool:
         next_ch_idx = self.state.chapter_idx + 1
         while next_ch_idx < len(self.state.book.chapters):
+            cur = self.state.book.chapters[next_ch_idx]
+            if seamless and self.state.continuous_scroll and cur.is_parsed:
+                if not cur.sentences:
+                    next_ch_idx += 1
+                    continue
+                self.state.chapter_idx = next_ch_idx
+                self.state.sentence_idx = 0
+                self.state.word_id = cur.sentences[0].w0
+                # Start audio immediately before updating sidebar/nav DOM so mid-sentence page breaks stay seamless.
+                await self.load_and_play_sentence(0, auto_play=True)
+                self._set_active_chapter_button(next_ch_idx)
+                self.update_page_nav()
+                if self.pending_pages or self.active_workers:
+                    self._update_header_status()
+                return True
             await self.render_chapter(next_ch_idx, preserve_scroll_dom=True, seamless=seamless)
             if self.state.chapter_idx != next_ch_idx:
                 return True

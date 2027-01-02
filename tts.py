@@ -492,6 +492,17 @@ class TTSEngine:
                 samples = np.atleast_1d(np.asarray(audio, dtype=np.float32).squeeze())
                 if samples.ndim > 1:
                     samples = samples[0]
+                # Trim trailing dead silence on incomplete mid-sentence fragments (e.g. page breaks).
+                tail_ch = sentence.text.rstrip()[-1:] if sentence.text.rstrip() else ""
+                if written_words and tail_ch not in ".!?…:;\"”’)":
+                    last_end = max(
+                        (float(w.end) for w in written_words if getattr(w, "spoken", True)),
+                        default=0.0,
+                    )
+                    if last_end > 0.0:
+                        cut = min(len(samples), int((last_end + 0.02) * sample_rate))
+                        if cut > 0 and cut < len(samples):
+                            samples = samples[:cut]
 
             duration_sec = float(len(samples)) / float(sample_rate) if sample_rate > 0 else 0.0
             buf = io.BytesIO()
