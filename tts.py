@@ -154,58 +154,112 @@ def _map_written_words_to_timings(
     return timings
 
 
+def _normalize_and_fade(samples: np.ndarray, sr: int, fade_ms: float = 15.0) -> np.ndarray:
+    """Remove DC offset, peak-normalize gently to 0.90, and apply short edge fades."""
+    if len(samples) == 0:
+        return samples
+    out = np.asarray(samples, dtype=np.float32) - float(np.mean(samples))
+    peak = float(np.max(np.abs(out)))
+    if peak > 1e-4:
+        out = out * (0.90 / peak)
+    fade_n = min(len(out) // 2, int(sr * fade_ms / 1000.0))
+    if fade_n > 1:
+        ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        out = out.copy()
+        out[:fade_n] *= ramp
+        out[-fade_n:] *= ramp[::-1]
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def _resample_16k(samples: np.ndarray, sr: int) -> np.ndarray:
+    """Linearly resample mono float32 audio to 16 kHz for faster-whisper."""
+    if sr == 16000 or len(samples) == 0:
+        return np.ascontiguousarray(samples, dtype=np.float32)
+    n_out = max(1, round(len(samples) * 16000 / sr))
+    return np.ascontiguousarray(
+        np.interp(
+            np.linspace(0.0, len(samples) - 1, n_out, dtype=np.float64),
+            np.arange(len(samples), dtype=np.float64),
+            samples,
+        ).astype(np.float32),
+        dtype=np.float32,
+    )
+
+
 def _load_voice_audio_mono(audio_path: Path, max_sec: float = _MAX_REF_AUDIO_SEC) -> tuple[np.ndarray, int]:
-    """Decode a reference clip as mono float32, trim edge silence, and cap at max_sec (5–8s ideal for NeuTTS)."""
+    """Decode a reference clip as normalized mono float32, trim edge silence, and cap at max_sec."""
     samples, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
     if samples.ndim > 1:
         samples = samples.mean(axis=1)
     if len(samples) > 0:
+        samples = np.asarray(samples, dtype=np.float32) - float(np.mean(samples))
         peak = float(np.max(np.abs(samples)))
         if peak > 1e-4:
-            thresh = peak * 0.02
-            active = np.flatnonzero(np.abs(samples) > thresh)
+            active = np.flatnonzero(np.abs(samples) > peak * 0.02)
             if len(active) > 0:
                 pad = int(sr * 0.08)
-                start = max(0, int(active[0]) - pad)
-                end = min(len(samples), int(active[-1]) + 1 + pad)
-                samples = samples[start:end]
+                samples = samples[max(0, int(active[0]) - pad) : min(len(samples), int(active[-1]) + 1 + pad)]
     max_samples = int(sr * max_sec)
     if max_samples > 0 and len(samples) > max_samples:
         samples = samples[:max_samples]
-    return np.ascontiguousarray(samples, dtype=np.float32), int(sr)
+    return _normalize_and_fade(samples, int(sr)), int(sr)
 
 
-def _load_audio_16k_mono(audio_path: Path) -> np.ndarray:
-    """Decode audio with soundfile and linearly resample to 16 kHz mono float32 (bypasses PyAV)."""
-    samples, sr = _load_voice_audio_mono(audio_path)
-    if sr != 16000 and len(samples) > 0:
-        n_out = max(1, round(len(samples) * 16000 / sr))
-        samples = np.interp(
-            np.linspace(0.0, len(samples) - 1, n_out, dtype=np.float64),
-            np.arange(len(samples), dtype=np.float64),
-            samples,
-        ).astype(np.float32)
-    return np.ascontiguousarray(samples, dtype=np.float32)
-
-
-def _transcribe_voice_clip(audio_path: Path) -> str:
-    """Auto-transcribe a voice-cloning reference clip with faster-whisper and save a .txt sidecar."""
+def _prepare_and_transcribe_voice_clip(
+    audio_path: Path,
+    max_sec: float = _MAX_REF_AUDIO_SEC,
+) -> tuple[np.ndarray, int, str]:
+    """Normalize, transcribe with word timestamps, trim cleanly at word boundaries (<= max_sec), and save .txt."""
     from faster_whisper import WhisperModel
 
-    logger.info("Transcribing custom voice clip with faster-whisper: %s", audio_path.name)
-    audio_16k = _load_audio_16k_mono(audio_path)
+    logger.info("Transcribing and trimming custom voice clip with faster-whisper: %s", audio_path.name)
+    raw_samples, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
+    if raw_samples.ndim > 1:
+        raw_samples = raw_samples.mean(axis=1)
+    # Scan up to 30s so we can start at the first clean word and stop cleanly at a word boundary <= max_sec.
+    scan_limit = int(sr * 30.0)
+    if scan_limit > 0 and len(raw_samples) > scan_limit:
+        raw_samples = raw_samples[:scan_limit]
+    raw_samples = _normalize_and_fade(raw_samples, int(sr), fade_ms=0.0)
+    audio_16k = _resample_16k(raw_samples, int(sr))
+
     whisper = WhisperModel("base", device="cpu", compute_type="int8")
     try:
-        segments, _info = whisper.transcribe(audio_16k, beam_size=1)
-        transcript = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        segments, _info = whisper.transcribe(audio_16k, beam_size=1, word_timestamps=True)
+        seg_list = list(segments)
     finally:
         del whisper
+
+    words: list[tuple[float, float, str]] = []
+    for seg in seg_list:
+        for w in getattr(seg, "words", None) or ():
+            wt = (w.word or "").strip()
+            if wt:
+                words.append((float(w.start), float(w.end), wt))
+
+    if words:
+        first_start = words[0][0]
+        picked: list[tuple[float, float, str]] = []
+        for ws, we, wt in words:
+            if picked and (we - first_start) > max_sec:
+                break
+            picked.append((ws, we, wt))
+        last_end = picked[-1][1]
+        pad_s = 0.05
+        i0 = max(0, int((first_start - pad_s) * sr))
+        i1 = min(len(raw_samples), int((last_end + pad_s) * sr))
+        trimmed = _normalize_and_fade(raw_samples[i0:i1], int(sr))
+        transcript = " ".join(wt for _ws, _we, wt in picked).strip()
+    else:
+        transcript = " ".join(seg.text.strip() for seg in seg_list if seg.text.strip()).strip()
+        trimmed, sr = _load_voice_audio_mono(audio_path, max_sec=max_sec)
+
     if not transcript:
         raise RuntimeError(f"Could not transcribe speech from voice clip: {audio_path.name}")
     txt_path = audio_path.with_suffix(".txt")
     txt_path.write_text(transcript + "\n", encoding="utf-8")
-    logger.info("Saved transcript for %s -> %s", audio_path.name, txt_path.name)
-    return transcript
+    logger.info("Prepared %s (%.1fs, %d chars) -> %s", audio_path.name, len(trimmed) / sr, len(transcript), txt_path.name)
+    return trimmed, int(sr), transcript
 
 
 class TTSEngine:
@@ -321,9 +375,10 @@ class TTSEngine:
                     model.add_voice(name, str(audio_path), transcript)
                 else:
                     if not transcript:
-                        transcript = _transcribe_voice_clip(audio_path)
+                        samples, sr, transcript = _prepare_and_transcribe_voice_clip(audio_path)
                         self._custom_voices[name] = (audio_path, transcript)
-                    samples, sr = _load_voice_audio_mono(audio_path)
+                    else:
+                        samples, sr = _load_voice_audio_mono(audio_path)
                     logger.info(
                         "Registering NeuTTS Mini custom voice: %s (%s, %.1fs)",
                         name,

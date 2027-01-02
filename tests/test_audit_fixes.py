@@ -2719,10 +2719,11 @@ class TestAuditFixes(unittest.TestCase):
                 def add_voice(self, name: str, audio: str, transcript: str) -> None:
                     added.append((name, audio, transcript))
 
-            with (
-                patch.object(reader_tts, "_transcribe_voice_clip", return_value="Hello from orphan.") as mock_tr,
-                patch.object(reader_tts, "_load_voice_audio_mono", return_value=(reader_tts.np.zeros(24000, dtype=reader_tts.np.float32), 24000)),
-            ):
+            with patch.object(
+                reader_tts,
+                "_prepare_and_transcribe_voice_clip",
+                return_value=(reader_tts.np.zeros(24000, dtype=reader_tts.np.float32), 24000, "Hello from orphan."),
+            ) as mock_tr:
                 resolved = engine._resolve_speaker(_FakeModel(), "orphan")
             self.assertEqual(resolved, "orphan")
             mock_tr.assert_called_once()
