@@ -475,6 +475,27 @@ def _lang_clause(target_language: str) -> str:
     return "" if is_original_language(target_language) else f" Respond in {target_language}."
 
 
+async def _run_lookup_prompt(
+    user_msg: str,
+    *,
+    llm_config: LLMConfig | None,
+    temperature: float,
+    max_tokens: int,
+    error_prefix: str,
+) -> tuple[str, str, list[dict[str, str]]]:
+    messages = [
+        {"role": "system", "content": _LOOKUP_SYSTEM_PROMPT},
+        {"role": "user", "content": user_msg},
+    ]
+    return await _complete_markdown_chat(
+        messages,
+        llm_config=llm_config,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        error_prefix=error_prefix,
+    )
+
+
 async def explain_selection_async(
     selection: str,
     context: str = "",
@@ -497,12 +518,8 @@ async def explain_selection_async(
     user_msg = f"{instruction}\n\nSelected text:\n{sel}"
     if ctx and ctx != sel:
         user_msg += f"\n\nSurrounding context:\n{ctx}"
-    messages = [
-        {"role": "system", "content": _LOOKUP_SYSTEM_PROMPT},
-        {"role": "user", "content": user_msg},
-    ]
-    return await _complete_markdown_chat(
-        messages,
+    return await _run_lookup_prompt(
+        user_msg,
         llm_config=llm_config,
         temperature=0.2,
         max_tokens=2048,
@@ -557,12 +574,8 @@ async def summarize_chapter_async(
         f"covering the key concepts, takeaways, and any essential terms or commands.{_lang_clause(target_language)} "
         f"Be direct and skip filler.\n\nChapter text:\n{body}"
     )
-    messages = [
-        {"role": "system", "content": _LOOKUP_SYSTEM_PROMPT},
-        {"role": "user", "content": user_msg},
-    ]
-    return await _complete_markdown_chat(
-        messages,
+    return await _run_lookup_prompt(
+        user_msg,
         llm_config=llm_config,
         temperature=0.2,
         max_tokens=1536,

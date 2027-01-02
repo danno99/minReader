@@ -2809,6 +2809,32 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertIn("> **Note**", md)
                 storage.delete_cached_book(bk.book_id)
 
+    def test_flush_pending_saves_scoped_to_single_book(self) -> None:
+        """flush_pending_saves(book_id=...) flushes only the target book without touching other queued books."""
+        bid_a = "1" * 64
+        bid_b = "2" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp) / "books"):
+                for bid in (bid_a, bid_b):
+                    storage.save_cached_book(
+                        Book(
+                            book_id=bid,
+                            title=f"Book {bid[0]}",
+                            source_format="pdf",
+                            chapters=[Chapter(chapter_id=0, title="Page 1", is_parsed=False)],
+                        )
+                    )
+                storage.schedule_reading_position(bid_a, 0, 4, delay=60.0)
+                storage.schedule_reading_position(bid_b, 0, 7, delay=60.0)
+                storage.flush_pending_saves(book_id=bid_a)
+                self.assertEqual(storage.load_reading_position(bid_a), (0, 4))
+                # Book B remains queued and unwritten on disk until flushed
+                self.assertEqual(storage.load_reading_position(bid_b), (0, 0))
+                storage.flush_pending_saves()
+                self.assertEqual(storage.load_reading_position(bid_b), (0, 7))
+                storage.delete_cached_book(bid_a)
+                storage.delete_cached_book(bid_b)
+
 
 if __name__ == "__main__":
     unittest.main()

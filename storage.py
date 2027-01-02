@@ -42,6 +42,7 @@ _pending_meta_saves: dict[tuple[str, str], tuple[Book, str, int, float]] = {}  #
 _pending_compactions: dict[tuple[str, str], tuple[Book, str, int]] = {}  # (book_id, lang_slug) -> (book, lang, gen)
 _pending_positions: dict[str, tuple[int, int, float]] = {}  # book_id -> (chapter_idx, sentence_idx, deadline)
 _meta_debouncer_thread: threading.Thread | None = None
+_meta_inflight = 0
 _STATE_CACHE_MAX = 64
 _delta_counts: OrderedDict[tuple[str, str], int] = OrderedDict()
 _parsed_page_sets: OrderedDict[tuple[str, str], set[int]] = OrderedDict()
@@ -495,18 +496,39 @@ def save_cached_chapter(
         }
         existed = dest.exists()
         atomic_write_json(dest, {"chapter": ch.to_dict(), "media": page_media})
+        # Do any cold disk reads/directory scans under the per-book lock, NOT under the global _state_lock.
+        with _state_lock:
+            pset = _parsed_page_sets.get(lang_key)
+            if pset is not None:
+                _parsed_page_sets.move_to_end(lang_key)
+            need_delta_scan = lang_key not in _delta_counts
+        if pset is None:
+            new_pset = {i for i, c in enumerate(book.chapters) if c.is_parsed}
+            merged = _load_merged_book_dict_unlocked(book.book_id, target_language=target_language)
+            if isinstance(merged, dict) and isinstance(merged.get("chapters"), list):
+                for i, c in enumerate(merged["chapters"]):
+                    if isinstance(c, dict) and c.get("is_parsed", True):
+                        new_pset.add(i)
+            pset = new_pset
+        scanned_deltas: int | None = None
+        if need_delta_scan:
+            try:
+                scanned_deltas = sum(1 for p in pages_dir.iterdir() if p.suffix == ".json")
+            except OSError:
+                scanned_deltas = 1
         # Update parsed-page tracking and delta counts ONLY after the disk write succeeds.
         with _state_lock:
-            pset = _ensure_parsed_page_set_unlocked(book, target_language=target_language)
+            if lang_key not in _parsed_page_sets:
+                _state_cache_put(_parsed_page_sets, lang_key, pset)
+            else:
+                pset = _parsed_page_sets[lang_key]
+                _parsed_page_sets.move_to_end(lang_key)
             if ch.is_parsed:
                 pset.add(page_idx)
             else:
                 pset.discard(page_idx)
             if lang_key not in _delta_counts:
-                try:
-                    _state_cache_put(_delta_counts, lang_key, sum(1 for p in pages_dir.iterdir() if p.suffix == ".json"))
-                except OSError:
-                    _state_cache_put(_delta_counts, lang_key, 1)
+                _state_cache_put(_delta_counts, lang_key, scanned_deltas if scanned_deltas is not None else 1)
             elif not existed:
                 _state_cache_put(_delta_counts, lang_key, _delta_counts[lang_key] + 1)
             else:
@@ -546,29 +568,30 @@ def _execute_pending_flushes(
     metas: list[tuple[Book, str, int]],
     positions: list[tuple[str, int, int]] = (),  # type: ignore[assignment]
 ) -> None:
-    """Run pending delta compactions, meta.json updates, and reading-position writes under cache_write_lock."""
+    """Run pending delta compactions, meta.json updates, and reading-position writes under per-book locks."""
     for b, lang, gen in compactions:
         try:
             with get_book_write_lock(b.book_id):
                 _compact_book_deltas_unlocked(b, target_language=lang, expected_generation=gen)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Background delta compaction failed for %s (%s): %s", b.book_id[:12], lang, exc)
     for b, lang, gen in metas:
         try:
             with get_book_write_lock(b.book_id):
                 if get_book_generation(b.book_id) == gen and book_cache_dir(b.book_id).is_dir():
                     _write_book_meta(b, target_language=lang)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Background meta.json update failed for %s (%s): %s", b.book_id[:12], lang, exc)
     for bid, ch_idx, sent_idx in positions:
         try:
             save_reading_position(bid, ch_idx, sent_idx)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Background reading position save failed for %s: %s", bid[:12], exc)
 
 
 def _meta_debouncer_loop() -> None:
     """Single shared daemon thread flushing debounced meta.json updates, position writes, and delta compactions."""
+    global _meta_inflight
     while True:
         due_compactions: list[tuple[Book, str, int]] = []
         due_meta: list[tuple[Book, str, int]] = []
@@ -593,7 +616,13 @@ def _meta_debouncer_loop() -> None:
                 for bid in [k for k, (_c, _s, dl) in _pending_positions.items() if dl <= now]:
                     ch_idx, sent_idx, _dl = _pending_positions.pop(bid)
                     due_positions.append((bid, ch_idx, sent_idx))
-        _execute_pending_flushes(due_compactions, due_meta, due_positions)
+            _meta_inflight += 1
+        try:
+            _execute_pending_flushes(due_compactions, due_meta, due_positions)
+        finally:
+            with _meta_debouncer_cond:
+                _meta_inflight -= 1
+                _meta_debouncer_cond.notify_all()
 
 
 def schedule_reading_position(
@@ -658,8 +687,8 @@ def save_reading_position(sha256_hex: str, chapter_idx: int, sentence_idx: int =
             meta["last_sentence_idx"] = max(0, int(sentence_idx))
             meta["updated_at"] = time.time()
             atomic_write_json(meta_path, meta)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Could not save reading position for %s: %s", sha256_hex[:12], exc)
 
 
 def load_annotations(sha256_hex: str) -> dict:
@@ -828,16 +857,28 @@ def delete_cached_book(sha256_hex: str) -> None:
             logger.info("Deleted cached book %s", sha256_hex[:12])
 
 
-def flush_pending_saves() -> None:
-    """Flush any debounced meta.json writes, position writes, and pending compactions synchronously."""
+def flush_pending_saves(book_id: str | None = None) -> None:
+    """Flush debounced meta.json writes, position writes, and compactions (optionally scoped to one book_id)."""
     with _meta_debouncer_cond:
-        compactions = list(_pending_compactions.values())
-        _pending_compactions.clear()
-        metas = [(b, lang, gen) for b, lang, gen, _dl in _pending_meta_saves.values()]
-        _pending_meta_saves.clear()
-        positions = [(bid, ch_idx, sent_idx) for bid, (ch_idx, sent_idx, _dl) in _pending_positions.items()]
-        _pending_positions.clear()
+        if book_id is None:
+            compactions = list(_pending_compactions.values())
+            _pending_compactions.clear()
+            metas = [(b, lang, gen) for b, lang, gen, _dl in _pending_meta_saves.values()]
+            _pending_meta_saves.clear()
+            positions = [(bid, ch_idx, sent_idx) for bid, (ch_idx, sent_idx, _dl) in _pending_positions.items()]
+            _pending_positions.clear()
+        else:
+            comp_keys = [k for k in _pending_compactions if k[0] == book_id]
+            compactions = [_pending_compactions.pop(k) for k in comp_keys]
+            meta_keys = [k for k in _pending_meta_saves if k[0] == book_id]
+            metas = [(_b, _lang, _gen) for k in meta_keys for _b, _lang, _gen, _dl in (_pending_meta_saves.pop(k),)]
+            pos = _pending_positions.pop(book_id, None)
+            positions = [(book_id, pos[0], pos[1])] if pos is not None else []
     _execute_pending_flushes(compactions, metas, positions)
+    if book_id is None:
+        with _meta_debouncer_cond:
+            while _meta_inflight > 0:
+                _meta_debouncer_cond.wait(timeout=1.0)
 
 
 atexit.register(flush_pending_saves)

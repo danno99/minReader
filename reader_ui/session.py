@@ -823,8 +823,8 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         sent_idx = self.state.sentence_idx
 
         def _persist() -> None:
-            flush_pending_saves()
             if book_id:
+                flush_pending_saves(book_id=book_id)
                 save_reading_position(book_id, ch_idx, sent_idx)
 
         try:
