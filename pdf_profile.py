@@ -1401,7 +1401,7 @@ async def maybe_verify_conventions_with_vision_async(
                             matched.source = "conventions-vision"
                         if xr > 0 and xr not in matched.xrefs:
                             matched.xrefs.append(xr)
-                    else:
+                    elif role != "Ignore":
                         profile.icons.append(
                             _make_icon_entry(
                                 role=role,
