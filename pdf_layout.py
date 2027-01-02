@@ -936,23 +936,33 @@ def _extract_figures_and_icons(
         *,
         caption_edge_y: float | None = None,
         max_gap_from_caption: float | None = None,
+        clip_x1: float | None = None,
     ) -> tuple[str, pymupdf.Rect, list[str]] | None:
         if (b_bot - b_top) < 16.0:
             return None
         b_drawings = [
             dr
             for dr in non_rule_drawings
-            if (b_top - 4.0) <= ((dr.y0 + dr.y1) * 0.5) <= (b_bot + 4.0) and dr.y1 > b_top and dr.y0 < b_bot
+            if (b_top - 4.0) <= ((dr.y0 + dr.y1) * 0.5) <= (b_bot + 4.0)
+            and dr.y1 > b_top
+            and dr.y0 < b_bot
+            and (clip_x1 is None or dr.x1 <= clip_x1 + 2.0)
         ]
         b_rules = [
             dr
             for dr in body_h_rule_rects
-            if (b_top - 4.0) <= ((dr.y0 + dr.y1) * 0.5) <= (b_bot + 4.0) and dr.y1 > b_top and dr.y0 < b_bot
+            if (b_top - 4.0) <= ((dr.y0 + dr.y1) * 0.5) <= (b_bot + 4.0)
+            and dr.y1 > b_top
+            and dr.y0 < b_bot
+            and (clip_x1 is None or dr.x1 <= clip_x1 + 2.0)
         ]
         b_rasters = [
             (r, mid)
             for r, mid in raster_entries
-            if (b_top - 4.0) <= ((r.y0 + r.y1) * 0.5) <= (b_bot + 4.0) and r.y1 > b_top and r.y0 < b_bot
+            if (b_top - 4.0) <= ((r.y0 + r.y1) * 0.5) <= (b_bot + 4.0)
+            and r.y1 > b_top
+            and r.y0 < b_bot
+            and (clip_x1 is None or r.x1 <= clip_x1 + 2.0)
         ]
         has_enough = (
             len(b_drawings) >= 2
@@ -979,11 +989,15 @@ def _extract_figures_and_icons(
         if len(b_rasters) == 1 and (not b_drawings or b_rasters[0][0].get_area() >= vis_rect.get_area() * 0.65):
             return ("native", vis_rect, [])
         band_rect = _side_prose_band(b_top, b_bot, vis_rect)
+        if clip_x1 is not None:
+            band_rect = pymupdf.Rect(band_rect.x0, band_rect.y0, min(band_rect.x1, clip_x1), band_rect.y1) & page.rect
         if band_rect.is_empty or band_rect.width < 36.0 or band_rect.height < 16.0:
             band_rect = (vis_rect + (-8, -8, 8, 8)) & page.rect
+            if clip_x1 is not None:
+                band_rect = pymupdf.Rect(band_rect.x0, band_rect.y0, min(band_rect.x1, clip_x1), band_rect.y1) & page.rect
         return ("vec", band_rect, [mid for _r, mid in b_rasters])
 
-    for cap_idx, _cx0, cap_y0, _cx1, cap_y1 in fig_captions:
+    for cap_idx, cx0, cap_y0, _cx1, cap_y1 in fig_captions:
         cap_block_y1 = cap_y1
         k = cap_idx + 1
         while k < len(page_rows) and row_is_caption_line[k] and not CAPTION_PREFIX_RE.match(page_rows[k][4]):
@@ -991,7 +1005,27 @@ def _extract_figures_and_icons(
             k += 1
         above_y1 = max((by1 for _by0, by1 in boundary_ys if by1 <= cap_y0 - 2.0), default=page.rect.y0 + 2.0)
         below_y0 = min((by0 for by0, _by1 in boundary_ys if by0 >= cap_block_y1 + 2.0), default=page.rect.y1 - 2.0)
-        t1_res = _probe_caption_band(max(page.rect.y0 + 4.0, above_y1 + 2.0), cap_y0 - 2.0)
+        # Side-placed figure caption (e.g. Manning diagrams with "Figure 3.1 ..." right of bottom icons/labels):
+        # extend the band down past the caption baseline so bottom icons & labels are not cropped off,
+        # and clamp band_rect.x1 left of the caption so caption text is excluded from the image.
+        is_right_side_cap = cx0 >= (page.rect.x0 + pw * 0.45) and any(
+            r.x1 <= cx0 - 4.0 and r.y1 >= cap_y0 - 24.0 and r.y0 <= cap_block_y1 + 4.0
+            for r in non_rule_drawings
+        ) or (
+            cx0 >= (page.rect.x0 + pw * 0.45)
+            and any(
+                r.x1 <= cx0 - 4.0 and r.y1 >= cap_y0 - 24.0 and r.y0 <= cap_block_y1 + 4.0
+                for r, _mid in raster_entries
+            )
+        )
+        if is_right_side_cap:
+            t1_res = _probe_caption_band(
+                max(page.rect.y0 + 4.0, above_y1 + 2.0),
+                min(page.rect.y1 - 4.0, below_y0 - 2.0, cap_block_y1 + 6.0),
+                clip_x1=cx0 - 4.0,
+            )
+        else:
+            t1_res = _probe_caption_band(max(page.rect.y0 + 4.0, above_y1 + 2.0), cap_y0 - 2.0)
         if t1_res is None:
             t1_res = _probe_caption_band(
                 cap_block_y1 + 2.0,
@@ -1817,8 +1851,8 @@ def _extract_page_regions(
             # Skip diagram labels inside extracted figure bands and cell text inside delegated table rects.
             if any(er.x0 - 2.0 <= cx <= er.x1 + 2.0 and er.y0 - 2.0 <= cy <= er.y1 + 2.0 for er in exclusion_rects):
                 continue
-            # Side-by-side wrapped prose next to a figure routes to Vision.
-            if any(
+            # Side-by-side wrapped prose next to a figure routes to Vision (side captions stay in Direct Text).
+            if not CAPTION_PREFIX_RE.match(plain) and any(
                 fig.ink_rect.y0 + 4.0 <= cy <= fig.ink_rect.y1 - 4.0
                 and (lx1 <= fig.ink_rect.x0 + 4.0 or lx0 >= fig.ink_rect.x1 - 4.0)
                 and len(plain) >= 24

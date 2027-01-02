@@ -2966,6 +2966,48 @@ class TestAuditFixes(unittest.TestCase):
             self.assertEqual(len(plan.img_items), 1)
             storage.delete_cached_book(book.book_id)
 
+    def test_side_captioned_diagram_keeps_bottom_labels_and_clean_caption(self) -> None:
+        """A right-side 'Figure 3.1 ...' caption beside bottom icon labels must not crop icons or merge labels into caption."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        p.insert_text((70, 50), "36", fontsize=8.0, fontname="hebo")
+        p.insert_text((200, 50), "CHAPTER 3 Writing ARM templates", fontsize=8.0, fontname="heit")
+        # Diagram boxes (top + middle + bottom row)
+        for ci in range(3):
+            x0 = 90 + ci * 82
+            p.draw_rect(pymupdf.Rect(x0, 95, x0 + 36, 125), fill=(0.5, 0.7, 0.65), color=(0.2, 0.3, 0.3), width=0.6)
+        p.draw_rect(pymupdf.Rect(90, 150, 122, 182), fill=(0.3, 0.5, 0.8), color=(0.2, 0.3, 0.4), width=0.6)
+        labels = ["Key Vault", "SQL Server", "SQL database"]
+        for ci, lbl in enumerate(labels):
+            x0 = 90 + ci * 82
+            p.draw_rect(pymupdf.Rect(x0, 200, x0 + 36, 232), fill=(0.8, 0.7, 0.2), color=(0.3, 0.3, 0.2), width=0.6)
+            p.insert_text((x0 - 4, 244), lbl, fontsize=7.5, fontname="helv")
+        # Side caption aligned with bottom icon labels (right half of page)
+        p.insert_text((312, 238), "Figure 3.1  A simple application", fontsize=7.5, fontname="hebo")
+        p.insert_text((312, 249), "architecture", fontsize=7.5, fontname="hebo")
+        # Body prose below
+        p.insert_text(
+            (72, 286),
+            "While reading this chapter, you will create a template with these components one by one.",
+            fontsize=9.5,
+            fontname="helv",
+        )
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "side_caption_fig31.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 60", "", "Original", use_text_layer=True)
+            self.assertEqual(len(plan.img_items), 1)
+            self.assertEqual(plan.mode, "direct-regions")
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertNotIn("Key Vault", md)
+            self.assertNotIn("SQL Server", md)
+            self.assertNotIn("SQL database", md)
+            self.assertIn("Figure 3.1", md)
+            self.assertIn("architecture", md)
+            storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()
