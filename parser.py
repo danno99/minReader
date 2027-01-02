@@ -534,26 +534,28 @@ def _protect_markdown_math(md: str) -> tuple[str, dict[str, str]]:
             math_slots[key] = f'<span class="reader-inline-math">${escaped}$</span>'
         return key
 
-    segments = _FENCE_SPLIT_RE.split(md)
-    out_segments: list[str] = []
-    for idx, seg in enumerate(segments):
-        if idx % 2 == 1:
-            out_segments.append(seg)
-            continue
+    def _sub_inline(m: re.Match) -> str:
+        inner = m.group(1)
+        if _CURRENCY_RE.match(inner):
+            return m.group(0)
+        return _stash(inner, False)
+
+    def _protect_prose(seg: str) -> str:
         seg = _DISPLAY_MATH_RE.sub(lambda m: _stash(m.group(1).strip(), True), seg)
         inline_parts = _INLINE_CODE_SPLIT_RE.split(seg)
-        for j, part in enumerate(inline_parts):
-            if j % 2 == 1:
-                continue
+        for j in range(0, len(inline_parts), 2):
+            inline_parts[j] = _INLINE_MATH_RE.sub(_sub_inline, inline_parts[j])
+        return "".join(inline_parts)
 
-            def _sub_inline(m: re.Match) -> str:
-                inner = m.group(1)
-                if _CURRENCY_RE.match(inner):
-                    return m.group(0)
-                return _stash(inner, False)
-
-            inline_parts[j] = _INLINE_MATH_RE.sub(_sub_inline, part)
-        out_segments.append("".join(inline_parts))
+    out_segments: list[str] = []
+    last = 0
+    for m in _FENCE_SPLIT_RE.finditer(md):
+        if m.start() > last:
+            out_segments.append(_protect_prose(md[last : m.start()]))
+        out_segments.append(m.group(0))
+        last = m.end()
+    if last < len(md):
+        out_segments.append(_protect_prose(md[last:]))
     return "".join(out_segments), math_slots
 
 
@@ -564,6 +566,7 @@ def _build_chapter_from_markdown(
     img_items: list[tuple[str, str]],
     *,
     book_langs: tuple[str, ...] = (),
+    reclassify_fences: bool = True,
 ) -> Chapter:
     """Convert Markdown to HTML via PlainMarkdown (client-side highlighting), classify code fences, inject figures & math, and wrap TTS words."""
     cleaned_md = (md_text or "").strip()
@@ -583,7 +586,11 @@ def _build_chapter_from_markdown(
 
     def _finalize_open_fence() -> None:
         nonlocal open_fence_len, open_fence_line_idx, open_declared_lang
-        resolved = detect_code_language(open_code_lines, hint=open_declared_lang, book_langs=book_langs)
+        resolved = (
+            detect_code_language(open_code_lines, hint=open_declared_lang, book_langs=book_langs)
+            if reclassify_fences
+            else normalize_lang_alias(open_declared_lang)
+        )
         if 0 <= open_fence_line_idx < len(fixed_lines):
             fixed_lines[open_fence_line_idx] = f"{open_bq_prefix}{open_fence_char * open_fence_len}{resolved}"
         if fence_langs:
@@ -1271,6 +1278,7 @@ async def _parse_pdf_page_impl(
                     md_text,
                     img_items,
                     book_langs=book_langs,
+                    reclassify_fences=(plan.mode != "direct-regions"),
                 )
                 built.title = existing.title
                 built.group_title = existing.group_title

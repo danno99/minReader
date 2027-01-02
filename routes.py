@@ -252,12 +252,13 @@ def register_routes() -> None:
                 media_type=item.mime_type,
                 headers={"Cache-Control": "public, max-age=3600"},
             )
-        data = item._data or await asyncio.to_thread(lambda: item.data)
-        return Response(
-            content=data,
-            media_type=item.mime_type,
-            headers={"Cache-Control": "public, max-age=3600"},
-        )
+        if item._data:
+            return Response(
+                content=item._data,
+                media_type=item.mime_type,
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+        raise HTTPException(status_code=404, detail="Media item file missing")
 
     @app.get("/api/pdf-page/{book_id}/{page_idx}")
     async def get_pdf_page(book_id: str, page_idx: int) -> Response:
@@ -290,7 +291,6 @@ def register_routes() -> None:
         fmt_clean = fmt.lower().strip()
         if fmt_clean not in ("md", "epub"):
             raise HTTPException(status_code=400, detail="Unsupported export format")
-        await asyncio.to_thread(flush_pending_saves)
         book = await asyncio.to_thread(load_cached_book_or_default, book_id, lang, allow_pdf_fallback=True)
         if book is None or not book.chapters:
             raise HTTPException(status_code=404, detail="Cached book not found")

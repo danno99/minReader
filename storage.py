@@ -17,6 +17,7 @@ import pymupdf
 
 from config import DEFAULT_LANGUAGE
 from models import (
+    _PAGE_MEDIA_RE,
     CACHE_BOOKS_DIR,
     Book,
     atomic_write_bytes,
@@ -36,7 +37,7 @@ _preview_cache: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
 _PREVIEW_CACHE_MAX = 32
 _meta_debouncer_cond = threading.Condition()
 _pending_meta_saves: dict[tuple[str, str], tuple[Book, str, int, float]] = {}  # (book_id, lang_slug) -> (book, lang, gen, deadline)
-_pending_compactions: dict[tuple[str, str], tuple[Book, int]] = {}  # (book_id, lang) -> (book, gen)
+_pending_compactions: dict[tuple[str, str], tuple[Book, str, int]] = {}  # (book_id, lang_slug) -> (book, lang, gen)
 _meta_debouncer_thread: threading.Thread | None = None
 _delta_counts: dict[tuple[str, str], int] = {}
 _parsed_page_sets: dict[tuple[str, str], set[int]] = {}
@@ -186,11 +187,6 @@ def save_cover_from_image_bytes(sha256_hex: str, img_bytes: bytes, filetype: str
         pass
 
 
-def page_media_prefix(book_id: str, page_idx: int) -> str:
-    """Canonical media_id prefix for assets belonging to a specific 0-based PDF page."""
-    return f"{book_id[:12]}-p{page_idx + 1}-"
-
-
 def has_pdf_source(book: Book) -> bool:
     """Return True if a PDF book has raw PDF data on disk or in memory for parsing/preview."""
     return bool(book.pdf_bytes) or (bool(book.book_id) and book_source_pdf_path(book.book_id).exists())
@@ -205,7 +201,7 @@ def _load_merged_book_dict_unlocked(sha256_hex: str, target_language: str = DEFA
     raw_media = data.get("media")
     pages_dir = book_pages_dir(sha256_hex, target_language=target_language)
     if isinstance(raw_chapters, list) and isinstance(raw_media, dict) and pages_dir.is_dir():
-        stale_prefixes: list[str] = []
+        stale_pages: set[int] = set()
         added_media: dict[str, dict] = {}
         for p_file in pages_dir.iterdir():
             if p_file.suffix != ".json":
@@ -221,12 +217,19 @@ def _load_merged_book_dict_unlocked(sha256_hex: str, target_language: str = DEFA
                 continue
             if isinstance(delta.get("chapter"), dict):
                 raw_chapters[p_idx] = delta["chapter"]
-            stale_prefixes.append(page_media_prefix(sha256_hex, p_idx))
+            stale_pages.add(p_idx)
             for mid, mv in (delta.get("media") or {}).items():
                 added_media[mid] = mv
-        if stale_prefixes:
-            prefix_tuple = tuple(stale_prefixes)
-            for old_mid in [k for k in raw_media if k.startswith(prefix_tuple)]:
+        if stale_pages:
+            prefix_head = f"{sha256_hex[:12]}-p" if sha256_hex else ""
+            stale_mids: list[str] = []
+            for old_mid in raw_media:
+                if prefix_head and not old_mid.startswith(prefix_head):
+                    continue
+                m = _PAGE_MEDIA_RE.search(old_mid)
+                if m and (int(m.group(1)) - 1) in stale_pages:
+                    stale_mids.append(old_mid)
+            for old_mid in stale_mids:
                 raw_media.pop(old_mid, None)
         if added_media:
             raw_media.update(added_media)
@@ -500,10 +503,30 @@ def _schedule_background_compaction(book: Book, target_language: str, gen: int) 
     """Queue a full-book delta compaction on the shared background worker thread."""
     lang_slug = _lang_slug(target_language)
     with _meta_debouncer_cond:
-        _pending_compactions[(book.book_id, target_language)] = (book, gen)
+        _pending_compactions[(book.book_id, lang_slug)] = (book, target_language, gen)
         _pending_meta_saves.pop((book.book_id, lang_slug), None)
         _ensure_debouncer_thread_locked()
         _meta_debouncer_cond.notify()
+
+
+def _execute_pending_flushes(
+    compactions: list[tuple[Book, str, int]],
+    metas: list[tuple[Book, str, int]],
+) -> None:
+    """Run pending delta compactions and meta.json updates under cache_write_lock."""
+    for b, lang, gen in compactions:
+        try:
+            with cache_write_lock:
+                _compact_book_deltas_unlocked(b, target_language=lang, expected_generation=gen)
+        except Exception:
+            pass
+    for b, lang, gen in metas:
+        try:
+            with cache_write_lock:
+                if _book_generations.get(b.book_id, 0) == gen and book_cache_dir(b.book_id).is_dir():
+                    _write_book_meta(b, target_language=lang)
+        except Exception:
+            pass
 
 
 def _meta_debouncer_loop() -> None:
@@ -515,8 +538,7 @@ def _meta_debouncer_loop() -> None:
             while not _pending_meta_saves and not _pending_compactions:
                 _meta_debouncer_cond.wait()
             if _pending_compactions:
-                for (_bid, lang), (b, gen) in list(_pending_compactions.items()):
-                    due_compactions.append((b, lang, gen))
+                due_compactions.extend(_pending_compactions.values())
                 _pending_compactions.clear()
             else:
                 now = time.monotonic()
@@ -528,19 +550,7 @@ def _meta_debouncer_loop() -> None:
                 for key in [k for k, (_b, _lang, _gen, dl) in _pending_meta_saves.items() if dl <= now]:
                     b, lang, gen, _dl = _pending_meta_saves.pop(key)
                     due_meta.append((b, lang, gen))
-        for b, lang, gen in due_compactions:
-            try:
-                with cache_write_lock:
-                    _compact_book_deltas_unlocked(b, target_language=lang, expected_generation=gen)
-            except Exception:
-                pass
-        for b, lang, gen in due_meta:
-            try:
-                with cache_write_lock:
-                    if _book_generations.get(b.book_id, 0) == gen and book_cache_dir(b.book_id).is_dir():
-                        _write_book_meta(b, target_language=lang)
-            except Exception:
-                pass
+        _execute_pending_flushes(due_compactions, due_meta)
 
 
 def schedule_meta_update(
@@ -613,40 +623,25 @@ def _hl_key(h: dict) -> str:
     hid = str(h.get("id") or "").strip()
     if hid:
         return hid
-    return f"{h.get('chapter_idx', -1)}:{h.get('w0', -1)}:{h.get('w1', -1)}"
+    return f"{h.get('chapter_idx', -1)}:{h.get('start_wid', -1)}:{h.get('end_wid', -1)}"
 
 
-def save_annotations(
-    sha256_hex: str,
-    data: dict,
-    *,
-    base: dict | None = None,
-    expected_generation: int | None = None,
-) -> dict:
-    """Persist a book's bookmarks and highlights atomically, delegating 3-way merges to apply_annotation_deltas."""
-    cur_bms = [dict(b) for b in (data.get("bookmarks") or [])]
-    cur_hls = [dict(h) for h in (data.get("highlights") or [])]
-    if not is_safe_book_id(sha256_hex):
-        return {"bookmarks": cur_bms, "highlights": cur_hls}
-    if base is not None:
-        base_bm_map = {_bm_key(b): dict(b) for b in (base.get("bookmarks") or [])}
-        cur_bm_map = {_bm_key(b): b for b in cur_bms}
-        base_hl_map = {_hl_key(h): dict(h) for h in (base.get("highlights") or [])}
-        cur_hl_map = {_hl_key(h): h for h in cur_hls}
-        return apply_annotation_deltas(
-            sha256_hex,
-            upsert_bookmarks={k: v for k, v in cur_bm_map.items() if k not in base_bm_map or base_bm_map[k] != v},
-            delete_bookmarks=set(base_bm_map.keys()) - set(cur_bm_map.keys()),
-            upsert_highlights={k: v for k, v in cur_hl_map.items() if k not in base_hl_map or base_hl_map[k] != v},
-            delete_highlights=set(base_hl_map.keys()) - set(cur_hl_map.keys()),
-            expected_generation=expected_generation,
-        )
-    with cache_write_lock:
-        if expected_generation is not None and _book_generations.get(sha256_hex, 0) != expected_generation:
-            return {"bookmarks": cur_bms, "highlights": cur_hls}
-        payload = {"bookmarks": cur_bms, "highlights": cur_hls}
-        atomic_write_json(book_annotations_path(sha256_hex), payload)
-        return payload
+def diff_annotations(
+    prev: dict | None,
+    cur: dict,
+) -> tuple[dict[int, dict], set[int], dict[str, dict], set[str]]:
+    """Compute (upsert_bms, delete_bms, upsert_hls, delete_hls) between two annotation snapshots."""
+    base = prev or {}
+    base_bm_map = {_bm_key(b): dict(b) for b in (base.get("bookmarks") or ())}
+    cur_bm_map = {_bm_key(b): dict(b) for b in (cur.get("bookmarks") or ())}
+    up_bms = {k: v for k, v in cur_bm_map.items() if k not in base_bm_map or base_bm_map[k] != v}
+    del_bms = set(base_bm_map.keys()) - set(cur_bm_map.keys())
+
+    base_hl_map = {_hl_key(h): dict(h) for h in (base.get("highlights") or ())}
+    cur_hl_map = {_hl_key(h): dict(h) for h in (cur.get("highlights") or ())}
+    up_hls = {k: v for k, v in cur_hl_map.items() if k not in base_hl_map or base_hl_map[k] != v}
+    del_hls = set(base_hl_map.keys()) - set(cur_hl_map.keys())
+    return up_bms, del_bms, up_hls, del_hls
 
 
 def apply_annotation_deltas(
@@ -773,23 +768,11 @@ def delete_cached_book(sha256_hex: str) -> None:
 def flush_pending_saves() -> None:
     """Flush any debounced meta.json writes and pending compactions synchronously."""
     with _meta_debouncer_cond:
-        compactions = [(b, lang, gen) for (_bid, lang), (b, gen) in _pending_compactions.items()]
+        compactions = list(_pending_compactions.values())
         _pending_compactions.clear()
         metas = [(b, lang, gen) for b, lang, gen, _dl in _pending_meta_saves.values()]
         _pending_meta_saves.clear()
-    for b, lang, gen in compactions:
-        try:
-            with cache_write_lock:
-                _compact_book_deltas_unlocked(b, target_language=lang, expected_generation=gen)
-        except Exception:
-            pass
-    for b, lang, gen in metas:
-        try:
-            with cache_write_lock:
-                if _book_generations.get(b.book_id, 0) == gen and book_cache_dir(b.book_id).is_dir():
-                    _write_book_meta(b, target_language=lang)
-        except Exception:
-            pass
+    _execute_pending_flushes(compactions, metas)
 
 
 atexit.register(flush_pending_saves)

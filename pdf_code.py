@@ -195,6 +195,16 @@ _BASH_CMD_RE = re.compile(
     r"tar|ssh|scp|jq|systemctl|source|set\s+-[euox]|if\s+\[|for\s+\w+\s+in\b)\b)",
     re.MULTILINE,
 )
+_PY_BOOL_RE = re.compile(r"\b(?:True|False|None)\b")
+_JSON_LIT_VAL_RE = re.compile(r":\s*(?:null|true|false)\b")
+_HTTP_URL_RE = re.compile(r"^\s*https?://")
+_YAML_LEAD_RE = re.compile(r"^\s*(?:-\s+)?")
+_YAML_BLOCK_SCALAR_RE = re.compile(r":\s*[|>][-+]?\s*(?:#.*)?$")
+_YAML_LIST_ITEM_RE = re.compile(r"^\s*-\s+\S")
+_BRACE_CODE_END_RE = re.compile(r"(?:\{|;\s*$)\s*$")
+_YAML_RUN_CMD_RE = re.compile(r"^\s*(?:-\s+)?(?:run|cmd|command|script|echo)\s*:")
+_YAML_STRUCT_LINE_RE = re.compile(r"^\s*(?:-\s+\S|#|\-\-\-\s*$|\.\.\.\s*$)")
+_PROSE_HEADING_RE = re.compile(r"^[A-Z][a-z]+(?:\s+[A-Za-z0-9]+){3,}:")
 _LS_OUT_RE = re.compile(r"^(?:total\s+\d+|[d\-lcbps][rwx\-]{9}\s+\d+\s+\S+)", re.MULTILINE)
 
 _BOOK_TITLE_HINTS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
@@ -338,7 +348,7 @@ def _score_code_languages(code_lines: list[str], *, book_langs: tuple[str, ...] 
         _add("dockerfile", 5 + docker_hits * 2)
 
     # 4. JSON (exact structural parse first, then truncated head & page-split continuation fragments)
-    has_py_bool = bool(re.search(r"\b(?:True|False|None)\b", sample))
+    has_py_bool = bool(_PY_BOOL_RE.search(sample))
     has_py_assign = bool(_PY_ASSIGN_RE.search(sample))
     has_js_kw = bool(_JS_RE.search(sample))
     if stripped[0] in "{[" and stripped[-1] in "}]" and (":" in stripped or "," in stripped) and len(stripped) <= 12000:
@@ -353,18 +363,19 @@ def _score_code_languages(code_lines: list[str], *, book_langs: tuple[str, ...] 
     if not has_ascii_banner and not has_js_kw and not has_py_bool and not has_py_assign and not _PY_FSTRING_RE.search(sample) and not _PY_DICT_IDENT_VAL_RE.search(sample):
         if stripped[0] in "{[" and len(_JSON_KV_RE.findall(stripped)) >= 2:
             _add("json", 6)
-        elif first[:1] in '{["}],' and (json_pair_hits >= 2 or (json_pair_hits >= 1 and re.search(r":\s*(?:null|true|false)\b", sample))):
+        elif first[:1] in '{["}],' and (json_pair_hits >= 2 or (json_pair_hits >= 1 and _JSON_LIT_VAL_RE.search(sample))):
             struct_lines = sum(1 for ln in non_empty if _JSON_STRUCT_LINE_RE.match(ln))
             if struct_lines / max(1, len(non_empty)) >= 0.60:
                 _add("json", 6)
 
     # 5. YAML (structural PyYAML check + GitHub Actions/Kubernetes/Compose/block-scalar signals)
     yaml_kv_lines: list[str] = []
+    yaml_kv_indices: set[int] = set()
     yaml_kv_keys: list[str] = []
     for li, ln in enumerate(non_empty):
         if (
             not YAML_KV_RE.match(ln)
-            or re.match(r"^\s*https?://", ln)
+            or _HTTP_URL_RE.match(ln)
             or "::" in ln.split(":", 1)[0]
             or ln.lstrip().startswith(("#", "//", "/*", "*", "$", ">"))
         ):
@@ -372,7 +383,7 @@ def _score_code_languages(code_lines: list[str], *, book_langs: tuple[str, ...] 
         # Bare `KEY:` header with nothing after `:` is only YAML if followed by an indented child or `- ` sequence
         # (prevents mistaking plain-English prompt templates like `ROLE:\nYou are a ...` for YAML).
         key_part, after_colon = ln.split(":", 1)
-        key_clean = re.sub(r"^\s*(?:-\s+)?", "", key_part).strip()
+        key_clean = _YAML_LEAD_RE.sub("", key_part).strip()
         if not after_colon.strip():
             if li + 1 >= len(non_empty):
                 continue
@@ -382,15 +393,16 @@ def _score_code_languages(code_lines: list[str], *, book_langs: tuple[str, ...] 
             if nxt_ind <= cur_ind and not nxt_ln.lstrip().startswith("- "):
                 continue
         yaml_kv_lines.append(ln)
+        yaml_kv_indices.add(li)
         yaml_kv_keys.append(key_clean)
     yaml_actions_hits = len(_YAML_ACTIONS_RE.findall(sample))
-    yaml_block_scalars = sum(1 for ln in non_empty if re.search(r":\s*[|>][-+]?\s*(?:#.*)?$", ln))
-    yaml_list_items = sum(1 for ln in non_empty if re.match(r"^\s*-\s+\S", ln))
+    yaml_block_scalars = sum(1 for ln in non_empty if _YAML_BLOCK_SCALAR_RE.search(ln))
+    yaml_list_items = sum(1 for ln in non_empty if _YAML_LIST_ITEM_RE.match(ln))
     brace_code_lines = sum(
         1
         for ln in non_empty
-        if re.search(r"(?:\{|;\s*$)\s*$", ln)
-        and not re.match(r"^\s*(?:-\s+)?(?:run|cmd|command|script|echo)\s*:", ln)
+        if _BRACE_CODE_END_RE.search(ln)
+        and not _YAML_RUN_CMD_RE.match(ln)
         and "${{" not in ln
     )
     c_brace_lines = sum(1 for ln in non_empty if _C_BLOCK_LINE_RE.search(ln))
@@ -404,13 +416,13 @@ def _score_code_languages(code_lines: list[str], *, book_langs: tuple[str, ...] 
     )
     yaml_struct_lines = sum(
         1
-        for ln in non_empty
-        if ln in yaml_kv_lines
-        or re.match(r"^\s*(?:-\s+\S|#|\-\-\-\s*$|\.\.\.\s*$)", ln)
+        for li, ln in enumerate(non_empty)
+        if li in yaml_kv_indices
+        or _YAML_STRUCT_LINE_RE.match(ln)
         or (yaml_block_scalars > 0 and ln[:1].isspace())
     )
     yaml_density = yaml_struct_lines / max(1, len(non_empty))
-    has_prose_heading = bool(re.match(r"^[A-Z][a-z]+(?:\s+[A-Za-z0-9]+){3,}:", first))
+    has_prose_heading = bool(_PROSE_HEADING_RE.match(first))
     if not has_ascii_banner and (has_lower_yaml_key or yaml_actions_hits > 0) and (valid_yaml_struct or not has_prose_heading):
         if yaml_actions_hits > 0:
             _add("yaml", 6 + min(9, yaml_actions_hits * 3))

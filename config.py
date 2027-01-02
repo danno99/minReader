@@ -365,9 +365,18 @@ def apply_saved_settings(state: ReaderState) -> None:
                 val = max(0.0, min(0.40, float(val)))
             elif key == "warmth":
                 val = max(0, min(100, int(val)))
-            elif key in ("bionic_reading", "cursor_ruler", "dim_images", "sidebar_open"):
-                val = bool(val)
-            elif key == "two_column":
+            elif key in (
+                "bionic_reading",
+                "cursor_ruler",
+                "dim_images",
+                "sidebar_open",
+                "two_column",
+                "continuous_scroll",
+                "background_parse",
+                "smart_hybrid",
+                "hardcover_auto_sync",
+                "tts_bar_collapsed",
+            ):
                 val = bool(val)
             elif key == "sidebar_width":
                 val = max(200, min(900, int(val)))

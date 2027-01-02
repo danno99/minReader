@@ -1105,7 +1105,11 @@ class TestCore(unittest.TestCase):
                         }
                     ],
                 }
-                storage.save_annotations(book.book_id, notes)
+                storage.apply_annotation_deltas(
+                    book.book_id,
+                    upsert_bookmarks={1: notes["bookmarks"][0]},
+                    upsert_highlights={"h1": notes["highlights"][0]},
+                )
                 loaded = storage.load_annotations(book.book_id)
                 self.assertEqual(len(loaded["bookmarks"]), 1)
                 self.assertEqual(len(loaded["highlights"]), 1)

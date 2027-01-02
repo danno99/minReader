@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import json
 import logging
 import re
 import weakref
@@ -18,7 +17,8 @@ import pymupdf
 from config import PDF_RENDER_DPI, LLMConfig
 from llm import llm_classify_conventions_page_async
 from pdf_code import infer_book_code_languages
-from storage import atomic_write_bytes, book_profile_path, cache_write_lock, get_cached_pdf_doc, pdf_doc_lock
+from models import atomic_write_json, read_json_dict
+from storage import book_profile_path, cache_write_lock, get_cached_pdf_doc, pdf_doc_lock
 from structured_pages import PageSpan, collect_page_spans
 
 logger = logging.getLogger(__name__)
@@ -299,15 +299,21 @@ def group_spans_into_rows(
         return rows
     sorted_spans = sorted((s for s in spans if s[4].strip()), key=lambda s: ((s[1] + s[3]) * 0.5, s[0]))
     buckets: list[list[PageSpan]] = []
+    bucket_ysum = 0.0
+    bucket_cnt = 0
     for sp in sorted_spans:
         ym = (sp[1] + sp[3]) * 0.5
         if buckets:
-            prev_ym = sum((p[1] + p[3]) * 0.5 for p in buckets[-1]) / len(buckets[-1])
+            prev_ym = bucket_ysum / bucket_cnt
             tol = max(3.0, min(6.5, sp[5] * 0.45))
             if abs(ym - prev_ym) <= tol:
                 buckets[-1].append(sp)
+                bucket_ysum += ym
+                bucket_cnt += 1
                 continue
         buckets.append([sp])
+        bucket_ysum = ym
+        bucket_cnt = 1
 
     for grp in buckets:
         grp.sort(key=lambda s: s[0])
@@ -535,7 +541,6 @@ def extract_small_icon_candidates(
     page: pymupdf.Page,
     *,
     drawings: list[dict] | None = None,
-    raw_images: list | None = None,
     max_x1_frac: float = 0.56,
 ) -> list[tuple[pymupdf.Rect, int]]:
     """Find small left-side raster and tightly-clustered vector icon candidates (16..104pt or pill badges) with zero pixel decoding."""
@@ -543,7 +548,7 @@ def extract_small_icon_candidates(
     max_x1 = pw * max_x1_frac
     cands: list[tuple[pymupdf.Rect, int]] = []
     try:
-        for rr, xr, _iw, _ih in iter_page_image_rects(page, raw_images=raw_images, min_px=12):
+        for rr, xr, _iw, _ih in iter_page_image_rects(page, min_px=12):
             if is_small_icon_rect(rr, max_x1):
                 merged_r = False
                 for ci, (cr, cxr) in enumerate(cands):
@@ -628,15 +633,11 @@ def _icons_match_score(
 class MarginBand:
     top_cutoff_frac: float = 0.0
     bottom_cutoff_frac: float = 1.0
-    sample_header: str = ""
-    sample_footer: str = ""
 
     def to_dict(self) -> dict:
         return {
             "top_cutoff_frac": round(self.top_cutoff_frac, 4),
             "bottom_cutoff_frac": round(self.bottom_cutoff_frac, 4),
-            "sample_header": self.sample_header,
-            "sample_footer": self.sample_footer,
         }
 
     @classmethod
@@ -644,8 +645,6 @@ class MarginBand:
         return cls(
             top_cutoff_frac=float(data.get("top_cutoff_frac") or 0.0),
             bottom_cutoff_frac=float(data.get("bottom_cutoff_frac", 1.0)),
-            sample_header=str(data.get("sample_header") or ""),
-            sample_footer=str(data.get("sample_footer") or ""),
         )
 
 
@@ -710,7 +709,6 @@ class BookProfile:
     book_id: str
     page_count: int
     version: int = PROFILE_VERSION
-    body_font: str = ""
     body_size: float = 10.5
     even_body_x0: float = 72.0
     odd_body_x0: float = 72.0
@@ -772,7 +770,6 @@ class BookProfile:
             "version": self.version,
             "book_id": self.book_id,
             "page_count": self.page_count,
-            "body_font": self.body_font,
             "body_size": round(self.body_size, 2),
             "even_body_x0": round(self.even_body_x0, 1),
             "odd_body_x0": round(self.odd_body_x0, 1),
@@ -800,7 +797,6 @@ class BookProfile:
             version=PROFILE_VERSION,
             book_id=str(data.get("book_id") or ""),
             page_count=int(data.get("page_count") or 0),
-            body_font=str(data.get("body_font") or ""),
             body_size=float(data.get("body_size") or 10.5),
             even_body_x0=float(data.get("even_body_x0") or 72.0),
             odd_body_x0=float(data.get("odd_body_x0") or 72.0),
@@ -828,11 +824,10 @@ def load_book_profile(book_id: str) -> BookProfile | None:
     cached = _profile_cache.get(book_id)
     if cached is not None:
         return cached
-    path = book_profile_path(book_id)
-    if not path.exists():
+    raw = read_json_dict(book_profile_path(book_id))
+    if raw is None:
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
         prof = BookProfile.from_dict(raw)
         if prof is not None:
             _store_profile_in_mem(prof)
@@ -844,9 +839,8 @@ def load_book_profile(book_id: str) -> BookProfile | None:
 def save_book_profile(profile: BookProfile) -> None:
     _store_profile_in_mem(profile)
     path = book_profile_path(profile.book_id)
-    payload = json.dumps(profile.to_dict(), ensure_ascii=False, indent=2).encode("utf-8")
     with cache_write_lock:
-        atomic_write_bytes(path, payload)
+        atomic_write_json(path, profile.to_dict(), indent=2)
 
 
 def _fit_margin_band(
@@ -901,27 +895,23 @@ def _fit_margin_band(
 
     min_count = max(3, int(n * 0.35))
     top_cutoff = 0.0
-    sample_hdr = ""
     if len(top_hits) >= min_count:
         buckets: Counter[int] = Counter(round(h[0] * 50) for h in top_hits)
         mode_b, cnt = buckets.most_common(1)[0]
         if cnt >= min_count:
             cluster = [h for h in top_hits if abs(round(h[0] * 50) - mode_b) <= 1]
             top_cutoff = max(h[1] for h in cluster) + 0.006
-            sample_hdr = cluster[0][2]
     if len(top_rules) >= min_count:
         r_med = sorted(top_rules)[len(top_rules) // 2]
         top_cutoff = max(top_cutoff, r_med + 0.004)
 
     bot_cutoff = 1.0
-    sample_ftr = ""
     if len(bot_hits) >= min_count:
         buckets = Counter(round(h[0] * 50) for h in bot_hits)
         mode_b, cnt = buckets.most_common(1)[0]
         if cnt >= min_count:
             cluster = [h for h in bot_hits if abs(round(h[0] * 50) - mode_b) <= 1]
             bot_cutoff = min(h[1] for h in cluster) - 0.006
-            sample_ftr = cluster[0][2]
     if len(bot_rules) >= min_count:
         r_med = sorted(bot_rules)[len(bot_rules) // 2]
         bot_cutoff = min(bot_cutoff, r_med - 0.004)
@@ -934,8 +924,6 @@ def _fit_margin_band(
     return MarginBand(
         top_cutoff_frac=top_cutoff,
         bottom_cutoff_frac=bot_cutoff,
-        sample_header=sample_hdr,
-        sample_footer=sample_ftr,
     )
 
 
@@ -1090,7 +1078,7 @@ def build_book_profile(
         icon_step = max(1.0, (end - start) / 64.0)
         icon_sample_indices = sorted({min(n_pages - 1, int(round(start + i * icon_step))) for i in range(64)})
 
-    font_chars: Counter[tuple[str, float]] = Counter()
+    font_chars: Counter[float] = Counter()
     even_x0s: list[float] = []
     odd_x0s: list[float] = []
     even_margin_samples: list[tuple[list[tuple[float, float, str, float]], float | None, float | None, float]] = []
@@ -1210,7 +1198,7 @@ def build_book_profile(
                     if is_m:
                         mono_c += len(st)
                     else:
-                        font_chars[(fname, fsz)] += len(st)
+                        font_chars[fsz] += len(st)
                     tot_c += len(st)
                 if tot_c >= 4 and (mono_c / tot_c) >= 0.80:
                     page_mono_runs.append(l_txt)
@@ -1247,7 +1235,7 @@ def build_book_profile(
                 if sp_idx not in conv_pages and len(conv_pages) < 2:
                     conv_pages.append(sp_idx)
 
-    body_font, body_size = font_chars.most_common(1)[0][0] if font_chars else ("", 10.5)
+    body_size = font_chars.most_common(1)[0][0] if font_chars else 10.5
     even_x0s.sort()
     odd_x0s.sort()
     even_body_x0 = even_x0s[max(0, int(len(even_x0s) * 0.15))] if even_x0s else 72.0
@@ -1260,7 +1248,6 @@ def build_book_profile(
     profile = BookProfile(
         book_id=book_id,
         page_count=n_pages,
-        body_font=body_font,
         body_size=body_size,
         even_body_x0=even_body_x0,
         odd_body_x0=odd_body_x0,

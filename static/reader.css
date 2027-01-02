@@ -154,15 +154,6 @@ html, body {
   transition: max-width 180ms ease, flex-basis 180ms ease, line-height 150ms ease, color 150ms ease;
 }
 
-.reader-canvas.dim-images img {
-  filter: brightness(0.78) contrast(0.94);
-  transition: filter 0.18s ease;
-}
-
-.reader-canvas.dim-images img:hover {
-  filter: none;
-}
-
 .reader-canvas pre,
 .reader-canvas code {
   letter-spacing: normal;
@@ -415,7 +406,6 @@ html, body {
 .reader-canvas.is-pdf .reader-section.cont-quote-tip > h1.reader-chapter-title { border-left-color: #22c55e; }
 .reader-canvas.is-pdf .reader-section.cont-quote-warning > h1.reader-chapter-title { border-left-color: #ef4444; }
 .reader-canvas.is-pdf .reader-section.cont-quote-exercise > h1.reader-chapter-title { border-left-color: #38bdf8; }
-.reader-canvas.is-pdf .reader-section.cont-quote-note > h1.reader-chapter-title { border-left-color: var(--accent); }
 
 .reader-section {
   padding-top: 4px;
@@ -620,7 +610,6 @@ html, body {
   transition: background-color 120ms ease, color 120ms ease;
 }
 
-.reader-canvas .toc-row-item.toc-lvl-0 { padding-left: 0.5em; }
 .reader-canvas .toc-row-item.toc-lvl-1 { padding-left: 1.55em; }
 .reader-canvas .toc-row-item.toc-lvl-2 { padding-left: 2.85em; }
 .reader-canvas .toc-row-item.toc-lvl-3 { padding-left: 4.05em; }
@@ -1037,6 +1026,7 @@ blockquote:hover > .block-copy-btn,
   margin: 0 -0.04em;
   border-radius: 5px;
   cursor: pointer;
+  transition: opacity 0.12s ease;
 }
 
 .reader-canvas .w:hover {
@@ -1099,6 +1089,7 @@ blockquote:hover > .block-copy-btn,
 /* Reading rulers (TTS Line Ruler + Cursor Reading Ruler) */
 .reading-ruler-bar {
   position: fixed;
+  top: 0;
   left: 0;
   right: 0;
   pointer-events: none;
@@ -1107,7 +1098,8 @@ blockquote:hover > .block-copy-btn,
   background-color: color-mix(in srgb, var(--accent) 10%, transparent);
   border-top: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
   border-bottom: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
-  transition: top 0.08s ease-out, height 0.08s ease-out;
+  transition: transform 0.08s ease-out, height 0.08s ease-out;
+  will-change: transform;
 }
 
 .reading-ruler-bar.cursor-ruler {
@@ -1134,17 +1126,13 @@ blockquote:hover > .block-copy-btn,
   display: none;
 }
 
-body.dim-images .pdf-preview-img {
+body.dim-images :is(.reader-canvas img, .pdf-preview-img) {
   filter: brightness(0.76) contrast(0.92);
   transition: filter 0.18s ease;
 }
 
-body.dim-images .pdf-preview-img:hover {
+body.dim-images :is(.reader-canvas img, .pdf-preview-img):hover {
   filter: none;
-}
-
-.reader-canvas .w {
-  transition: opacity 0.12s ease;
 }
 
 /* Saved study highlights */

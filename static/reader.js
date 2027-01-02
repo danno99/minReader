@@ -43,6 +43,7 @@
 
   let cachedCanvas = null;
   let cachedAudio = null;
+  let cachedProgressBar = null;
 
   function getCanvas() {
     if (!cachedCanvas || !cachedCanvas.isConnected) {
@@ -300,6 +301,8 @@
   let ttsLineRulerEl = null;
   let cursorRulerEl = null;
   let cursorRulerBound = false;
+  let cursorRulerRaf = null;
+  let cursorRulerY = 0;
   let colorOverlayEl = null;
   let warmthOverlayEl = null;
 
@@ -364,14 +367,14 @@
     return el;
   }
 
-  function positionTtsLineRuler(wordEl) {
+  function positionTtsLineRuler(wordEl, preRect) {
     if (!wordEl) return;
     if (!ttsLineRulerEl || !ttsLineRulerEl.isConnected) {
       ttsLineRulerEl = ensureRulerEl('tts-line-ruler', '');
     }
-    const r = wordEl.getBoundingClientRect();
+    const r = preRect || wordEl.getBoundingClientRect();
     const pad = 4;
-    ttsLineRulerEl.style.top = Math.max(0, r.top - pad) + 'px';
+    ttsLineRulerEl.style.transform = 'translate3d(0,' + Math.max(0, r.top - pad) + 'px,0)';
     ttsLineRulerEl.style.height = Math.max(22, r.height + pad * 2) + 'px';
     ttsLineRulerEl.style.display = 'block';
   }
@@ -385,13 +388,21 @@
       if (cursorRulerEl) cursorRulerEl.style.display = 'none';
       return;
     }
-    if (!cursorRulerEl || !cursorRulerEl.isConnected) {
-      cursorRulerEl = ensureRulerEl('cursor-reading-ruler', 'cursor-ruler');
-    }
-    const h = 34;
-    cursorRulerEl.style.top = Math.max(0, e.clientY - h / 2) + 'px';
-    cursorRulerEl.style.height = h + 'px';
-    cursorRulerEl.style.display = 'block';
+    cursorRulerY = e.clientY;
+    if (cursorRulerRaf !== null) return;
+    cursorRulerRaf = requestAnimationFrame(() => {
+      cursorRulerRaf = null;
+      if (!state.cursorRuler || state.inLibrary) {
+        if (cursorRulerEl) cursorRulerEl.style.display = 'none';
+        return;
+      }
+      if (!cursorRulerEl || !cursorRulerEl.isConnected) {
+        cursorRulerEl = ensureRulerEl('cursor-reading-ruler', 'cursor-ruler');
+        cursorRulerEl.style.height = '34px';
+      }
+      cursorRulerEl.style.transform = 'translate3d(0,' + Math.max(0, cursorRulerY - 17) + 'px,0)';
+      cursorRulerEl.style.display = 'block';
+    });
   }
 
   function onCursorRulerLeave() {
@@ -404,6 +415,14 @@
       document.addEventListener('mousemove', onCursorRulerMove, { passive: true });
       document.addEventListener('mouseleave', onCursorRulerLeave);
       cursorRulerBound = true;
+    } else if (!state.cursorRuler && cursorRulerBound) {
+      document.removeEventListener('mousemove', onCursorRulerMove);
+      document.removeEventListener('mouseleave', onCursorRulerLeave);
+      cursorRulerBound = false;
+      if (cursorRulerRaf !== null) {
+        cancelAnimationFrame(cursorRulerRaf);
+        cursorRulerRaf = null;
+      }
     }
     if (!state.cursorRuler && cursorRulerEl) {
       cursorRulerEl.style.display = 'none';
@@ -428,7 +447,6 @@
       b.className = 'bionic-lead';
       b.textContent = head;
       el.dataset.bionic = '1';
-      el.dataset.bionicOrig = txt;
       el.textContent = '';
       el.appendChild(b);
       if (tail) el.appendChild(document.createTextNode(tail));
@@ -440,11 +458,8 @@
     const words = root.querySelectorAll('.w[data-bionic="1"]');
     for (let i = 0; i < words.length; i++) {
       const el = words[i];
-      if (typeof el.dataset.bionicOrig === 'string') {
-        el.textContent = el.dataset.bionicOrig;
-      }
+      el.textContent = el.textContent || '';
       delete el.dataset.bionic;
-      delete el.dataset.bionicOrig;
     }
   }
 
@@ -490,8 +505,14 @@
     hideTtsLineRuler();
   }
 
-  function clearParaReveal() {
-    clearTtsFollow();
+  function paintParaPending(chapterIdx, wordId) {
+    const list = state.paraWordEls;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const isUpcoming = item.chapterIdx > chapterIdx || (item.chapterIdx === chapterIdx && item.wordId > wordId);
+      if (isUpcoming) item.el.classList.add('tts-pending');
+      else item.el.classList.remove('tts-pending');
+    }
   }
 
   function ensureParaEls(nextEl) {
@@ -561,14 +582,17 @@
       : null;
     // Read layout geometry BEFORE mutating classes to avoid forced synchronous reflow.
     let needScroll = false;
-    if (shouldScroll && nextEl) {
-      const now = performance.now();
-      if (now - state.lastScrollTime > 250) {
-        const rect = nextEl.getBoundingClientRect();
-        const vh = window.innerHeight || document.documentElement.clientHeight;
-        if (rect.top < 110 || rect.bottom > vh - 150) {
-          state.lastScrollTime = now;
-          needScroll = true;
+    let preRect = null;
+    if (nextEl && (shouldScroll || (state.ttsFollowStyle === 'line-ruler'))) {
+      preRect = nextEl.getBoundingClientRect();
+      if (shouldScroll) {
+        const now = performance.now();
+        if (now - state.lastScrollTime > 250) {
+          const vh = window.innerHeight || document.documentElement.clientHeight;
+          if (preRect.top < 110 || preRect.bottom > vh - 150) {
+            state.lastScrollTime = now;
+            needScroll = true;
+          }
         }
       }
     }
@@ -589,28 +613,15 @@
       clearTtsFollow();
     } else if (style === 'para-reveal') {
       ensureParaEls(nextEl);
-      const list = state.paraWordEls;
-      for (let i = 0; i < list.length; i++) {
-        const item = list[i];
-        const isUpcoming = item.chapterIdx > chapterIdx || (item.chapterIdx === chapterIdx && item.wordId > wordId);
-        if (isUpcoming) item.el.classList.add('tts-pending');
-        else item.el.classList.remove('tts-pending');
-      }
+      paintParaPending(chapterIdx, wordId);
     } else if (style === 'spotlight-para') {
-      clearTtsFollow();
       updateSpotlight(nextEl);
     } else if (style === 'spotlight-reveal') {
       ensureParaEls(nextEl);
       updateSpotlight(nextEl);
-      const list = state.paraWordEls;
-      for (let i = 0; i < list.length; i++) {
-        const item = list[i];
-        const isUpcoming = item.chapterIdx > chapterIdx || (item.chapterIdx === chapterIdx && item.wordId > wordId);
-        if (isUpcoming) item.el.classList.add('tts-pending');
-        else item.el.classList.remove('tts-pending');
-      }
+      paintParaPending(chapterIdx, wordId);
     } else if (style === 'line-ruler') {
-      positionTtsLineRuler(nextEl);
+      positionTtsLineRuler(nextEl, preRect);
     } else if (style === 'sent-reveal') {
       ensureSentenceEls(chapterIdx, wordId);
       const list = state.sentenceWordEls;
@@ -760,7 +771,7 @@
       const audio = getAudio();
       clearPendingMeta(audio);
       if (audio) audio.pause();
-      clearParaReveal();
+      clearTtsFollow();
       state.activeChapterIdx = null;
       state.activeWordId = null;
       state.activeWordEl = null;
@@ -984,12 +995,10 @@
     },
 
     setProgress(pct) {
-      const bar = document.querySelector('.reading-progress-fill');
-      if (bar) bar.style.width = Math.max(0, Math.min(100, Number(pct) || 0)).toFixed(2) + '%';
-    },
-
-    setPdfPreviewWidth(vw) {
-      applyPdfWidth(document.querySelector('.pdf-preview-card'), vw);
+      if (!cachedProgressBar || !cachedProgressBar.isConnected) {
+        cachedProgressBar = document.querySelector('.reading-progress-fill');
+      }
+      if (cachedProgressBar) cachedProgressBar.style.width = Math.max(0, Math.min(100, Number(pct) || 0)).toFixed(2) + '%';
     },
 
     downloadTextFile(filename, content) {
@@ -1075,8 +1084,6 @@
         root.setProperty('--reader-pending-opacity', op);
       }
       if (typeof o.dimImages === 'boolean') {
-        const canvas = getCanvas();
-        if (canvas) canvas.classList.toggle('dim-images', o.dimImages);
         document.body.classList.toggle('dim-images', o.dimImages);
       }
       if (typeof o.warmth === 'number') {
@@ -1246,6 +1253,10 @@
       state.hydratedSet.forEach((chIdx) => {
         paintHighlightsList(root, state.highlightsByChapter.get(chIdx));
       });
+      return;
+    }
+    if (state.mode === 'page') {
+      paintHighlightsList(root, state.highlightsByChapter.get(state.playingChapterIdx));
       return;
     }
     state.highlightsByChapter.forEach((list) => paintHighlightsList(root, list));
@@ -1467,8 +1478,12 @@
   }
 
   document.addEventListener('mouseup', function(e) {
-    if (e.detail === 2) return;
+    if (state.inLibrary || e.detail === 2) return;
     if (explainBtn && explainBtn.contains(e.target)) return;
+    if (e.target && e.target.closest && !e.target.closest('.reader-canvas')) {
+      hideExplainBtn();
+      return;
+    }
     setTimeout(function() {
       const sel = window.getSelection();
       const text = sel ? sel.toString().trim() : '';
@@ -1560,7 +1575,7 @@
       return;
     }
     if (el.closest('.pdf-resizer')) {
-      window.minReader.setPdfPreviewWidth(32);
+      applyPdfWidth(document.querySelector('.pdf-preview-card'), 32);
       emit('pdf-preview-resize', { width_vw: 32 });
       return;
     }

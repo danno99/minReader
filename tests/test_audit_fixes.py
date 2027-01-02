@@ -1026,13 +1026,43 @@ class TestAuditFixes(unittest.TestCase):
             with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
                 bid = "a" * 64
                 base = {"bookmarks": [], "highlights": []}
-                storage.save_annotations(bid, {"bookmarks": [{"chapter_idx": 5, "label": "P6"}], "highlights": []}, base=base)
-                storage.save_annotations(bid, {"bookmarks": [{"chapter_idx": 10, "label": "P11"}], "highlights": []}, base=base)
+                up_b1, del_b1, up_h1, del_h1 = storage.diff_annotations(
+                    base,
+                    {"bookmarks": [{"chapter_idx": 5, "label": "P6"}], "highlights": []},
+                )
+                storage.apply_annotation_deltas(
+                    bid,
+                    upsert_bookmarks=up_b1,
+                    delete_bookmarks=del_b1,
+                    upsert_highlights=up_h1,
+                    delete_highlights=del_h1,
+                )
+                up_b2, del_b2, up_h2, del_h2 = storage.diff_annotations(
+                    base,
+                    {"bookmarks": [{"chapter_idx": 10, "label": "P11"}], "highlights": []},
+                )
+                storage.apply_annotation_deltas(
+                    bid,
+                    upsert_bookmarks=up_b2,
+                    delete_bookmarks=del_b2,
+                    upsert_highlights=up_h2,
+                    delete_highlights=del_h2,
+                )
                 loaded = storage.load_annotations(bid)
                 bm_idxs = {b["chapter_idx"] for b in loaded["bookmarks"]}
                 self.assertEqual(bm_idxs, {5, 10})
                 # Deleting bookmark 5 with base containing {5} removes 5 while keeping 10
-                storage.save_annotations(bid, {"bookmarks": [], "highlights": []}, base={"bookmarks": [{"chapter_idx": 5}], "highlights": []})
+                up_b3, del_b3, up_h3, del_h3 = storage.diff_annotations(
+                    {"bookmarks": [{"chapter_idx": 5}], "highlights": []},
+                    {"bookmarks": [], "highlights": []},
+                )
+                storage.apply_annotation_deltas(
+                    bid,
+                    upsert_bookmarks=up_b3,
+                    delete_bookmarks=del_b3,
+                    upsert_highlights=up_h3,
+                    delete_highlights=del_h3,
+                )
                 loaded2 = storage.load_annotations(bid)
                 self.assertEqual({b["chapter_idx"] for b in loaded2["bookmarks"]}, {10})
 
@@ -1170,16 +1200,22 @@ class TestAuditFixes(unittest.TestCase):
             with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
                 bid = "b" * 64
                 initial = {"bookmarks": [{"chapter_idx": 5, "label": "P6", "note": "orig"}], "highlights": []}
-                storage.save_annotations(bid, initial)
+                storage.apply_annotation_deltas(bid, upsert_bookmarks={5: initial["bookmarks"][0]})
                 # Tab A edits bm 5's note
-                storage.save_annotations(
-                    bid,
+                up_ba, del_ba, up_ha, del_ha = storage.diff_annotations(
+                    initial,
                     {"bookmarks": [{"chapter_idx": 5, "label": "P6", "note": "tabA edited"}], "highlights": []},
-                    base=initial,
+                )
+                storage.apply_annotation_deltas(
+                    bid,
+                    upsert_bookmarks=up_ba,
+                    delete_bookmarks=del_ba,
+                    upsert_highlights=up_ha,
+                    delete_highlights=del_ha,
                 )
                 # Tab B (still holding initial base) only adds bm 10 without editing bm 5
-                storage.save_annotations(
-                    bid,
+                up_bb, del_bb, up_hb, del_hb = storage.diff_annotations(
+                    initial,
                     {
                         "bookmarks": [
                             {"chapter_idx": 5, "label": "P6", "note": "orig"},
@@ -1187,7 +1223,13 @@ class TestAuditFixes(unittest.TestCase):
                         ],
                         "highlights": [],
                     },
-                    base=initial,
+                )
+                storage.apply_annotation_deltas(
+                    bid,
+                    upsert_bookmarks=up_bb,
+                    delete_bookmarks=del_bb,
+                    upsert_highlights=up_hb,
+                    delete_highlights=del_hb,
                 )
                 loaded = storage.load_annotations(bid)
                 by_idx = {b["chapter_idx"]: b for b in loaded["bookmarks"]}
@@ -1207,7 +1249,8 @@ class TestAuditFixes(unittest.TestCase):
                     ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
                     ann._push_highlights_to_client = lambda: None
                     ann._refresh_notes_panel = lambda: None
-                    storage.save_annotations(bid, {"bookmarks": [], "highlights": []})
+                    storage.book_annotations_path(bid).unlink(missing_ok=True)
+                    storage.apply_annotation_deltas(bid)
                     # Add bm 7, let first save start in flight, then immediately remove bm 7
                     ann.book_annotations["bookmarks"].append({"chapter_idx": 7, "label": "P8", "note": ""})
                     ann._save_and_refresh_notes(highlights_changed=False)
@@ -1444,7 +1487,7 @@ class TestAuditFixes(unittest.TestCase):
                     ann.bookmark_btn = type("B", (), {"props": lambda *_a, **_kw: None})()
                     ann._push_highlights_to_client = lambda: None
                     ann._refresh_notes_panel = lambda: None
-                    storage.save_annotations(bid, {"bookmarks": [], "highlights": []})
+                    storage.apply_annotation_deltas(bid)
 
                     # Tab A adds bm 1 (starts saving in flight)
                     ann.book_annotations["bookmarks"].append({"chapter_idx": 1, "label": "P2", "note": ""})
@@ -2288,6 +2331,89 @@ class TestAuditFixes(unittest.TestCase):
                 plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
                 self.assertEqual(plan.mode, "vision-page")
                 storage.delete_cached_book(book.book_id)
+
+    def test_protect_markdown_math_preserves_fences_and_trailing_prose(self) -> None:
+        """_protect_markdown_math must not inject stray backticks or skip math after fenced code blocks."""
+        md = "Before $x + 1$\n\n```python\na = 1\n```\n\nAfter $y + 2$ and $$z = 3$$"
+        protected, slots = parser._protect_markdown_math(md)
+        self.assertIn("```python\na = 1\n```", protected)
+        self.assertNotIn("``````", protected)
+        self.assertNotIn("$x + 1$", protected)
+        self.assertNotIn("$y + 2$", protected)
+        self.assertNotIn("$$z = 3$$", protected)
+        self.assertEqual(len(slots), 3)
+        joined_slots = " ".join(slots.values())
+        self.assertIn("$x + 1$", joined_slots)
+        self.assertIn("$y + 2$", joined_slots)
+        self.assertIn("$$z = 3$$", joined_slots)
+
+    def test_hl_key_uses_start_wid_and_end_wid_fallback(self) -> None:
+        """ID-less highlights must key on start_wid/end_wid rather than colliding on -1:-1."""
+        k1 = storage._hl_key({"chapter_idx": 2, "start_wid": 3, "end_wid": 7})
+        k2 = storage._hl_key({"chapter_idx": 2, "start_wid": 10, "end_wid": 14})
+        self.assertEqual(k1, "2:3:7")
+        self.assertEqual(k2, "2:10:14")
+        self.assertNotEqual(k1, k2)
+
+    def test_apply_assist_preset_saves_once_and_guards_reentrancy(self) -> None:
+        """apply_assist_preset must suppress cascading on_change saves/JS calls during control sync."""
+        from reader_ui.panels import PanelsMixin
+
+        panel = PanelsMixin()
+        panel.state = config.ReaderState()
+        panel.js_calls = []
+        panel.js = lambda code: panel.js_calls.append(code)
+        panel._set_toggle_cls = lambda *_a, **_kw: None
+        panel.canvas_html = type("C", (), {})()
+        sync_ran = []
+
+        class _FakeSelect:
+            def set_value(self, val):
+                panel.on_font_change(type("E", (), {"value": val})())
+
+        panel.font_select = _FakeSelect()
+
+        def _fake_sync():
+            sync_ran.append(True)
+            panel.on_tts_follow_change(type("E", (), {"value": panel.state.tts_follow_style})())
+            panel.on_assist_toggle("bionic_reading", panel.state.bionic_reading)
+
+        panel._sync_assist_controls = _fake_sync
+
+        with mock.patch("reader_ui.panels.save_settings") as mock_save:
+            panel.apply_assist_preset("dyslexia")
+            self.assertEqual(mock_save.call_count, 1)
+        self.assertEqual(sync_ran, [True])
+        self.assertFalse(getattr(panel, "_syncing_assist", False))
+        # Only one _apply_typography() burst (3 JS calls), not cascaded by set_value callbacks.
+        self.assertEqual(len(panel.js_calls), 3)
+
+    def test_toggle_parse_pause_does_not_rerun_completed_bootstrap(self) -> None:
+        """Resuming PDF parsing after bootstrap completed must not spawn _bootstrap_structured_pages_bg again."""
+        from reader_ui.parse_queue import ParseQueueMixin
+
+        q = ParseQueueMixin()
+        q.state = config.ReaderState()
+        q.state.book = Book(book_id="c" * 64, title="Doc", source_format="pdf", pdf_bytes=b"%PDF")
+        q.state.background_parse = False
+        q.parse_paused = True
+        q._bootstrap_task = None
+        q._bootstrap_done_book_id = q.state.book.book_id
+        q.pending_pages = set()
+        q.active_workers = {}
+        q.page_waiters = {}
+        q.lookup_inflight = 0
+        q._update_header_status = lambda **_kw: None
+        q._preempt_background_pages = mock.AsyncMock()
+        boot_calls = []
+
+        async def _fake_boot(book):
+            boot_calls.append(book.book_id)
+
+        q._bootstrap_structured_pages_bg = _fake_boot
+        asyncio.run(q.toggle_parse_pause())
+        self.assertEqual(boot_calls, [])
+        self.assertFalse(q.parse_paused)
 
 
 if __name__ == "__main__":

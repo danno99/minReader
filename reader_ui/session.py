@@ -68,6 +68,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.active_workers: dict[int, asyncio.Task] = {}
         self.page_waiters: dict[int, list[asyncio.Future]] = {}
         self._bootstrap_task: asyncio.Task | None = None
+        self._bootstrap_done_book_id: str | None = None
         self.is_synthesizing = False
         self._lang_change_gen = 0
         self._lib_refresh_gen = 0
@@ -420,18 +421,17 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
     async def nav_go_forward(self) -> None:
         await self._nav_step(self.nav_forward, self.nav_back)
 
-    def _sync_page_jump(self, idx: int | None = None) -> None:
+    def _sync_page_jump(self, idx: int) -> None:
         total_ch = len(self.state.book.chapters)
-        cur = self.state.chapter_idx if idx is None else idx
-        sig = (cur, total_ch)
+        sig = (idx, total_ch)
         if sig == self._last_page_jump_sig:
             return
         self._last_page_jump_sig = sig
         self.page_jump_wrap.set_visibility(total_ch > 1)
-        if not (0 <= cur < total_ch):
+        if not (0 <= idx < total_ch):
             self.page_jump_total.set_text("/0")
             return
-        self.page_jump_input.props(f'placeholder="{cur + 1}"')
+        self.page_jump_input.props(f'placeholder="{idx + 1}"')
         self.page_jump_total.set_text(f"/{total_ch}")
 
     async def _on_page_jump(self, _e=None) -> None:
@@ -835,8 +835,22 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             _persist()
 
     def _on_client_disconnect(self) -> None:
+        will_sync_hc = bool(
+            self.state.hardcover_token.strip()
+            and self.state.hardcover_book
+            and self.state.hardcover_auto_sync
+            and self.state.book.book_id
+        )
         self._maybe_schedule_hc_sync()
-        self._cancel_parse_tasks()
+        if not will_sync_hc:
+            self._cancel_hc_sync_debounce()
+        self._cancel_all_work()
+        prev_prefetch = getattr(self, "_pdf_preview_prefetch_task", None)
+        if prev_prefetch is not None and not prev_prefetch.done():
+            prev_prefetch.cancel()
+        self._pdf_preview_prefetch_task = None
+        if hasattr(self, "_search_text_cache"):
+            self._search_text_cache.clear()
         clear_session_book(self.client.id)
         self._persist_reading_pos_bg()
 

@@ -237,8 +237,13 @@ class LibraryMixin:
     def show_library(self) -> None:
         self.book_generation += 1
         self.parse_paused = False
+        self._bootstrap_done_book_id = None
         self._maybe_schedule_hc_sync()
         self._cancel_all_work()
+        prev_prefetch = getattr(self, "_pdf_preview_prefetch_task", None)
+        if prev_prefetch is not None and not prev_prefetch.done():
+            prev_prefetch.cancel()
+        self._pdf_preview_prefetch_task = None
         self._persist_reading_pos_bg()
         self.on_close_lookup()
         self.drawer.hide()
@@ -308,6 +313,7 @@ class LibraryMixin:
 
     async def _open_book(self, book: Book, from_cache: bool, expected_gen: int) -> None:
         self.parse_paused = False
+        self._bootstrap_done_book_id = None
         self.editing_note_key = None
         self._last_bookmark_active = None
         self.nav_back.clear()
@@ -401,6 +407,7 @@ class LibraryMixin:
             index_pages = found.get("index") or []
             priority = [*toc_pages, *glossary_pages, *index_pages]
             if not priority:
+                self._bootstrap_done_book_id = book.book_id
                 return
             logger.info(
                 "Prioritizing structured pages for %r: toc=%d, glossary=%d, index=%d",
@@ -426,6 +433,8 @@ class LibraryMixin:
                 )
                 if updated and self.state.book is book:
                     self.refresh_chapter_list()
+            if not self.parse_paused and self.state.book is book:
+                self._bootstrap_done_book_id = book.book_id
         except asyncio.CancelledError:
             raise
         except Exception as exc:

@@ -147,6 +147,7 @@ class ParseQueueMixin:
                 self.state.book.source_format == "pdf"
                 and has_pdf_source(self.state.book)
                 and getattr(self, "_bootstrap_task", None) is None
+                and getattr(self, "_bootstrap_done_book_id", None) != self.state.book.book_id
                 and hasattr(self, "_bootstrap_structured_pages_bg")
             ):
                 self._bootstrap_task = asyncio.create_task(self._bootstrap_structured_pages_bg(self.state.book))

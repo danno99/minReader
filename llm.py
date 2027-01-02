@@ -101,7 +101,6 @@ async def post_chat_completion_async(
     *,
     llm_config: LLMConfig | None = None,
     error_prefix: str = "LLM API request failed",
-    allow_empty: bool = False,
     max_retries: int = 2,
 ) -> str:
     """POST to /chat/completions with thinking disabled, global concurrency limit, and bounded backoff."""
@@ -159,7 +158,7 @@ async def post_chat_completion_async(
                 raise RuntimeError("API response missing choices[0].message")
             content = str(msg.get("content") or "")
             cleaned = strip_thinking(content)
-            if not allow_empty and not cleaned.strip():
+            if not cleaned.strip():
                 retryable = True
                 raise RuntimeError("LLM returned empty response")
             logger.debug(

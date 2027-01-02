@@ -15,7 +15,7 @@ from nicegui import ui
 from config import chapter_divider_label, safe_filename_slug
 from exporter import export_annotations_markdown
 from models import Book
-from storage import _bm_key, _hl_key, apply_annotation_deltas, get_book_generation
+from storage import apply_annotation_deltas, diff_annotations, get_book_generation
 
 _HL_COLORS = ("amber", "green", "blue", "pink")
 
@@ -492,15 +492,10 @@ class AnnotationsMixin:
             if prev is None:
                 prev = {"bookmarks": [], "highlights": []}
 
-            prev_bm_map = {_bm_key(b): dict(b) for b in prev.get("bookmarks", ())}
-            cur_bm_map = {_bm_key(b): b for b in cur_bms}
-            step_del_bms = set(prev_bm_map.keys()) - set(cur_bm_map.keys())
-            step_up_bms = {k: v for k, v in cur_bm_map.items() if k not in prev_bm_map or prev_bm_map[k] != v}
-
-            prev_hl_map = {_hl_key(h): dict(h) for h in prev.get("highlights", ())}
-            cur_hl_map = {_hl_key(h): h for h in cur_hls}
-            step_del_hls = set(prev_hl_map.keys()) - set(cur_hl_map.keys())
-            step_up_hls = {k: v for k, v in cur_hl_map.items() if k not in prev_hl_map or prev_hl_map[k] != v}
+            step_up_bms, step_del_bms, step_up_hls, step_del_hls = diff_annotations(
+                prev,
+                {"bookmarks": cur_bms, "highlights": cur_hls},
+            )
 
             # Advance local baseline immediately so subsequent edits diff strictly against this tab's own state.
             self._annotations_base_snap = {"bookmarks": cur_bms, "highlights": cur_hls}

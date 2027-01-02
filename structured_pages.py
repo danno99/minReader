@@ -12,7 +12,7 @@ import bisect
 import html
 import re
 import threading
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 
 import pymupdf
@@ -410,8 +410,9 @@ class PageResolver:
         return f"{start_idx + 1}{suffix}", start_idx
 
 
+_RESOLVER_CACHE_MAX = 64
 _resolver_lock = threading.Lock()
-_resolver_cache: dict[str, PageResolver] = {}
+_resolver_cache: OrderedDict[str, PageResolver] = OrderedDict()
 
 
 def evict_page_resolver(book_id: str | None = None) -> None:
@@ -488,6 +489,7 @@ def build_page_resolver(doc: pymupdf.Document, book_id: str) -> PageResolver:
     with _resolver_lock:
         cached = _resolver_cache.get(book_id)
         if cached is not None:
+            _resolver_cache.move_to_end(book_id)
             return cached
 
     num_pages = len(doc)
@@ -544,6 +546,9 @@ def build_page_resolver(doc: pymupdf.Document, book_id: str) -> PageResolver:
     )
     with _resolver_lock:
         _resolver_cache[book_id] = resolver
+        _resolver_cache.move_to_end(book_id)
+        while len(_resolver_cache) > _RESOLVER_CACHE_MAX:
+            _resolver_cache.popitem(last=False)
     return resolver
 
 
@@ -2297,9 +2302,23 @@ def extract_book_toc_from_pages(
         hint = hint_by_page.get(p_idx, "")
         page = doc[p_idx]
         page_spans = collect_page_spans(page)
-        kind = classify_pdf_page(page, hint, allow_short_toc_continuation=bool(toc_pages), spans=page_spans)
+        page_geom = analyze_page_geometry(page, spans=page_spans)
+        kind = classify_pdf_page(
+            page,
+            hint,
+            allow_short_toc_continuation=bool(toc_pages),
+            spans=page_spans,
+            geometry=page_geom,
+        )
         if kind == "toc":
-            page_hd, items = extract_toc_from_pdf_page(doc, page, book_id, outline_toc=outline_toc, spans=page_spans)
+            page_hd, items = extract_toc_from_pdf_page(
+                doc,
+                page,
+                book_id,
+                outline_toc=outline_toc,
+                spans=page_spans,
+                geometry=page_geom,
+            )
             if not items:
                 continue
             is_brief = bool(page_hd and _BRIEF_TOC_HEADING_RE.match(page_hd)) or bool(

@@ -1866,14 +1866,20 @@ def _extract_page_regions(
     # Group lines sharing the same visual baseline; reject multi-column prose layouts.
     raw_lines.sort(key=lambda ln: ((ln[1] + ln[3]) * 0.5, ln[0]))
     row_groups: list[list[tuple[float, float, float, float, list[tuple[str, float, bool, bool, bool, float, float]]]]] = []
+    grp_ysum = 0.0
+    grp_cnt = 0
     for ln in raw_lines:
         ym = (ln[1] + ln[3]) * 0.5
         if row_groups:
-            prev_ym = sum((r[1] + r[3]) * 0.5 for r in row_groups[-1]) / len(row_groups[-1])
+            prev_ym = grp_ysum / grp_cnt
             if abs(ym - prev_ym) <= max(3.0, min(6.5, body_size * 0.45)):
                 row_groups[-1].append(ln)
+                grp_ysum += ym
+                grp_cnt += 1
                 continue
         row_groups.append([ln])
+        grp_ysum = ym
+        grp_cnt = 1
 
     # Detect contiguous borderless 2-column key-value blocks (e.g. copyright/credits tables like
     # "Editorial Director    Don Fowley") — whether PyMuPDF emitted the two columns as separate lines
@@ -2793,7 +2799,7 @@ def prepare_pdf_page_plan(
     img_hints: list[str] = []
     img_rects: list[pymupdf.Rect] = []
     admon_hints: list[str] = []
-    admon_specs: list[tuple[str, str, str]] = []
+    admon_spec_jobs: list[tuple[str, str, list[str]]] = []
     margin_lines: list[str] = []
     profile: BookProfile | None = None
 
@@ -2931,15 +2937,11 @@ def prepare_pdf_page_plan(
                             prev_ry1 = r[3]
                             prev_rh = max(8.0, r[3] - r[1])
                         lead = _WS_RE.sub(" ", c_lines[0]).strip()[:72]
-                        joined_c = c_lines[0]
-                        for cln in c_lines[1:]:
-                            joined_c = join_prose_lines(joined_c, cln)
-                        full_callout = joined_c
                     admon_hints.append(
                         f'{lbl} ({band}, ~{pct}% down, starts with "{lead}")' if lead else f"{lbl} ({band}, ~{pct}% down)"
                     )
-                    if full_callout:
-                        admon_specs.append((lbl, lead, full_callout))
+                    if adj:
+                        admon_spec_jobs.append((lbl, lead, c_lines))
 
             if use_text_layer and not uncaptured_fig_gap:
                 vision_reason: list[str] = []
@@ -2971,7 +2973,6 @@ def prepare_pdf_page_plan(
                     img_hints=img_hints,
                     img_rects=img_rects,
                     admonition_hints=admon_hints,
-                    admonition_specs=admon_specs,
                     margin_lines=margin_lines,
                     clip_rect=clip_rect,
                     profile=profile,
@@ -3055,6 +3056,13 @@ def prepare_pdf_page_plan(
         )
     else:
         has_callout = False
+    admon_specs: list[tuple[str, str, str]] = []
+    for lbl, lead, c_lines in admon_spec_jobs:
+        joined_c = c_lines[0]
+        for cln in c_lines[1:]:
+            joined_c = join_prose_lines(joined_c, cln)
+        if joined_c:
+            admon_specs.append((lbl, lead, joined_c))
     return PagePlan(
         mode="vision-page",
         img_items=img_items,

@@ -98,6 +98,10 @@ class PanelsMixin:
             self.pdf_preview_card.style(f"flex-basis: {vw}vw; width: {vw}vw;")
             self._sync_pdf_preview()
         else:
+            prev_task = getattr(self, "_pdf_preview_prefetch_task", None)
+            if prev_task is not None and not prev_task.done():
+                prev_task.cancel()
+            self._pdf_preview_prefetch_task = None
             self.pdf_preview_shown = None
 
     def toggle_pdf_preview(self, _e=None) -> None:
@@ -316,7 +320,7 @@ class PanelsMixin:
         if target_idx != self.state.chapter_idx:
             self.opened_chapter_idx = target_idx
             self.last_saved_pos = (expected_book_id, target_idx)
-            save_reading_position(expected_book_id, target_idx, 0)
+            await asyncio.to_thread(save_reading_position, expected_book_id, target_idx, 0)
             await self.render_chapter(target_idx, record_history=False)
             unit = "Page" if self.state.book.source_format == "pdf" else "Chapter"
             with self.client:
@@ -457,14 +461,14 @@ class PanelsMixin:
                     ui.label(f"Saved on Hardcover: p.{hc_book.progress_pages}{total_s}").classes("subtle-meta")
 
                 with ui.row().classes("w-full gap-1.5 pt-1"):
-                    ui.button(
-                        "Sync Now", icon="sync", on_click=lambda: self._sync_hc_now(False)
-                    ).props("unelevated dense no-caps size=sm color=primary").classes("flex-1 text-xs")
                     if is_finished:
                         ui.button(
-                            "Resume", icon="undo", on_click=lambda: self._sync_hc_now(False)
-                        ).props("flat dense no-caps size=sm").classes("control-pill px-2.5 text-xs")
+                            "Resume Reading", icon="undo", on_click=lambda: self._sync_hc_now(False)
+                        ).props("unelevated dense no-caps size=sm color=primary").classes("flex-1 text-xs")
                     else:
+                        ui.button(
+                            "Sync Now", icon="sync", on_click=lambda: self._sync_hc_now(False)
+                        ).props("unelevated dense no-caps size=sm color=primary").classes("flex-1 text-xs")
                         ui.button(
                             "Finished", icon="check", on_click=lambda: self._sync_hc_now(True)
                         ).props("flat dense no-caps size=sm").classes("control-pill px-2.5 text-xs")
@@ -559,13 +563,15 @@ class PanelsMixin:
         )
 
     def on_tts_follow_change(self, e) -> None:
-        if not e.value:
+        if getattr(self, "_syncing_assist", False) or not e.value:
             return
         self.state.tts_follow_style = str(e.value)
         save_settings(self.state)
         self.js(f"window.minReader.setTtsFollowStyle({json.dumps(self.state.tts_follow_style)});")
 
     def on_assist_toggle(self, attr: str, value: bool) -> None:
+        if getattr(self, "_syncing_assist", False):
+            return
         setattr(self.state, attr, bool(value))
         save_settings(self.state)
         self._apply_typography()
@@ -574,20 +580,24 @@ class PanelsMixin:
         preset = ASSIST_PRESETS.get(preset_key)
         if not preset:
             return
-        for k, v in preset.items():
-            if k != "label":
-                setattr(self.state, k, v)
-        if preset_key == "dyslexia" and "Lexend (Assist)" in FONT_PRESETS:
-            self.state.font_name = "Lexend (Assist)"
-            if hasattr(self, "font_select"):
-                self.font_select.set_value(self.state.font_name)
+        self._syncing_assist = True
+        try:
+            for k, v in preset.items():
+                if k != "label":
+                    setattr(self.state, k, v)
+            if preset_key == "dyslexia" and "Lexend (Assist)" in FONT_PRESETS:
+                self.state.font_name = "Lexend (Assist)"
+                if hasattr(self, "font_select"):
+                    self.font_select.set_value(self.state.font_name)
+            if hasattr(self, "_sync_assist_controls"):
+                self._sync_assist_controls()
+        finally:
+            self._syncing_assist = False
         save_settings(self.state)
         self._apply_typography()
-        if hasattr(self, "_sync_assist_controls"):
-            self._sync_assist_controls()
 
     def on_font_change(self, e) -> None:
-        if not e.value:
+        if getattr(self, "_syncing_assist", False) or not e.value:
             return
         self.state.font_name = str(e.value)
         save_settings(self.state)
@@ -623,29 +633,47 @@ class PanelsMixin:
         self._apply_typography()
 
     def _build_appearance_popover(self) -> None:
-        def _add_segmented_control(title: str, attr: str, options: tuple[tuple[str, object], ...]) -> None:
+        assist_seg_syncs: list = []
+
+        def _is_seg_active(current: object, opt_val: object) -> bool:
+            return (
+                abs(current - opt_val) < 0.01
+                if isinstance(opt_val, float) and isinstance(current, (int, float))
+                else current == opt_val
+            )
+
+        def _add_segmented_control(
+            title: str,
+            attr: str,
+            options: tuple[tuple[str, object], ...],
+            *,
+            apply_ui: bool = True,
+            register_sync: list | None = None,
+        ) -> None:
             btns: list[tuple[object, ui.button]] = []
+
+            def _sync_btns() -> None:
+                cur = getattr(self.state, attr)
+                for opt_val, b in btns:
+                    self._set_toggle_cls(b, _is_seg_active(cur, opt_val))
 
             def _select(val: object) -> None:
                 setattr(self.state, attr, val)
-                for opt_val, b in btns:
-                    self._set_toggle_cls(b, opt_val == val)
+                _sync_btns()
                 save_settings(self.state)
-                self._apply_typography()
+                if apply_ui:
+                    self._apply_typography()
 
             current = getattr(self.state, attr)
             with ui.column().classes("w-full gap-1"):
                 ui.label(title).classes("aa-section-label")
                 with ui.element("div").classes("control-pill w-full justify-between"):
                     for label, val in options:
-                        is_active = (
-                            abs(current - val) < 0.01
-                            if isinstance(val, float) and isinstance(current, (int, float))
-                            else current == val
-                        )
-                        cls = "mode-btn flex-1 active-mode" if is_active else "mode-btn flex-1"
+                        cls = "mode-btn flex-1 active-mode" if _is_seg_active(current, val) else "mode-btn flex-1"
                         btn = ui.button(label, on_click=lambda v=val: _select(v)).props("flat dense no-caps").classes(cls)
                         btns.append((val, btn))
+            if register_sync is not None:
+                register_sync.append(_sync_btns)
 
         self.theme_dots: dict[str, ui.element] = {}
         with ui.button("Aa").props("flat dense no-caps").classes(
@@ -753,17 +781,21 @@ class PanelsMixin:
                             "Comfort Pacing",
                             "tts_pacing",
                             tuple((lbl, k) for k, lbl, _ in TTS_PACING_OPTIONS),
+                            apply_ui=False,
+                            register_sync=assist_seg_syncs,
                         )
 
                         _add_segmented_control(
                             "Letter Spacing",
                             "letter_spacing",
                             (("Normal", 0.0), ("Wide", 0.04), ("Wider", 0.08)),
+                            register_sync=assist_seg_syncs,
                         )
                         _add_segmented_control(
                             "Word Spacing",
                             "word_spacing",
                             (("Normal", 0.0), ("Wide", 0.12), ("Wider", 0.24)),
+                            register_sync=assist_seg_syncs,
                         )
 
                         overlay_btns: list[tuple[str, ui.button]] = []
@@ -786,18 +818,21 @@ class PanelsMixin:
                                         on_click=lambda _ev, v=o_key: _select_overlay(v),
                                     ).props("flat dense no-caps").classes(cls)
                                     if o_key != "off":
-                                        btn.style(f"border-bottom: 3px solid {o_bg.replace('0.1', '0.7').replace('0.14', '0.75').replace('0.13', '0.75').replace('0.11', '0.75')};")
+                                        swatch = o_bg.rsplit(",", 1)[0] + ", 0.75)"
+                                        btn.style(f"border-bottom: 3px solid {swatch};")
                                     overlay_btns.append((o_key, btn))
 
                         _add_segmented_control(
                             "Text Contrast",
                             "text_contrast",
                             (("Full", "full"), ("Soft", "soft"), ("Muted", "muted")),
+                            register_sync=assist_seg_syncs,
                         )
                         _add_segmented_control(
                             "Reveal Dim",
                             "reveal_dim",
                             (("Subtle", "subtle"), ("Medium", "medium"), ("Strong", "strong")),
+                            register_sync=assist_seg_syncs,
                         )
 
                         with ui.column().classes("w-full gap-1"):
@@ -806,6 +841,8 @@ class PanelsMixin:
                                 warmth_lbl = ui.label(f"{int(self.state.warmth)}%").classes("subtle-meta text-xs")
 
                             def _on_warmth_change(e) -> None:
+                                if getattr(self, "_syncing_assist", False):
+                                    return
                                 val = max(0, min(100, int(e.value or 0)))
                                 self.state.warmth = val
                                 warmth_lbl.set_text(f"{val}%")
@@ -842,6 +879,8 @@ class PanelsMixin:
                             warmth_lbl.set_text(f"{int(self.state.warmth)}%")
                             for opt_val, b in overlay_btns:
                                 self._set_toggle_cls(b, opt_val == self.state.color_overlay)
+                            for sync_fn in assist_seg_syncs:
+                                sync_fn()
 
                         self._sync_assist_controls = _sync_assist_ui
                     aa_assist_panel.set_visibility(False)

@@ -12,7 +12,8 @@ import config
 from reader_ui import ReaderSession
 from routes import register_routes
 
-config.configure_logging()
+if not logging.getLogger().handlers:
+    config.configure_logging()
 logger = logging.getLogger("minreader")
 register_routes()
 
@@ -58,7 +59,8 @@ def _parse_args() -> argparse.Namespace:
 
 if __name__ in {"__main__", "__mp_main__"}:
     args = _parse_args()
-    config.configure_logging(args.log_level)
+    if args.log_level != config.DEFAULT_LOG_LEVEL or not logging.getLogger().handlers:
+        config.configure_logging(args.log_level)
     if args.llm_url:
         os.environ["MINREADER_LLM_URL"] = args.llm_url
         config.DEFAULT_LLM_URL = args.llm_url
