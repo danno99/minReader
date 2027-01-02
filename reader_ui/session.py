@@ -176,6 +176,25 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
                 return timing.start_sec
         return 0.0
 
+    def _stitch_target(self, ch_idx: int, sentence_idx: int) -> tuple[int, Sentence] | None:
+        """If ch_idx's last sentence continues mid-sentence onto the next parsed page, return (next_ch_idx, next_sent)."""
+        if not (0 <= ch_idx < len(self.state.book.chapters)):
+            return None
+        ch = self.state.book.chapters[ch_idx]
+        if sentence_idx != len(ch.sentences) - 1:
+            return None
+        next_ch_idx = ch_idx + 1
+        if next_ch_idx >= len(self.state.book.chapters):
+            return None
+        next_ch = self.state.book.chapters[next_ch_idx]
+        if not next_ch.is_parsed or not next_ch.sentences:
+            return None
+        from tts import can_stitch_cross_page
+
+        if can_stitch_cross_page(ch.sentences[sentence_idx].text, next_ch.sentences[0].text):
+            return next_ch_idx, next_ch.sentences[0]
+        return None
+
     def prefetch_next(self, lookahead: int = 3) -> None:
         ch = self.state.current_chapter
         if not ch:
@@ -189,17 +208,34 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
             self._schedule_batch(self.state.book, self.state.chapter_idx + 1)
 
         remaining = lookahead
+        skip_next_first = False
         for s_idx in range(self.state.sentence_idx + 1, len(ch.sentences)):
             if remaining <= 0:
                 return
-            tts_engine.prefetch_sentence(self.state.book.book_id, ch.chapter_id, ch.sentences[s_idx], voice=self.state.voice)
+            stitch = self._stitch_target(self.state.chapter_idx, s_idx)
+            if stitch is not None:
+                n_idx, n_sent = stitch
+                next_ch = self.state.book.chapters[n_idx]
+                tts_engine.prefetch_stitched(
+                    self.state.book.book_id,
+                    ch.chapter_id,
+                    ch.sentences[s_idx],
+                    next_ch.chapter_id,
+                    n_sent,
+                    voice=self.state.voice,
+                )
+                skip_next_first = True
+            else:
+                tts_engine.prefetch_sentence(self.state.book.book_id, ch.chapter_id, ch.sentences[s_idx], voice=self.state.voice)
             remaining -= 1
 
         if remaining > 0:
-            for next_ch in self.state.book.chapters[self.state.chapter_idx + 1 :]:
+            for offset, next_ch in enumerate(self.state.book.chapters[self.state.chapter_idx + 1 :]):
                 if not next_ch.is_parsed:
                     break
-                for sent in next_ch.sentences:
+                for si, sent in enumerate(next_ch.sentences):
+                    if offset == 0 and si == 0 and skip_next_first:
+                        continue
                     if remaining <= 0:
                         return
                     tts_engine.prefetch_sentence(self.state.book.book_id, next_ch.chapter_id, sent, voice=self.state.voice)
@@ -229,13 +265,28 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         self.update_play_button()
         self.js(f"window.minReader.highlightOnly({self.state.chapter_idx}, {self.state.word_id}, {gen});")
 
+        stitch = self._stitch_target(self.state.chapter_idx, sentence_idx)
+        stitch_split: int | None = None
+        stitch_next_ch_idx: int | None = None
         try:
-            synth = await tts_engine.synthesize_sentence_async(
-                self.state.book.book_id,
-                ch.chapter_id,
-                sent,
-                voice=self.state.voice,
-            )
+            if stitch is not None:
+                stitch_next_ch_idx, n_sent = stitch
+                next_ch = self.state.book.chapters[stitch_next_ch_idx]
+                synth, stitch_split = await tts_engine.synthesize_stitched_async(
+                    self.state.book.book_id,
+                    ch.chapter_id,
+                    sent,
+                    next_ch.chapter_id,
+                    n_sent,
+                    voice=self.state.voice,
+                )
+            else:
+                synth = await tts_engine.synthesize_sentence_async(
+                    self.state.book.book_id,
+                    ch.chapter_id,
+                    sent,
+                    voice=self.state.voice,
+                )
         except Exception as exc:
             logger.exception("TTS synthesis failed")
             if gen == self.state.synth_generation:
@@ -250,12 +301,19 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
 
         self.is_synthesizing = False
         self.state.loaded_synth = synth
+        self._stitched_resume = (stitch_next_ch_idx, 1) if stitch_next_ch_idx is not None else None
         start_sec = self._word_start_sec(synth, self.state.word_id)
         self.state.is_playing = auto_play
         self.update_play_button()
 
         audio_url = f"/api/audio/{synth.cache_key}"
-        timings_json = json.dumps([t.to_dict() for t in synth.timings])
+        timing_dicts = []
+        for ti, t in enumerate(synth.timings):
+            td = t.to_dict()
+            if stitch_split is not None and stitch_next_ch_idx is not None and ti >= stitch_split:
+                td["chapter_idx"] = stitch_next_ch_idx
+            timing_dicts.append(td)
+        timings_json = json.dumps(timing_dicts)
         self.js(
             f"window.minReader.loadAndPlay("
             f"{json.dumps(audio_url)}, {timings_json}, {start_sec:.4f}, "
@@ -304,6 +362,7 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         await self.load_and_play_sentence(sent_id, target_word_id=word_id, auto_play=should_play)
 
     def _stop_playback(self) -> None:
+        self._stitched_resume = None
         self.is_synthesizing = False
         self.state.is_playing = False
         self.state.loaded_synth = None
@@ -706,6 +765,26 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         evt_gen = args.get("gen")
         if isinstance(evt_gen, int) and evt_gen != self.state.synth_generation:
             return
+        stitched_resume = getattr(self, "_stitched_resume", None)
+        self._stitched_resume = None
+        if stitched_resume is not None:
+            r_ch_idx, r_sent_idx = stitched_resume
+            if 0 <= r_ch_idx < len(self.state.book.chapters):
+                r_ch = self.state.book.chapters[r_ch_idx]
+                if r_ch.is_parsed and r_sent_idx < len(r_ch.sentences):
+                    self.state.chapter_idx = r_ch_idx
+                    self.state.sentence_idx = r_sent_idx
+                    self.state.word_id = r_ch.sentences[r_sent_idx].w0
+                    await self.load_and_play_sentence(r_sent_idx, auto_play=True)
+                    self._set_active_chapter_button(r_ch_idx)
+                    self.update_page_nav()
+                    self._maybe_schedule_hc_sync()
+                    return
+                elif r_ch.is_parsed:
+                    self.state.chapter_idx = r_ch_idx
+                    if await self._advance_to_next_spoken_chapter(seamless=True):
+                        self._maybe_schedule_hc_sync()
+                        return
         ch = self.state.current_chapter
         if not ch:
             return

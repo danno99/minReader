@@ -112,6 +112,13 @@ async def verify_hf_token_async(token: str) -> tuple[str, bool | None]:
         return username, None
 
 
+def can_stitch_cross_page(tail_text: str, next_text: str) -> bool:
+    """True when a page's last sentence continues mid-sentence onto the next page's first sentence."""
+    tail = (tail_text or "").rstrip()
+    head = (next_text or "").lstrip()
+    return bool(tail) and tail[-1] not in ".!?…:;\"”’)" and bool(head) and head[0].islower()
+
+
 def _token_char_spans(text: str) -> list[tuple[int, int]]:
     """Return (start, end) character offsets matching `text.split()` token order."""
     spans: list[tuple[int, int]] = []
@@ -546,6 +553,122 @@ class TTSEngine:
                 _cache_key=key,
             ),
         )
+
+    def synthesize_stitched(
+        self,
+        book_id: str,
+        chapter_id: int,
+        sentence: Sentence,
+        next_chapter_id: int,
+        next_sentence: Sentence,
+        voice: str = DEFAULT_VOICE,
+    ) -> tuple[SynthesizedSentence, int]:
+        """Synthesize a sentence split across a page break as a single uninterrupted utterance."""
+        combined_text = f"{sentence.text.rstrip()} {next_sentence.text.lstrip()}"
+        first_count = len(sentence.text.split())
+        key = make_cache_key(
+            book_id,
+            chapter_id,
+            sentence.sentence_id,
+            voice,
+            f"STITCH:{next_chapter_id}:{next_sentence.sentence_id}:{next_sentence.w0}:{combined_text}",
+            w0=sentence.w0,
+        )
+        cached = self.get_cached(key)
+        if cached is not None:
+            return cached, first_count
+
+        combined_sent = Sentence(
+            sentence_id=sentence.sentence_id,
+            text=combined_text,
+            w0=sentence.w0,
+            word_count=first_count + len(next_sentence.text.split()),
+        )
+        raw_res = self.synthesize_sentence(
+            book_id,
+            chapter_id,
+            combined_sent,
+            voice=voice,
+            _cache_key=key,
+        )
+        # Re-map the second half's word_ids to next_sentence's word IDs on the next page.
+        remapped: list[WordTiming] = []
+        for idx, wt in enumerate(raw_res.timings):
+            if idx < first_count:
+                remapped.append(WordTiming(word_id=sentence.w0 + idx, start_sec=wt.start_sec, end_sec=wt.end_sec))
+            else:
+                remapped.append(
+                    WordTiming(word_id=next_sentence.w0 + (idx - first_count), start_sec=wt.start_sec, end_sec=wt.end_sec)
+                )
+        raw_res.timings = remapped
+        return raw_res, first_count
+
+    async def synthesize_stitched_async(
+        self,
+        book_id: str,
+        chapter_id: int,
+        sentence: Sentence,
+        next_chapter_id: int,
+        next_sentence: Sentence,
+        voice: str = DEFAULT_VOICE,
+    ) -> tuple[SynthesizedSentence, int]:
+        """Async wrapper around synthesize_stitched."""
+        self._prefetch_epoch += 1
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._executor,
+            lambda: self.synthesize_stitched(
+                book_id,
+                chapter_id,
+                sentence,
+                next_chapter_id,
+                next_sentence,
+                voice=voice,
+            ),
+        )
+
+    def prefetch_stitched(
+        self,
+        book_id: str,
+        chapter_id: int,
+        sentence: Sentence,
+        next_chapter_id: int,
+        next_sentence: Sentence,
+        voice: str = DEFAULT_VOICE,
+    ) -> None:
+        """Schedule background synthesis for a cross-page stitched sentence."""
+        combined_text = f"{sentence.text.rstrip()} {next_sentence.text.lstrip()}"
+        key = make_cache_key(
+            book_id,
+            chapter_id,
+            sentence.sentence_id,
+            voice,
+            f"STITCH:{next_chapter_id}:{next_sentence.sentence_id}:{next_sentence.w0}:{combined_text}",
+            w0=sentence.w0,
+        )
+        with self._cache_lock:
+            if key in self._cache or key in self._in_flight:
+                return
+            self._in_flight.add(key)
+
+        epoch = self._prefetch_epoch
+
+        def _worker() -> None:
+            try:
+                if epoch != self._prefetch_epoch:
+                    return
+                self.synthesize_stitched(book_id, chapter_id, sentence, next_chapter_id, next_sentence, voice=voice)
+            except Exception as exc:
+                logger.warning("Stitched prefetch failed for sentence %s: %s", sentence.sentence_id, exc)
+            finally:
+                with self._cache_lock:
+                    self._in_flight.discard(key)
+
+        try:
+            self._executor.submit(_worker)
+        except RuntimeError:
+            with self._cache_lock:
+                self._in_flight.discard(key)
 
     def prefetch_sentence(
         self,

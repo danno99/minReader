@@ -2730,6 +2730,50 @@ class TestAuditFixes(unittest.TestCase):
             self.assertEqual(added[0][0], "orphan")
             self.assertEqual(added[0][2], "Hello from orphan.")
 
+    def test_cross_page_sentence_stitching(self) -> None:
+        """Incomplete page-end sentences stitch with lowercase next-page continuations into one utterance."""
+        from types import SimpleNamespace
+
+        import tts as reader_tts
+        from models import Sentence
+
+        self.assertTrue(
+            reader_tts.can_stitch_cross_page(
+                "the application loop that executes tools and returns",
+                "results to the model.",
+            )
+        )
+        self.assertFalse(reader_tts.can_stitch_cross_page("Ends cleanly.", "next lowercase."))
+        self.assertFalse(reader_tts.can_stitch_cross_page("No period here", "New Heading"))
+
+        s1 = Sentence(sentence_id=4, text="executes tools and returns", w0=40, word_count=4)
+        s2 = Sentence(sentence_id=0, text="results to the model.", w0=0, word_count=4)
+        engine = reader_tts.TTSEngine()
+        calls: list[str] = []
+
+        class _FakeModel:
+            sample_rate = 24000
+
+            def infer_with_words(self, text: str, speaker: str = "arthur", as_written: bool = True):
+                calls.append(text)
+                n = len(text.split())
+                words = []
+                pos = 0
+                for idx, tok in enumerate(text.split()):
+                    st = text.index(tok, pos)
+                    en = st + len(tok)
+                    pos = en
+                    words.append(
+                        SimpleNamespace(text=tok, start=idx * 0.2, end=(idx + 1) * 0.2, char_start=st, char_end=en, spoken=True)
+                    )
+                return reader_tts.np.zeros(int(24000 * n * 0.2), dtype=reader_tts.np.float32), words
+
+        engine._model = _FakeModel()
+        synth, split_idx = engine.synthesize_stitched("bk", 116, s1, 117, s2, voice="arthur")
+        self.assertEqual(calls, ["executes tools and returns results to the model."])
+        self.assertEqual(split_idx, 4)
+        self.assertEqual([t.word_id for t in synth.timings], [40, 41, 42, 43, 0, 1, 2, 3])
+
     def test_enqueue_page_upgrades_priority_on_requeue(self) -> None:
         """Re-enqueueing a pending page after its priority improves pushes an updated heap entry."""
         class _DummyQueue(ParseQueueMixin):

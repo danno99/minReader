@@ -692,12 +692,12 @@
     }
   }
 
-  function findWordAtTime(t) {
+  function findTimingAtTime(t) {
     const timings = state.timings;
     const n = timings ? timings.length : 0;
     if (!n) return null;
-    if (t <= timings[0].start_sec) return timings[0].word_id;
-    if (t >= timings[n - 1].start_sec) return timings[n - 1].word_id;
+    if (t <= timings[0].start_sec) return timings[0];
+    if (t >= timings[n - 1].start_sec) return timings[n - 1];
     let lo = 0;
     let hi = n - 1;
     while (lo <= hi) {
@@ -708,10 +708,10 @@
       } else if (t >= item.end_sec) {
         lo = mid + 1;
       } else {
-        return item.word_id;
+        return item;
       }
     }
-    return timings[Math.max(0, Math.min(n - 1, lo))].word_id;
+    return timings[Math.max(0, Math.min(n - 1, lo))];
   }
 
   function startSyncLoop() {
@@ -723,9 +723,13 @@
         return;
       }
       if (state.timings.length > 0) {
-        const wid = findWordAtTime(audio.currentTime);
-        if (wid !== null) {
-          setHighlight(state.playingChapterIdx, wid, true);
+        const hit = findTimingAtTime(audio.currentTime);
+        if (hit !== null) {
+          const chIdx = typeof hit.chapter_idx === 'number' ? hit.chapter_idx : state.playingChapterIdx;
+          if (chIdx !== state.playingChapterIdx) {
+            state.playingChapterIdx = chIdx;
+          }
+          setHighlight(chIdx, hit.word_id, true);
         }
       }
       state.rafId = requestAnimationFrame(tick);
