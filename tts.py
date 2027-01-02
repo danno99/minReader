@@ -57,7 +57,7 @@ _BUILTIN_VOICE_SET = frozenset(BUILTIN_VOICES)
 DEFAULT_VOICE = "arthur"
 DEFAULT_SEED = 42
 _CUSTOM_AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg"})
-_MAX_REF_AUDIO_SEC = 8.0
+_MAX_REF_AUDIO_SEC = 19.8
 
 
 @dataclass(slots=True)
