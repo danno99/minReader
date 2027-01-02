@@ -150,14 +150,30 @@ def _map_written_words_to_timings(
     return timings
 
 
+def _load_audio_16k_mono(audio_path: Path) -> np.ndarray:
+    """Decode audio with soundfile and linearly resample to 16 kHz mono float32 (bypasses PyAV)."""
+    samples, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
+    if samples.ndim > 1:
+        samples = samples.mean(axis=1)
+    if sr != 16000 and len(samples) > 0:
+        n_out = max(1, round(len(samples) * 16000 / sr))
+        samples = np.interp(
+            np.linspace(0.0, len(samples) - 1, n_out, dtype=np.float64),
+            np.arange(len(samples), dtype=np.float64),
+            samples,
+        ).astype(np.float32)
+    return np.ascontiguousarray(samples, dtype=np.float32)
+
+
 def _transcribe_voice_clip(audio_path: Path) -> str:
     """Auto-transcribe a voice-cloning reference clip with faster-whisper and save a .txt sidecar."""
     from faster_whisper import WhisperModel
 
     logger.info("Transcribing custom voice clip with faster-whisper: %s", audio_path.name)
+    audio_16k = _load_audio_16k_mono(audio_path)
     whisper = WhisperModel("base", device="cpu", compute_type="int8")
     try:
-        segments, _info = whisper.transcribe(str(audio_path), beam_size=1)
+        segments, _info = whisper.transcribe(audio_16k, beam_size=1)
         transcript = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
     finally:
         del whisper
