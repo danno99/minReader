@@ -1396,6 +1396,37 @@ def _indent_level(x0: float, stops: list[float]) -> int:
     return min(3, best_i)
 
 
+_INLINE_TOC_SEP_RE = re.compile(r"(?:\s*[■▪◾]\s*|(?<=\d)\s*[•·]\s*)")
+_INLINE_TOC_SEG_RE = re.compile(r"^(.+?)\s+(\d{1,4}|[ivxlcdm]{1,7})$", re.IGNORECASE)
+
+
+def _split_inline_toc_entries(
+    r: _VisualRow,
+    title: str,
+    page_lbl: str,
+    dest: int | None,
+) -> list[tuple[_VisualRow, str, str, int | None]]:
+    """Split Manning-style inline square-bullet sub-entries ('Foo 12 ■ Bar 14') into separate TOC rows."""
+    combined = f"{title} {page_lbl}".strip() if (title and page_lbl) else (title or page_lbl)
+    if not _INLINE_TOC_SEP_RE.search(combined):
+        return [(r, title, page_lbl, dest)]
+    segs = [s.strip() for s in _INLINE_TOC_SEP_RE.split(combined) if s.strip()]
+    if len(segs) < 2:
+        return [(r, title, page_lbl, dest)]
+    out: list[tuple[_VisualRow, str, str, int | None]] = []
+    for seg in segs:
+        m = _INLINE_TOC_SEG_RE.match(seg)
+        if m:
+            sub_title = m.group(1).strip()
+            sub_pg = m.group(2).strip()
+            if sub_title and any(ch.isalpha() for ch in sub_title):
+                out.append((r, sub_title, sub_pg, None))
+                continue
+        if seg and any(ch.isalpha() for ch in seg):
+            out.append((r, seg, "", None))
+    return out if len(out) >= 2 else [(r, title, page_lbl, dest)]
+
+
 def extract_toc_from_pdf_page(
     doc: pymupdf.Document,
     page: pymupdf.Page,
@@ -1552,6 +1583,74 @@ def extract_toc_from_pdf_page(
                 continue
         merged.append((r, title, page_lbl, dest))
         i += 1
+
+    # Merge Manning-style orphaned drop-cap chapter numbers sitting to the left of (and just below) a chapter title row
+    # (e.g. "Writing ARM templates  35" followed by bare "3" on its own left-shifted row).
+    collapsed: list[tuple[_VisualRow, str, str, int | None]] = []
+    mi = 0
+    while mi < len(merged):
+        r, title, page_lbl, dest = merged[mi]
+        if (
+            title
+            and not title[0].isdigit()
+            and mi + 1 < len(merged)
+        ):
+            nr, nt, npg, ndest = merged[mi + 1]
+            # Check for bare 1-2 digit drop-cap number left of the title row
+            cand_num = nt.strip() if nt.strip().isdigit() and len(nt.strip()) <= 2 else (
+                npg.strip() if (not nt.strip() and npg.strip().isdigit() and len(npg.strip()) <= 2) else ""
+            )
+            if (
+                cand_num
+                and _norm_x0(nr) < _norm_x0(r) - 6.0
+                and abs(nr.y0 - r.y0) <= max(28.0, (nr.y1 - nr.y0) * 1.4)
+            ):
+                collapsed.append((r, f"{cand_num} {title}", page_lbl, dest if dest is not None else ndest))
+                mi += 2
+                continue
+        # Also handle the reverse order where the bare drop-cap chapter number appeared right before the title.
+        if (
+            ((title.isdigit() and len(title) <= 2) or (not title and page_lbl.isdigit() and len(page_lbl) <= 2))
+            and mi + 1 < len(merged)
+        ):
+            nr, nt, npg, ndest = merged[mi + 1]
+            cand_num = title if title.isdigit() else page_lbl
+            if (
+                nt
+                and not nt[0].isdigit()
+                and _norm_x0(r) < _norm_x0(nr) - 6.0
+                and abs(nr.y0 - r.y0) <= max(28.0, (r.y1 - r.y0) * 1.4)
+            ):
+                collapsed.append((nr, f"{cand_num} {nt}", npg, ndest if ndest is not None else dest))
+                mi += 2
+                continue
+        collapsed.append((r, title, page_lbl, dest))
+        mi += 1
+
+    # Expand wrapped Manning-style inline square-bullet ('■') sub-entries into separate TOC items.
+    expanded: list[tuple[_VisualRow, str, str, int | None]] = []
+    for r, title, page_lbl, dest in collapsed:
+        if (
+            expanded
+            and r.is_italic == expanded[-1][0].is_italic
+            and (
+                _INLINE_TOC_SEP_RE.search(f"{expanded[-1][1]} {expanded[-1][2]}")
+                or _INLINE_TOC_SEP_RE.search(f"{title} {page_lbl}")
+            )
+            and (r.y0 - expanded[-1][0].y1) <= max(10.0, (r.y1 - r.y0) * 0.9)
+            and abs(_norm_x0(r) - _norm_x0(expanded[-1][0])) <= 12.0
+        ):
+            pr, pt, ppg, pdest = expanded[-1]
+            prev_full = f"{pt} {ppg}".strip() if (pt and ppg) else (pt or ppg)
+            cur_full = f"{title} {page_lbl}".strip() if (title and page_lbl) else (title or page_lbl)
+            expanded[-1] = (pr, f"{prev_full} {cur_full}".strip(), "", pdest)
+        else:
+            expanded.append((r, title, page_lbl, dest))
+
+    final_merged: list[tuple[_VisualRow, str, str, int | None]] = []
+    for r, title, page_lbl, dest in expanded:
+        final_merged.extend(_split_inline_toc_entries(r, title, page_lbl, dest))
+    merged = final_merged
 
     # On mixed final TOC pages (e.g. Markdown-to-PDF where Chapter 1 starts right below the last TOC link
     # on the same page), split off the trailing unlinked/unnumbered body block so it is rendered below the TOC

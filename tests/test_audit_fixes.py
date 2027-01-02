@@ -2902,6 +2902,36 @@ class TestAuditFixes(unittest.TestCase):
             self.assertEqual(plan.regions[0].kind, "figure")
             storage.delete_cached_book(book.book_id)
 
+    def test_manning_toc_dropcap_chapter_num_and_inline_square_bullets(self) -> None:
+        """Manning TOC drop-cap chapter numbers merge into titles and inline ■ sub-entries split cleanly."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        p.insert_text((220, 60), "CONTENTS", fontsize=11, fontname="hebo")
+        p.insert_text((88, 120), "Writing ARM templates", fontsize=11, fontname="heit")
+        p.insert_text((240, 120), "35", fontsize=11, fontname="helv")
+        # Orphaned drop-cap chapter number slightly left and below baseline
+        p.insert_text((62, 134), "3", fontsize=18, fontname="heit")
+        p.insert_text((100, 152), "3.1  Resources", fontsize=9.5, fontname="helv")
+        p.insert_text((200, 152), "36", fontsize=9.5, fontname="helv")
+        p.insert_text((100, 174), "4.4  The clean-up phase", fontsize=9.5, fontname="helv")
+        p.insert_text((240, 174), "82", fontsize=9.5, fontname="helv")
+        # Wrapped inline ■ sub-entries
+        p.insert_text((112, 190), "Incremental deployment mode 83 ■ Complete deployment mode", fontsize=8.0, fontname="heit")
+        p.insert_text((112, 202), "83 ■ Combining deployment modes 84", fontsize=8.0, fontname="heit")
+        # Extra dummy pages so resolver has valid page bounds
+        for _ in range(100):
+            doc.new_page(width=504, height=666)
+
+        _hd, items = structured_pages.extract_toc_from_pdf_page(doc, doc[0], "manning-toc-test")
+        doc.close()
+        titles = [it.title for it in items]
+        self.assertIn("3 Writing ARM templates", titles)
+        self.assertNotIn("3", titles)
+        self.assertIn("Incremental deployment mode", titles)
+        self.assertIn("Complete deployment mode", titles)
+        self.assertIn("Combining deployment modes", titles)
+        self.assertFalse(any("■" in t for t in titles))
+
 
 if __name__ == "__main__":
     unittest.main()
