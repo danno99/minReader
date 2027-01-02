@@ -48,8 +48,6 @@ class ParseQueueMixin:
         self._pump_queue(book)
 
     def _enqueue_page(self, page_idx: int) -> None:
-        if page_idx in self.pending_pages:
-            return
         self.pending_pages.add(page_idx)
         heap = getattr(self, "_queue_heap", None)
         if heap is not None and getattr(self, "_queue_heap_anchor", None) == self.state.chapter_idx:

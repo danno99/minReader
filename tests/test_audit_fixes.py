@@ -2735,6 +2735,27 @@ class TestAuditFixes(unittest.TestCase):
         self.assertIn(v3, engine._voice_states)
         self.assertNotIn(v2, engine._voice_states)
 
+    def test_enqueue_page_upgrades_priority_on_requeue(self) -> None:
+        """Re-enqueueing a pending page after its priority improves pushes an updated heap entry."""
+        class _DummyQueue(ParseQueueMixin):
+            def __init__(self) -> None:
+                self.state = config.ReaderState(chapter_idx=0)
+                self.pending_pages = set()
+                self.page_waiters = {}
+                self.priority_structured_pages = set()
+                self._queue_heap = []
+                self._queue_heap_anchor = 0
+
+        q = _DummyQueue()
+        q._enqueue_page(20)
+        q._enqueue_page(5)
+        # Promote page 20 into priority structured pages and re-enqueue while already in pending_pages.
+        q.priority_structured_pages.add(20)
+        q._enqueue_page(20)
+        self.assertEqual(q._pop_next_pending(), 20)
+        self.assertEqual(q._pop_next_pending(), 5)
+        self.assertIsNone(q._pop_next_pending())
+
 
 if __name__ == "__main__":
     unittest.main()

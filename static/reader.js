@@ -12,6 +12,7 @@
     sentenceWordEls: [],
     sentenceKey: '',
     spotActiveEl: null,
+    spotHostEl: null,
     ttsFollowStyle: 'para-reveal',
     bionicReading: false,
     cursorRuler: false,
@@ -40,6 +41,8 @@
   const HYDRATE_BACK = 8;
   const HYDRATE_AHEAD = 10;
   const EVICT_RADIUS = 20;
+  const rawCodeMap = new WeakMap();
+  const origLangMap = new WeakMap();
 
   let cachedCanvas = null;
   let cachedAudio = null;
@@ -470,6 +473,10 @@
       state.spotActiveEl.classList.remove('tts-spot-active');
       state.spotActiveEl = null;
     }
+    if (state.spotHostEl) {
+      state.spotHostEl.classList.remove('tts-spot-host');
+      state.spotHostEl = null;
+    }
   }
 
   function updateSpotlight(nextEl) {
@@ -482,6 +489,16 @@
       if (state.spotActiveEl) state.spotActiveEl.classList.remove('tts-spot-active');
       paraEl.classList.add('tts-spot-active');
       state.spotActiveEl = paraEl;
+      let host = paraEl;
+      while (host && host.parentElement && !host.parentElement.classList.contains('reader-section')) {
+        host = host.parentElement;
+      }
+      const nextHost = (host && host.parentElement && host.parentElement.classList.contains('reader-section') && host !== paraEl) ? host : null;
+      if (state.spotHostEl !== nextHost) {
+        if (state.spotHostEl) state.spotHostEl.classList.remove('tts-spot-host');
+        if (nextHost) nextHost.classList.add('tts-spot-host');
+        state.spotHostEl = nextHost;
+      }
     }
   }
 
@@ -1161,7 +1178,7 @@
     }, 80);
   }
 
-  function checkVisibleUnparsed() {
+  function checkVisibleUnparsed(isTrailing) {
     if (performance.now() < state.suppressObserverUntil) return;
     if (!state.sections || !state.sections.length) return;
     const sections = state.sections;
@@ -1205,7 +1222,7 @@
       emit('chapter-active', { chapter_idx: activeIdx });
     }
     hydrateWindowAround(lo, HYDRATE_BACK, HYDRATE_AHEAD);
-    evictFarSections(lo);
+    if (isTrailing) evictFarSections(lo);
     if (bestUnparsedIdx !== null) {
       state.requestedChapters.add(bestUnparsedIdx);
       emit('chapter-visible', { chapter_idx: bestUnparsedIdx });
@@ -1220,13 +1237,13 @@
     const now = performance.now();
     if (now - lastScrollCheck >= 150) {
       lastScrollCheck = now;
-      checkVisibleUnparsed();
+      checkVisibleUnparsed(false);
     }
     if (state.scrollCheckTimer) clearTimeout(state.scrollCheckTimer);
     state.scrollCheckTimer = setTimeout(function() {
       state.scrollCheckTimer = null;
       lastScrollCheck = performance.now();
-      checkVisibleUnparsed();
+      checkVisibleUnparsed(true);
     }, 150);
   }, { passive: true });
 
@@ -1722,11 +1739,11 @@
     if (!codeEl || codeEl.dataset.hl === '1') return;
     codeEl.dataset.hl = '1';
     const raw = codeEl.textContent || '';
-    if (codeEl.dataset.rawCode === undefined) codeEl.dataset.rawCode = raw;
+    if (!rawCodeMap.has(codeEl)) rawCodeMap.set(codeEl, raw);
     if (!raw || raw.length > 20000) return;
     const pre = codeEl.parentElement;
-    if (pre && pre.dataset.origLang === undefined) {
-      pre.dataset.origLang = pre.getAttribute('data-lang') || '';
+    if (pre && !origLangMap.has(pre)) {
+      origLangMap.set(pre, pre.getAttribute('data-lang') || '');
     }
     const lang = (pre && pre.getAttribute('data-lang') || '').toLowerCase();
     if (lang && PLAIN_LANGS.has(lang)) return;
@@ -1874,14 +1891,14 @@
   function applyCodeContinuationState(preEl, targetLang, shift) {
     const codeEl = preEl.querySelector('code');
     if (!codeEl) return;
-    if (codeEl.dataset.rawCode === undefined) codeEl.dataset.rawCode = codeEl.textContent || '';
-    if (preEl.dataset.origLang === undefined) preEl.dataset.origLang = preEl.getAttribute('data-lang') || '';
+    if (!rawCodeMap.has(codeEl)) rawCodeMap.set(codeEl, codeEl.textContent || '');
+    if (!origLangMap.has(preEl)) origLangMap.set(preEl, preEl.getAttribute('data-lang') || '');
     const curLang = preEl.getAttribute('data-lang') || '';
     const curShift = parseInt(codeEl.dataset.appliedShift || '0', 10);
     if (curLang === targetLang && curShift === shift) return;
     if (targetLang) preEl.setAttribute('data-lang', targetLang);
     else preEl.removeAttribute('data-lang');
-    codeEl.textContent = shiftCodeLines(codeEl.dataset.rawCode, shift);
+    codeEl.textContent = shiftCodeLines(rawCodeMap.get(codeEl) || '', shift);
     codeEl.dataset.appliedShift = String(shift);
     codeEl.dataset.hl = '0';
     highlightCodeBlock(codeEl);
@@ -2021,11 +2038,11 @@
       // Case A: Split code block (<pre> -> bare <pre> without a new listing title)
       if (lastPreA && firstPreB) {
         if (touchedPres.has(lastPreA) && !stitchedPres.has(lastPreA)) {
-          const origLangA = lastPreA.dataset.origLang !== undefined ? lastPreA.dataset.origLang : (lastPreA.getAttribute('data-lang') || '');
+          const origLangA = origLangMap.has(lastPreA) ? origLangMap.get(lastPreA) : (lastPreA.getAttribute('data-lang') || '');
           applyCodeContinuationState(lastPreA, origLangA, 0);
         }
         const langA = lastPreA.getAttribute('data-lang') || '';
-        const origLangB = firstPreB.dataset.origLang !== undefined ? firstPreB.dataset.origLang : (firstPreB.getAttribute('data-lang') || '');
+        const origLangB = origLangMap.has(firstPreB) ? origLangMap.get(firstPreB) : (firstPreB.getAttribute('data-lang') || '');
         const cA = langA.toLowerCase().trim();
         const cB = origLangB.toLowerCase().trim();
         if (!cA || !cB || cA === cB) {
@@ -2037,7 +2054,7 @@
           const codeElB = firstPreB.querySelector('code');
           const prevAccum = chainCodeByEl.get(lastPreA) || (codeElA ? (codeElA.textContent || '') : '');
           const rawB = codeElB
-            ? (codeElB.dataset.rawCode !== undefined ? codeElB.dataset.rawCode : (codeElB.textContent || ''))
+            ? (rawCodeMap.has(codeElB) ? rawCodeMap.get(codeElB) : (codeElB.textContent || ''))
             : '';
           const shift = computeContinuationIndent(prevAccum, rawB);
           applyCodeContinuationState(firstPreB, effLang, shift);
@@ -2113,7 +2130,7 @@
     // 3. Restore any previously stitched blocks whose predecessor was evicted or changed.
     touchedPres.forEach((preEl) => {
       if (!stitchedPres.has(preEl) && preEl.isConnected) {
-        const origLang = preEl.dataset.origLang !== undefined ? preEl.dataset.origLang : (preEl.getAttribute('data-lang') || '');
+        const origLang = origLangMap.has(preEl) ? origLangMap.get(preEl) : (preEl.getAttribute('data-lang') || '');
         applyCodeContinuationState(preEl, origLang, 0);
       }
     });
