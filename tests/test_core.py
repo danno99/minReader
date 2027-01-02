@@ -26,7 +26,6 @@ import structured_pages
 from models import Book, Chapter, MediaItem, Sentence
 from reader_ui.annotations import highlight_snippet
 from reader_ui.library import compute_book_display, filter_and_sort_books
-from tts import _SPACED_DASH_RE, _prepare_spoken_text
 
 
 class TestCore(unittest.TestCase):
@@ -153,18 +152,6 @@ class TestCore(unittest.TestCase):
                 self.assertTrue(cached2)
                 self.assertEqual(book2.title, "Cached EPUB")
                 self.assertEqual(len(book2.chapters), len(book1.chapters))
-
-    def test_spaced_dash_normalization_preserves_hyphenated_words(self) -> None:
-        raw = "read-along text - A new clause -- and self-attention"
-        normalized = _SPACED_DASH_RE.sub(" — ", raw)
-        self.assertEqual(normalized, "read-along text — A new clause — and self-attention")
-
-    def test_spoken_text_strips_empty_parens_and_reads_dotted_identifiers(self) -> None:
-        raw = "Wrap sorted() around dictionary.keys() in Python 3.11."
-        self.assertEqual(
-            _prepare_spoken_text(raw),
-            "Wrap sorted around dictionary dot keys in Python 3.11.",
-        )
 
     def test_markdown_compact_spans_and_skips_code_blocks(self) -> None:
         md = (
@@ -3165,8 +3152,8 @@ class TestCore(unittest.TestCase):
         asyncio.run(_test_preempt_race())
 
         # 5. TTS make_cache_key must include w0 so re-parsed shifted word offsets never collide
-        k1 = reader_tts.make_cache_key("book1", 0, 2, "alba", "Hello world.", w0=10)
-        k2 = reader_tts.make_cache_key("book1", 0, 2, "alba", "Hello world.", w0=18)
+        k1 = reader_tts.make_cache_key("book1", 0, 2, "arthur", "Hello world.", w0=10)
+        k2 = reader_tts.make_cache_key("book1", 0, 2, "arthur", "Hello world.", w0=18)
         self.assertNotEqual(k1, k2)
 
         # 6 & 7. Re-parse Force Vision on TOC page & restoring missing source.pdf on re-upload

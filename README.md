@@ -1,6 +1,6 @@
 # minReader
 
-A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** powered by [**Kyutai Pocket TTS**](https://github.com/kyutai-labs/pocket-tts) and any **OpenAI-compatible Multimodal LLM API** (supporting both **vision** and **chat**).
+A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** powered by [**Neuphonic NeuTTS Mini**](https://github.com/neuphonic/neutts) and any **OpenAI-compatible Multimodal LLM API** (supporting both **vision** and **chat**).
 
 - **EPUBs** work completely offline with zero external services.
 - **PDFs & "Explain This" lookups** connect to any OpenAI-compatible `/v1/chat/completions` endpoint (a local [**llama.cpp**](https://github.com/ggml-org/llama.cpp) server, `llama-server` router, Gemini, OpenRouter, Groq, etc.).
@@ -41,7 +41,7 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** power
 - **Local Dictionary, "Explain This", Chapter Recap & Follow-Up Q&A:** Double-click any word, `Alt + Click`, or drag-select any phrase or code snippet (`Highlight | Copy | ✦ Explain`) for an instant context-aware definition or explanation, or click **✦ Recap** in the sidebar to summarize the current chapter into 4–6 key bullets—then ask follow-up questions directly inside the card.
 - **Highlights, Personal Notes, Bookmarks, Copy Buttons & Book Export:** Highlight passages in 4 colors (`amber`, `green`, `blue`, `pink`), press `B` to bookmark pages, attach inline personal notes to any bookmark or highlight, export reading notes to `.md`, export any parsed book to clean **Markdown (`.md`)** or reflowable **EPUB 3 (`.epub`)** from the Settings menu, and copy any code block (including cross-page continuations), terminal command, callout box, or explanation in one click.
 - **In-Book Search & Jump History:** Press `/` or `Ctrl+K` to search across all parsed pages/chapters with highlighted snippets and jump straight to any match. Non-adjacent jumps (TOC/Index clicks, sidebar jumps, search hits, bookmarks, page jumps) are tracked in a **Back / Forward jump history** (`Alt + ←` / `Alt + →`, plus pinned header arrows).
-- **Built-In + Zero-Shot Cloned Voices (Lazy-Loaded & Pre-Warmed):** Ships with Pocket TTS's 8 built-in voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) plus instant voice cloning from any `.wav` / `.mp3` / `.flac` / `.ogg` / `.safetensors` prompt in `~/.cache/minreader/voices/`. Pocket TTS and PyTorch are lazy-loaded to keep app startup fast and lightweight, then warmed up in the background as soon as you open a book so playback starts quickly.
+- **Built-In + Zero-Shot Cloned Voices (CPU-Only, Native Word Timestamps):** Ships with NeuTTS Mini's 20 built-in voices across 9 languages (`arthur`, `nora`, `jonas`, `lena`, `javier`, `valeria`, `camille`, `louis`, `elise`, `giulia`, `luca`, `haruka`, `ren`, `minji`, `junho`, `rafael`, `sofia`, `wei`, `lin`, `jun`), native word-level timestamps aligned directly to the written text, and local voice cloning from `.wav` / `.mp3` / `.flac` / `.ogg` clips (with a matching `.txt` transcript) or `.mtv` voice files in `~/.cache/minreader/voices/`. No PyTorch or GPU required.
 - **Calm Reading UI & Bookshelf Library:** Opens on a visual **Library** landing page with automatic **Page-1 PDF / EPUB cover thumbnails**, instant **search, status filtering (`All | Reading | Finished`), and sorting (`Recent | Title | Progress`)**, local **resume-where-you-left-off** tracking, and one-click cache removal. Includes a 2px reading-progress hairline, a **collapsible bottom TTS & page-jump bar** (collapses in place to a compact corner pill with live `p. N / Total`, press `P` to jump from anywhere), a unified **`Aa` Appearance** popover (**Typography** with Google Fonts presets *Lexend* & *Atkinson Hyperlegible*, **20 color schemes**, and an **Assist** tab with one-click presets, **Letter/Word Spacing**, **Text Contrast**, **Reveal Dim**, **Color Overlay**, **Warmth slider**, **Bionic Anchor**, **Cursor Reading Ruler**, and **Dim Images & PDF Preview**), persisted sidebar open/closed state, **Continuous Scroll** or **Page** view (with full-height left/right tap zones), fluid **2-Page Spread**, and a keyboard shortcuts cheat sheet (`?`).
 - **Optional Hardcover.app Sync:** Auto-link books on open, auto-resume to your saved Hardcover page, and sync reading progress on pause, page/chapter advance, or manual **Sync Now** (zero API calls while scrolling).
 
@@ -63,7 +63,7 @@ git clone https://github.com/danno99/minReader.git
 cd minReader
 
 uv venv --python 3.14
-uv pip install -r pyproject.toml --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+uv pip install -r pyproject.toml
 ```
 
 **Using `pip`:**
@@ -73,10 +73,10 @@ cd minReader
 
 python3.14 -m venv .venv
 source .venv/bin/activate
-pip install . --extra-index-url https://download.pytorch.org/whl/cpu
+pip install .
 ```
 
-> **First run:** Pocket TTS downloads its ~100M-parameter weights from Hugging Face automatically into `~/.cache/huggingface/hub/`.
+> **First run:** NeuTTS Mini downloads its ~80 MB weights from Hugging Face automatically into `~/.cache/huggingface/hub/` (no token required).
 
 ### 2. Run
 
@@ -126,29 +126,19 @@ podman-compose up -d --build
 
 Then open **http://127.0.0.1:7777**.
 
-- **Shared host cache:** `docker-compose.yml` mounts `~/.cache/minreader` → `/data/cache` (`:z` for SELinux), persisting `settings.json`, parsed books (`books/`), extracted images (`media/`), custom voices (`voices/`), and Pocket TTS weights (`huggingface/` via `HF_HOME`).
+- **Shared host cache:** `docker-compose.yml` mounts `~/.cache/minreader` → `/data/cache` (`:z` for SELinux), persisting `settings.json`, parsed books (`books/`), extracted images (`media/`), custom voices (`voices/`), and NeuTTS Mini weights (`huggingface/` via `HF_HOME`).
 - **Host LLM access:** `docker-compose.yml` uses `network_mode: host` so the container reaches your local `llama-server` directly on `localhost` with no extra port mapping.
 
 ---
 
-## Voices & Voice Cloning (Pocket TTS)
+## Voices & Voice Cloning (NeuTTS Mini)
 
-The 8 built-in Pocket TTS voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) work out of the box with no Hugging Face login.
+The 20 built-in NeuTTS Mini voices across 9 languages (`arthur`, `nora`, `jonas`, `lena`, `javier`, `valeria`, `camille`, `louis`, `elise`, `giulia`, `luca`, `haruka`, `ren`, `minji`, `junho`, `rafael`, `sofia`, `wei`, `lin`, `jun`) work out of the box with no Hugging Face login.
 
-To clone custom voices from audio prompts:
+To clone a custom voice:
 
-1. **Accept the model terms (one-time):** Visit [huggingface.co/kyutai/pocket-tts](https://huggingface.co/kyutai/pocket-tts) and click **Agree**.
-2. **Add a Hugging Face Read token:** Create a free Read token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (`hf_...`), paste it into **Settings → Pocket TTS → HF Token**, and click **Test** to verify access (or pass `HF_TOKEN=hf_...` as an environment variable).
-3. **Add voice files:** Drop any clean 5–15 second `.wav`, `.mp3`, `.flac`, or `.ogg` file into `~/.cache/minreader/voices/` and refresh the browser.
-
-To download Kyutai's official `.wav` voice pack (`kyutai/tts-voices`) cleanly without `git-lfs` pointer issues:
-
-```bash
-uvx --from huggingface-hub hf download kyutai/tts-voices --include "*.wav" --local-dir /tmp/tts-voices
-find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
-```
-
-*(Only copy `.wav` files—skip `.safetensors` files from `kyutai/tts-voices`, which are for Kyutai's larger 1.6B model.)*
+1. Drop a clean 5–8 second `.wav`, `.mp3`, `.flac`, or `.ogg` recording into `~/.cache/minreader/voices/` **along with a matching `.txt` file containing the exact transcript** (e.g. `narrator.wav` + `narrator.txt`), or drop a saved `.mtv` voice file.
+2. Refresh the browser and select the voice name from the dropdown.
 
 ---
 
@@ -197,7 +187,6 @@ find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
 | — | `MINREADER_CACHE_DIR` | `~/.cache/minreader/books` | Directory for SHA-256 parsed-book JSON cache |
 | — | `MINREADER_VOICES_DIR` | `~/.cache/minreader/voices` | Custom voice prompt directory for Pocket TTS |
 | — | `MINREADER_SETTINGS_PATH` | `~/.cache/minreader/settings.json` | Persisted UI & playback preferences |
-| — | `HF_TOKEN` | *(empty)* | Optional Hugging Face token for Pocket TTS voice cloning |
 | — | `MINREADER_HARDCOVER_TOKEN` | *(empty)* | Optional Hardcover.app Bearer token |
 | `--log-level` | `MINREADER_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `--open` | — | `false` | Open the reader in your default browser on startup |

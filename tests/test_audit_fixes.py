@@ -29,11 +29,11 @@ from reader_ui.parse_queue import ParseQueueMixin
 
 
 class TestAuditFixes(unittest.TestCase):
-    def test_lazy_import_tts_skips_pocket_tts_and_torch(self) -> None:
-        """#1: Importing tts must not eagerly import pocket_tts or torch."""
+    def test_lazy_import_tts_skips_neutts(self) -> None:
+        """#1: Importing tts must not eagerly import neutts or torch."""
         code = (
             "import sys, tts; "
-            "assert 'pocket_tts' not in sys.modules, 'pocket_tts was imported eagerly'; "
+            "assert 'neutts' not in sys.modules, 'neutts was imported eagerly'; "
             "assert 'torch' not in sys.modules, 'torch was imported eagerly'; "
             "assert tts.TTSEngine().get_voices()"
         )
@@ -2674,26 +2674,42 @@ class TestAuditFixes(unittest.TestCase):
         out4 = routes.render_chapter_html(ch)
         self.assertIn("Updated", out4)
 
-    def test_tts_voice_states_bounded_lru(self) -> None:
-        """TTSEngine._voice_states evicts least-recently-used voice states beyond max_voice_states."""
+    def test_neutts_native_word_timings_mapping(self) -> None:
+        """_map_written_words_to_timings aligns NeuTTS WrittenWord spans directly onto sentence tokens."""
+        from types import SimpleNamespace
+
+        import tts as reader_tts
+        from models import Sentence
+
+        sent = Sentence(sentence_id=0, text="Costs $5 today.", w0=10, word_count=3)
+        words = [
+            SimpleNamespace(text="Costs", start=0.0, end=0.35, char_start=0, char_end=5, spoken=True),
+            SimpleNamespace(text="$5", start=0.35, end=0.95, char_start=6, char_end=8, spoken=True),
+            SimpleNamespace(text="today.", start=0.95, end=1.40, char_start=9, char_end=15, spoken=True),
+        ]
+        timings = reader_tts._map_written_words_to_timings(sent, words, 1.40)
+        self.assertEqual([t.word_id for t in timings], [10, 11, 12])
+        self.assertAlmostEqual(timings[0].start_sec, 0.0)
+        self.assertAlmostEqual(timings[1].start_sec, 0.35)
+        self.assertAlmostEqual(timings[1].end_sec, 0.95)
+        self.assertAlmostEqual(timings[2].end_sec, 1.40)
+
+    def test_neutts_custom_voice_requires_transcript_or_mtv(self) -> None:
+        """TTSEngine._scan_custom_voices registers .wav with matching .txt sidecar and .mtv files."""
+        import tempfile
         import tts as reader_tts
 
-        engine = reader_tts.TTSEngine(max_voice_states=2)
-
-        class _FakeModel:
-            def get_state_for_audio_prompt(self, name: str):
-                return f"state:{name}"
-
-        model = _FakeModel()
-        v1, v2, v3 = reader_tts.BUILTIN_VOICES[:3]
-        engine._get_voice_state(model, v1)
-        engine._get_voice_state(model, v2)
-        engine._get_voice_state(model, v1)  # touch v1 so v2 is oldest
-        engine._get_voice_state(model, v3)
-        self.assertEqual(len(engine._voice_states), 2)
-        self.assertIn(v1, engine._voice_states)
-        self.assertIn(v3, engine._voice_states)
-        self.assertNotIn(v2, engine._voice_states)
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp)
+            (vdir / "orphan.wav").write_bytes(b"RIFF")
+            (vdir / "narrator.wav").write_bytes(b"RIFF")
+            (vdir / "narrator.txt").write_text("Sample transcript.", encoding="utf-8")
+            (vdir / "saved.mtv").write_bytes(b"MTV")
+            engine = reader_tts.TTSEngine(voices_dir=vdir)
+            voices = engine.get_voices()
+            self.assertIn("narrator", voices)
+            self.assertIn("saved", voices)
+            self.assertNotIn("orphan", voices)
 
     def test_enqueue_page_upgrades_priority_on_requeue(self) -> None:
         """Re-enqueueing a pending page after its priority improves pushes an updated heap entry."""

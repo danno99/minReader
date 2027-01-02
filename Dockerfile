@@ -18,9 +18,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # Install Python dependencies first so code edits reuse this cached layer
 COPY pyproject.toml ./
-RUN uv pip install --system --no-cache -r pyproject.toml \
-    --extra-index-url https://download.pytorch.org/whl/cpu \
-    --index-strategy unsafe-best-match
+RUN uv pip install --system --no-cache -r pyproject.toml
 
 COPY config.py exporter.py hardcover.py llm.py main.py models.py parser.py pdf_code.py pdf_layout.py pdf_profile.py routes.py storage.py structured_pages.py tts.py ./
 COPY reader_ui ./reader_ui

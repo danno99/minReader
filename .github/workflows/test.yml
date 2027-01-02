@@ -26,7 +26,7 @@ jobs:
       - name: Set up Python 3.14 & install dependencies
         run: |
           uv venv --python 3.14
-          uv pip install -r pyproject.toml ruff --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+          uv pip install -r pyproject.toml ruff
 
       - name: Lint & syntax checks
         run: |

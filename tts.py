@@ -1,4 +1,4 @@
-"""Kyutai Pocket TTS engine wrapper, word-level timing estimation, and in-memory LRU audio cache."""
+"""Neuphonic NeuTTS Mini engine wrapper, native word-level timestamps, and in-memory LRU audio cache."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import hashlib
 import io
 import logging
 import os
-import re
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -15,59 +14,44 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import httpx
 import numpy as np
 import soundfile as sf
 
 from models import CACHE_ROOT, Sentence, WordTiming
 
 if TYPE_CHECKING:
-    from pocket_tts import TTSModel
+    from neutts import NeuTTSMini
 
 logger = logging.getLogger(__name__)
 
 CUSTOM_VOICES_DIR = Path(
     os.environ.get("MINREADER_VOICES_DIR", str(CACHE_ROOT / "voices"))
 )
-DEFAULT_HF_TOKEN = os.environ.get("HF_TOKEN", "")
 BUILTIN_VOICES = (
-    "alba",
-    "marius",
-    "javert",
-    "jean",
-    "fantine",
-    "cosette",
-    "eponine",
-    "azelma",
+    "arthur",
+    "nora",
+    "jonas",
+    "lena",
+    "javier",
+    "valeria",
+    "camille",
+    "louis",
+    "elise",
+    "giulia",
+    "luca",
+    "haruka",
+    "ren",
+    "minji",
+    "junho",
+    "rafael",
+    "sofia",
+    "wei",
+    "lin",
+    "jun",
 )
 _BUILTIN_VOICE_SET = frozenset(BUILTIN_VOICES)
-DEFAULT_VOICE = "alba"
-_CUSTOM_VOICE_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".safetensors"})
-
-_PUNCT_PAUSE_WEIGHTS = {
-    ",": 2.2,
-    ";": 2.8,
-    ":": 2.5,
-    "—": 2.5,
-    "–": 2.0,
-    ".": 3.2,
-    "!": 3.2,
-    "?": 3.4,
-    "…": 3.5,
-}
-_STRIP_PUNCT_RE = re.compile(r"^[^\w]+|[^\w]+$")
-_VOWEL_GROUP_RE = re.compile(r"[aeiouy]+")
-_SPACED_DASH_RE = re.compile(r"\s+--?\s+")
-_EMPTY_PARENS_RE = re.compile(r"(?<=\w)\(\)")
-_DOTTED_IDENT_RE = re.compile(r"(?<=[A-Za-z_])\.(?=[A-Za-z_])")
-
-
-def _prepare_spoken_text(text: str) -> str:
-    """Normalize punctuation for natural TTS prosody without altering displayed text."""
-    out = _SPACED_DASH_RE.sub(" — ", text)
-    out = _EMPTY_PARENS_RE.sub("", out)
-    out = _DOTTED_IDENT_RE.sub(" dot ", out)
-    return out
+DEFAULT_VOICE = "arthur"
+_CUSTOM_AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg"})
 
 
 @dataclass(slots=True)
@@ -97,98 +81,125 @@ def make_cache_key(
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
-async def verify_hf_token_async(token: str) -> tuple[str, bool | None]:
-    """Verify a Hugging Face token and check access to gated kyutai/pocket-tts voice-cloning weights."""
-    tok = (token or "").strip()
-    if not tok:
-        raise RuntimeError("Hugging Face token is not set.")
-    headers = {"Authorization": f"Bearer {tok}"}
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get("https://huggingface.co/api/whoami-v2", headers=headers)
-        if resp.status_code == 401:
-            raise RuntimeError("Invalid Hugging Face token.")
-        resp.raise_for_status()
-        username = str((resp.json() or {}).get("name") or "user")
+def _token_char_spans(text: str) -> list[tuple[int, int]]:
+    """Return (start, end) character offsets matching `text.split()` token order."""
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        while i < n and not text[i].isspace():
+            i += 1
+        spans.append((start, i))
+    return spans
 
-        gate = await client.head(
-            "https://huggingface.co/kyutai/pocket-tts/resolve/main/languages/english/model.safetensors",
-            headers=headers,
-            follow_redirects=False,
-        )
-        if gate.status_code in (200, 302, 307):
-            return username, True
-        if gate.status_code == 403:
-            return username, False
-        return username, None
+
+def _map_written_words_to_timings(
+    sentence: Sentence,
+    written_words: list[Any],
+    duration_sec: float,
+) -> list[WordTiming]:
+    """Map NeuTTS Mini WrittenWord timestamps directly onto displayed sentence.text.split() tokens."""
+    token_spans = _token_char_spans(sentence.text)
+    if not token_spans:
+        return []
+
+    if not written_words:
+        step = duration_sec / len(token_spans)
+        return [
+            WordTiming(
+                word_id=sentence.w0 + idx,
+                start_sec=idx * step,
+                end_sec=duration_sec if idx == len(token_spans) - 1 else (idx + 1) * step,
+            )
+            for idx in range(len(token_spans))
+        ]
+
+    timings: list[WordTiming] = []
+    w_idx = 0
+    n_w = len(written_words)
+    cursor = 0.0
+    last_idx = len(token_spans) - 1
+    for idx, (t_start, t_end) in enumerate(token_spans):
+        while w_idx < n_w and written_words[w_idx].char_end <= t_start:
+            w_idx += 1
+        w_start: float | None = None
+        w_end: float | None = None
+        scan = w_idx
+        while scan < n_w and written_words[scan].char_start < t_end:
+            ww = written_words[scan]
+            if getattr(ww, "spoken", True):
+                s_val = max(cursor, float(ww.start))
+                e_val = max(s_val, min(duration_sec, float(ww.end)))
+                if w_start is None:
+                    w_start = s_val
+                w_end = e_val
+            scan += 1
+        if w_start is None or w_end is None:
+            w_start = cursor
+            w_end = cursor
+        if idx == last_idx and duration_sec > w_end:
+            w_end = duration_sec
+        timings.append(WordTiming(word_id=sentence.w0 + idx, start_sec=w_start, end_sec=w_end))
+        cursor = w_end
+
+    return timings
 
 
 class TTSEngine:
-    """Thread-safe Kyutai Pocket TTS engine with voice-state caching, prefetching, and LRU audio cache."""
+    """Thread-safe NeuTTS Mini engine with native word timestamps, voice cloning, prefetching, and LRU cache."""
 
     def __init__(
         self,
         voices_dir: Path = CUSTOM_VOICES_DIR,
         max_cache_items: int = 128,
-        max_voice_states: int = 8,
     ) -> None:
         self.voices_dir = voices_dir
         self.max_cache_items = max_cache_items
-        self.max_voice_states = max_voice_states
-        self._model: TTSModel | None = None
+        self._model: NeuTTSMini | None = None
         self._load_lock = threading.Lock()
         self._synth_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._cache: OrderedDict[str, SynthesizedSentence] = OrderedDict()
         self._in_flight: set[str] = set()
         self._prefetch_epoch = 0
-        self._voice_states: OrderedDict[str, Any] = OrderedDict()
-        self._custom_voice_paths: dict[str, Path] = {}
-        self._hf_token: str = DEFAULT_HF_TOKEN.strip()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pocket-tts")
+        self._registered_voices: set[str] = set()
+        self._custom_voices: dict[str, tuple[Path, str]] = {}
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="neutts-mini")
 
     @property
     def is_loaded(self) -> bool:
         return self._model is not None
 
-    def set_hf_token(self, token: str) -> None:
-        """Apply a Hugging Face token for gated voice-cloning weights and reload model on next use if changed."""
-        tok = (token or "").strip()
-        if tok == self._hf_token:
-            return
-        self._hf_token = tok
-        if tok:
-            os.environ["HF_TOKEN"] = tok
-        else:
-            os.environ.pop("HF_TOKEN", None)
-        with self._synth_lock, self._load_lock:
-            self._model = None
-            self._voice_states.clear()
-
-    def load(self) -> TTSModel:
+    def load(self) -> NeuTTSMini:
         if self._model is not None:
             return self._model
         with self._load_lock:
             if self._model is None:
-                from pocket_tts import TTSModel
+                from neutts import NeuTTSMini
 
-                logger.info("Loading Kyutai Pocket TTS model…")
-                self._model = TTSModel.load_model()
+                logger.info("Loading Neuphonic NeuTTS Mini model…")
+                self._model = NeuTTSMini()
                 logger.info(
-                    "Pocket TTS loaded (sample_rate=%s)",
-                    getattr(self._model, "sample_rate", "unknown"),
+                    "NeuTTS Mini loaded (sample_rate=%s)",
+                    getattr(self._model, "sample_rate", 24000),
                 )
         return self._model
 
     def warmup(self, voice: str = DEFAULT_VOICE) -> None:
-        """Pre-load the Pocket TTS model and voice state so the first playback starts immediately."""
+        """Pre-load the NeuTTS Mini model and register the active voice so playback starts immediately."""
         model = self.load()
         with self._synth_lock:
-            self._get_voice_state(model, voice)
+            self._resolve_speaker(model, voice)
 
     def warmup_in_background(self, voice: str = DEFAULT_VOICE) -> None:
         """Schedule non-blocking background warm-up of the TTS model and active voice."""
         v = voice or DEFAULT_VOICE
-        if self._model is not None and v in self._voice_states:
+        if self._model is not None and (v in _BUILTIN_VOICE_SET or v in self._registered_voices):
             return
         if getattr(self, "_warming_voice", None) == v:
             return
@@ -206,12 +217,22 @@ class TTSEngine:
         self._executor.submit(_run)
 
     def _scan_custom_voices(self) -> list[str]:
-        found: dict[str, Path] = {}
+        """Scan CUSTOM_VOICES_DIR for cloneable voices (.wav/.mp3/.flac/.ogg with matching .txt transcript, or .mtv)."""
+        found: dict[str, tuple[Path, str]] = {}
         if self.voices_dir.exists():
             for p in sorted(self.voices_dir.iterdir()):
-                if p.is_file() and p.suffix.lower() in _CUSTOM_VOICE_EXTS:
-                    found[p.stem] = p
-        self._custom_voice_paths = found
+                if not p.is_file():
+                    continue
+                ext = p.suffix.lower()
+                txt_path = p.with_suffix(".txt")
+                if ext == ".mtv":
+                    transcript = txt_path.read_text(encoding="utf-8").strip() if txt_path.is_file() else ""
+                    found[p.stem] = (p, transcript)
+                elif ext in _CUSTOM_AUDIO_EXTS and txt_path.is_file():
+                    transcript = txt_path.read_text(encoding="utf-8").strip()
+                    if transcript:
+                        found[p.stem] = (p, transcript)
+        self._custom_voices = found
         return list(found.keys())
 
     def get_voices(self) -> list[str]:
@@ -223,26 +244,21 @@ class TTSEngine:
                 merged.append(name)
         return merged
 
-    def _get_voice_state(self, model: TTSModel, voice: str) -> Any:
+    def _resolve_speaker(self, model: NeuTTSMini, voice: str) -> str:
         name = voice or DEFAULT_VOICE
-        if name not in _BUILTIN_VOICE_SET and name not in self._custom_voice_paths:
+        if name in _BUILTIN_VOICE_SET:
+            return name
+        if name not in self._custom_voices:
             self._scan_custom_voices()
-        if name in self._custom_voice_paths:
-            cache_key = name
-            prompt_arg = str(self._custom_voice_paths[name])
-        elif name in _BUILTIN_VOICE_SET:
-            cache_key = name
-            prompt_arg = name
-        else:
-            cache_key = DEFAULT_VOICE
-            prompt_arg = DEFAULT_VOICE
-        if cache_key not in self._voice_states:
-            logger.info("Loading Pocket TTS voice state: %s", prompt_arg)
-            self._voice_states[cache_key] = model.get_state_for_audio_prompt(prompt_arg)
-        self._voice_states.move_to_end(cache_key)
-        while len(self._voice_states) > self.max_voice_states:
-            self._voice_states.popitem(last=False)
-        return self._voice_states[cache_key]
+        entry = self._custom_voices.get(name)
+        if entry is None:
+            return DEFAULT_VOICE
+        if name not in self._registered_voices:
+            audio_path, transcript = entry
+            logger.info("Registering NeuTTS Mini custom voice: %s (%s)", name, audio_path.name)
+            model.add_voice(name, str(audio_path), transcript)
+            self._registered_voices.add(name)
+        return name
 
     def get_cached(self, cache_key: str) -> SynthesizedSentence | None:
         with self._cache_lock:
@@ -258,52 +274,9 @@ class TTSEngine:
             while len(self._cache) > self.max_cache_items:
                 self._cache.popitem(last=False)
 
-    def _word_weight(self, word_text: str) -> float:
-        """Estimate relative spoken duration weight for a word using syllables + punctuation pauses."""
-        clean = _STRIP_PUNCT_RE.sub("", word_text).lower()
-        if clean:
-            vowels = len(_VOWEL_GROUP_RE.findall(clean))
-            base = max(1.0, 0.55 * len(clean) + 1.35 * max(1, vowels))
-        else:
-            base = 1.0
-
-        pause = 0.0
-        for ch in reversed(word_text):
-            if ch in _PUNCT_PAUSE_WEIGHTS:
-                pause = _PUNCT_PAUSE_WEIGHTS[ch]
-                break
-            if ch.isalnum():
-                break
-        return base + pause
-
-    def _compute_word_timings(
-        self,
-        sentence: Sentence,
-        duration_sec: float,
-    ) -> list[WordTiming]:
-        """Compute monotonic, contiguous word timestamps summing to exact audio duration."""
-        tokens = sentence.text.split()
-        if not tokens:
-            return []
-
-        weights = [self._word_weight(tok) for tok in tokens]
-        total_weight = sum(weights) or float(len(tokens))
-
-        timings: list[WordTiming] = []
-        cursor = 0.0
-        last_idx = len(tokens) - 1
-        for idx, weight in enumerate(weights):
-            end = duration_sec if idx == last_idx else cursor + duration_sec * (weight / total_weight)
-            timings.append(WordTiming(word_id=sentence.w0 + idx, start_sec=cursor, end_sec=end))
-            cursor = end
-
-        return timings
-
     @staticmethod
-    def _spoken_and_key(book_id: str, chapter_id: int, sentence: Sentence, voice: str) -> tuple[str, str]:
-        spoken = _prepare_spoken_text(sentence.text)
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken, w0=sentence.w0)
-        return spoken, key
+    def _cache_key(book_id: str, chapter_id: int, sentence: Sentence, voice: str) -> str:
+        return make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, sentence.text, w0=sentence.w0)
 
     def synthesize_sentence(
         self,
@@ -312,14 +285,10 @@ class TTSEngine:
         sentence: Sentence,
         voice: str = DEFAULT_VOICE,
         *,
-        _spoken_text: str | None = None,
         _cache_key: str | None = None,
     ) -> SynthesizedSentence:
-        """Synthesize a single sentence at 1.0x (speed is applied via browser playbackRate)."""
-        if _spoken_text is not None and _cache_key is not None:
-            spoken_text, key = _spoken_text, _cache_key
-        else:
-            spoken_text, key = self._spoken_and_key(book_id, chapter_id, sentence, voice)
+        """Synthesize a single sentence at 1.0x with native word-level timestamps."""
+        key = _cache_key if _cache_key is not None else self._cache_key(book_id, chapter_id, sentence, voice)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -331,13 +300,12 @@ class TTSEngine:
                 return cached
 
             sample_rate = int(getattr(model, "sample_rate", 24000))
-            if not any(ch.isalnum() for ch in spoken_text):
+            written_words: list[Any] = []
+            if not any(ch.isalnum() for ch in sentence.text):
                 samples = np.zeros(int(sample_rate * 0.2), dtype=np.float32)
             else:
-                v_state = self._get_voice_state(model, voice)
-                audio = model.generate_audio(v_state, spoken_text)
-                if hasattr(audio, "detach"):
-                    audio = audio.detach().cpu().numpy()
+                speaker = self._resolve_speaker(model, voice)
+                audio, written_words = model.infer_with_words(sentence.text, speaker=speaker, as_written=True)
                 samples = np.atleast_1d(np.asarray(audio, dtype=np.float32).squeeze())
                 if samples.ndim > 1:
                     samples = samples[0]
@@ -347,7 +315,7 @@ class TTSEngine:
             sf.write(buf, samples, sample_rate, format="WAV", subtype="PCM_16")
             wav_bytes = buf.getvalue()
 
-            timings = self._compute_word_timings(sentence, duration_sec)
+            timings = _map_written_words_to_timings(sentence, list(written_words or ()), duration_sec)
             result = SynthesizedSentence(
                 cache_key=key,
                 book_id=book_id,
@@ -368,7 +336,7 @@ class TTSEngine:
         voice: str = DEFAULT_VOICE,
     ) -> SynthesizedSentence:
         """Async wrapper around synthesize_sentence."""
-        spoken_text, key = self._spoken_and_key(book_id, chapter_id, sentence, voice)
+        key = self._cache_key(book_id, chapter_id, sentence, voice)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -381,7 +349,6 @@ class TTSEngine:
                 chapter_id,
                 sentence,
                 voice=voice,
-                _spoken_text=spoken_text,
                 _cache_key=key,
             ),
         )
@@ -394,7 +361,7 @@ class TTSEngine:
         voice: str = DEFAULT_VOICE,
     ) -> None:
         """Schedule background synthesis for the next sentence if not already cached."""
-        spoken_text, key = self._spoken_and_key(book_id, chapter_id, sentence, voice)
+        key = self._cache_key(book_id, chapter_id, sentence, voice)
         with self._cache_lock:
             if key in self._cache or key in self._in_flight:
                 return
@@ -411,7 +378,6 @@ class TTSEngine:
                     chapter_id,
                     sentence,
                     voice=voice,
-                    _spoken_text=spoken_text,
                     _cache_key=key,
                 )
             except Exception as exc:
@@ -427,6 +393,13 @@ class TTSEngine:
                 self._in_flight.discard(key)
 
     def shutdown(self) -> None:
-        """Stop the TTS worker thread cleanly on application shutdown."""
+        """Stop the TTS worker thread and release NeuTTS Mini resources cleanly on shutdown."""
         self._prefetch_epoch += 1
         self._executor.shutdown(wait=False, cancel_futures=True)
+        model = self._model
+        self._model = None
+        if model is not None and hasattr(model, "close"):
+            try:
+                model.close()
+            except Exception:
+                pass

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from hardcover import DEFAULT_HARDCOVER_TOKEN, HardcoverBook
 from models import CACHE_ROOT, Book, Chapter, atomic_write_json, read_json_dict
-from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence
+from tts import DEFAULT_VOICE, SynthesizedSentence
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
 _QUIET_LOGGERS = (
     "httpx",
     "httpcore",
-    "pocket_tts",
+    "neutts",
     "huggingface_hub",
     "urllib3",
     "ebooklib",
@@ -79,7 +79,6 @@ _SETTING_KEYS = (
     "smart_hybrid",
     "hardcover_token",
     "hardcover_auto_sync",
-    "hf_token",
     "sidebar_width",
     "sidebar_open",
     "pdf_preview_width_vw",
@@ -280,7 +279,6 @@ class ReaderState:
     hardcover_token: str = DEFAULT_HARDCOVER_TOKEN
     hardcover_auto_sync: bool = True
     hardcover_book: HardcoverBook | None = None
-    hf_token: str = DEFAULT_HF_TOKEN
     sidebar_width: int = 320
     sidebar_open: bool = True
     pdf_preview_width_vw: int = 32
@@ -442,7 +440,7 @@ def apply_saved_settings(state: ReaderState) -> None:
                 val = str(val or "").strip()
                 if not val:
                     continue
-            elif key in ("llm_url", "llm_model", "llm_api_key", "hardcover_token", "hf_token"):
+            elif key in ("llm_url", "llm_model", "llm_api_key", "hardcover_token"):
                 val = str(val or "").strip()
                 if key == "llm_url" and not val:
                     val = DEFAULT_LLM_URL
