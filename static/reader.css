@@ -234,6 +234,27 @@ html, body {
   background-color: var(--border-subtle);
 }
 
+.reader-canvas.is-pdf .reader-section > h1.reader-chapter-title {
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  color: var(--accent);
+  opacity: 0.96;
+  gap: 0.85rem;
+  margin: 0.25rem 0 1.35rem 0;
+}
+
+.reader-canvas.is-pdf .reader-section:not(:first-child) > h1.reader-chapter-title {
+  margin-top: 0.65rem;
+}
+
+.reader-canvas.is-pdf .reader-section > h1.reader-chapter-title::before,
+.reader-canvas.is-pdf .reader-section > h1.reader-chapter-title::after {
+  height: 2px;
+  border-radius: 999px;
+  background-color: color-mix(in srgb, var(--accent) 62%, transparent);
+}
+
 .reader-canvas .parse-source-badge {
   display: inline-flex;
   align-items: center;
@@ -299,10 +320,16 @@ html, body {
 }
 
 .reader-canvas.is-pdf .reader-section.has-cont-prev-prose > h1.reader-chapter-title {
-  margin: 0.15rem 0 0.25rem 0;
-  font-size: 0.6rem;
-  opacity: 0.38;
-  gap: 0.55rem;
+  margin: 0.45rem 0 0.55rem 0;
+  font-size: 0.68rem;
+  opacity: 0.86;
+  gap: 0.65rem;
+}
+
+.reader-canvas.is-pdf .reader-section.has-cont-prev-prose > h1.reader-chapter-title::before,
+.reader-canvas.is-pdf .reader-section.has-cont-prev-prose > h1.reader-chapter-title::after {
+  height: 1.5px;
+  background-color: color-mix(in srgb, var(--accent) 52%, transparent);
 }
 
 .reader-canvas.is-pdf p.is-continued-next {
@@ -358,8 +385,8 @@ html, body {
   background-color: var(--bg-surface);
   border-left: 1px solid var(--border-subtle);
   border-right: 1px solid var(--border-subtle);
-  font-size: 0.6rem;
-  opacity: 0.58;
+  font-size: 0.66rem;
+  opacity: 0.86;
   gap: 0.55rem;
 }
 
@@ -368,7 +395,7 @@ html, body {
 .reader-canvas.is-pdf .reader-section.has-cont-prev-quote > h1.reader-chapter-title::before,
 .reader-canvas.is-pdf .reader-section.has-cont-prev-quote > h1.reader-chapter-title::after {
   height: 0;
-  border-top: 1px dashed var(--border-subtle);
+  border-top: 1.5px dashed color-mix(in srgb, var(--accent) 58%, transparent);
   background: none;
 }
 
@@ -392,8 +419,8 @@ html, body {
   background-color: var(--bg-surface);
   border-left: 3.5px solid var(--accent);
   border-right: 1px solid var(--border-subtle);
-  font-size: 0.6rem;
-  opacity: 0.58;
+  font-size: 0.66rem;
+  opacity: 0.86;
   gap: 0.55rem;
 }
 
@@ -403,9 +430,30 @@ html, body {
   border-right: none;
 }
 
-.reader-canvas.is-pdf .reader-section.cont-quote-tip > h1.reader-chapter-title { border-left-color: #22c55e; }
-.reader-canvas.is-pdf .reader-section.cont-quote-warning > h1.reader-chapter-title { border-left-color: #ef4444; }
-.reader-canvas.is-pdf .reader-section.cont-quote-exercise > h1.reader-chapter-title { border-left-color: #38bdf8; }
+.reader-canvas.is-pdf .reader-section.cont-quote-tip > h1.reader-chapter-title {
+  border-left-color: #22c55e;
+  color: #22c55e;
+}
+.reader-canvas.is-pdf .reader-section.cont-quote-tip > h1.reader-chapter-title::before,
+.reader-canvas.is-pdf .reader-section.cont-quote-tip > h1.reader-chapter-title::after {
+  border-top-color: color-mix(in srgb, #22c55e 60%, transparent);
+}
+.reader-canvas.is-pdf .reader-section.cont-quote-warning > h1.reader-chapter-title {
+  border-left-color: #ef4444;
+  color: #ef4444;
+}
+.reader-canvas.is-pdf .reader-section.cont-quote-warning > h1.reader-chapter-title::before,
+.reader-canvas.is-pdf .reader-section.cont-quote-warning > h1.reader-chapter-title::after {
+  border-top-color: color-mix(in srgb, #ef4444 60%, transparent);
+}
+.reader-canvas.is-pdf .reader-section.cont-quote-exercise > h1.reader-chapter-title {
+  border-left-color: #38bdf8;
+  color: #38bdf8;
+}
+.reader-canvas.is-pdf .reader-section.cont-quote-exercise > h1.reader-chapter-title::before,
+.reader-canvas.is-pdf .reader-section.cont-quote-exercise > h1.reader-chapter-title::after {
+  border-top-color: color-mix(in srgb, #38bdf8 60%, transparent);
+}
 
 .reader-section {
   padding-top: 4px;
@@ -414,7 +462,7 @@ html, body {
   margin-inline: -8px;
   padding-bottom: 1.35rem;
   margin-bottom: 1.35rem;
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 2px solid color-mix(in srgb, var(--accent) 48%, transparent);
   content-visibility: auto;
   contain-intrinsic-size: auto 420px;
   scroll-margin-top: 64px;
