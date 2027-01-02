@@ -868,8 +868,9 @@ def _extract_figures_and_icons(
             ]
             detected_admonitions.sort(key=lambda item: item[0].y0)
 
-    # Exclude large fill-only shaded card backgrounds from clustering so diagrams inside callout boxes
-    # don't get merged with the entire box's prose and rejected by _is_callout_card_rect.
+    # Exclude large fill-only shaded card backgrounds (that enclose >= 2 text rows) from clustering
+    # so diagrams inside callout boxes don't merge with box prose, while wide single-label diagram bars
+    # (like "Azure Resource Manager") remain intact.
     cluster_drawings_src = [
         d
         for d in body_drawings
@@ -879,6 +880,13 @@ def _extract_figures_and_icons(
             and d.get("color") is None
             and dr.width >= pw * 0.42
             and dr.height >= 40.0
+            and sum(
+                1
+                for r in page_rows
+                if dr.x0 - 2.0 <= (r[0] + r[2]) * 0.5 <= dr.x1 + 2.0
+                and dr.y0 - 2.0 <= (r[1] + r[3]) * 0.5 <= dr.y1 + 2.0
+            )
+            >= 2
         )
     ]
     try:
@@ -3340,6 +3348,13 @@ def crop_vlm_figure_boxes(
                         and d.get("color") is None
                         and dr.width >= pw * 0.42
                         and dr.height >= 40.0
+                        and sum(
+                            1
+                            for r in page_rows
+                            if dr.x0 - 2.0 <= (r[0] + r[2]) * 0.5 <= dr.x1 + 2.0
+                            and dr.y0 - 2.0 <= (r[1] + r[3]) * 0.5 <= dr.y1 + 2.0
+                        )
+                        >= 2
                     )
                     if not is_card_bg and not (dr.width >= pw * 0.45 and dr.height <= 3.0):
                         vis_diagram_drawings.append(dr)

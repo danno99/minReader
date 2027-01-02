@@ -2932,6 +2932,31 @@ class TestAuditFixes(unittest.TestCase):
         self.assertIn("Combining deployment modes", titles)
         self.assertFalse(any("■" in t for t in titles))
 
+    def test_wide_single_label_diagram_box_stays_clustered(self) -> None:
+        """A wide fill-only diagram bar with 1 label (like 'Azure Resource Manager') stays part of its diagram cluster."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        # Top row boxes
+        for ci in range(5):
+            x0 = 60 + ci * 78
+            p.draw_rect(pymupdf.Rect(x0, 180, x0 + 68, 220), fill=(0.7, 0.7, 0.72), color=(0.3, 0.3, 0.3), width=0.6)
+        # Wide middle fill-only bar (> 0.42 * pw and >= 40pt tall) with only 1 label
+        p.draw_rect(pymupdf.Rect(60, 232, 444, 276), fill=(0.7, 0.7, 0.72), color=None)
+        p.insert_text((200, 258), "Azure Resource Manager", fontsize=9.0, fontname="helv")
+        # Bottom row boxes
+        for ci in range(3):
+            x0 = 60 + ci * 132
+            p.draw_rect(pymupdf.Rect(x0, 290, x0 + 118, 330), fill=(0.7, 0.7, 0.72), color=(0.3, 0.3, 0.3), width=0.6)
+        p.insert_text((60, 380), "The structure of the Azure resource manager and the available Azure native tools", fontsize=9.0, fontname="hebo")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "azure_arm_page2.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 2", "", "Original", use_text_layer=True)
+            self.assertEqual(len(plan.img_items), 1)
+            storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()
