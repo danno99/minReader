@@ -151,7 +151,6 @@ async def post_chat_completion_async(
             choice0 = choices[0]
             finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
             if finish_reason == "length":
-                retryable = True
                 raise RuntimeError("LLM response truncated (finish_reason=length)")
             msg = choice0.get("message")
             if not isinstance(msg, dict):
@@ -437,7 +436,7 @@ async def llm_classify_conventions_page_async(
         user_text,
         llm_config=llm_config,
         temperature=0.0,
-        max_tokens=256,
+        max_tokens=1024,
     )
     out: dict[int, str] = {}
     valid = {"note": "Note", "tip": "Tip", "warning": "Warning", "caution": "Warning", "ignore": "Ignore"}
@@ -640,7 +639,7 @@ async def llm_refine_toc_items_async(
                 {"role": "user", "content": user_text},
             ],
             "temperature": 0.0,
-            "max_tokens": min(2048, max(256, len(rows_spec) * 18)),
+            "max_tokens": min(2048, max(768, len(rows_spec) * 18)),
         },
         llm_config=llm_config,
         error_prefix="TOC text refinement failed",
@@ -677,7 +676,7 @@ async def llm_refine_index_entries_async(
                 {"role": "user", "content": "\n".join(lines)},
             ],
             "temperature": 0.0,
-            "max_tokens": min(2560, max(256, len(rows_spec) * 18)),
+            "max_tokens": min(2560, max(768, len(rows_spec) * 18)),
         },
         llm_config=llm_config,
         error_prefix="Index text refinement failed",

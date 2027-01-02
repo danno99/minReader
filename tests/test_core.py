@@ -3023,7 +3023,7 @@ class TestCore(unittest.TestCase):
         with patch.object(llm, "post_chat_completion_async", new_callable=AsyncMock, return_value="1|Note\n2|Warning") as mock_post2:
             roles = asyncio.run(llm.llm_classify_conventions_page_async(b"\xff\xd8\xff\xd9", ["Icon 1", "Icon 2"], llm_config=local_cfg))
             self.assertEqual(roles, {1: "Note", 2: "Warning"})
-            self.assertEqual(mock_post2.call_args.args[0]["max_tokens"], 256)
+            self.assertEqual(mock_post2.call_args.args[0]["max_tokens"], 1024)
 
         # Direct text + Vision model badges render inside h1.reader-chapter-title without mutating chapter.rendered_html
         ch_text = Chapter(chapter_id=0, title="Page 1", rendered_html='<h1 class="reader-chapter-title">Page 1</h1><p>Hello</p>', parse_source="text")
