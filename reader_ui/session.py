@@ -1139,7 +1139,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
         )
         ui.add_body_html(
             '<div class="reading-progress-bar"><div class="reading-progress-fill"></div></div>'
-            '<audio id="reader-audio" preload="auto" style="display:none;"></audio>'
             f'<script src="{_static_asset_url("reader.js")}"></script>'
         )
 

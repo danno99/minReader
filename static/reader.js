@@ -47,7 +47,83 @@
   const origLangMap = new WeakMap();
 
   let cachedCanvas = null;
-  let cachedAudio = null;
+  const wa = {
+    ctx: null,
+    source: null,
+    buffer: null,
+    url: '',
+    rate: 1.0,
+    playing: false,
+    startedAt: 0,
+    offset: 0,
+    fetchCtrl: null,
+  };
+
+  function getWaCtx() {
+    if (!wa.ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) wa.ctx = new AC();
+    }
+    return wa.ctx;
+  }
+
+  function waCurrentTime() {
+    if (!wa.playing || !wa.ctx) return wa.offset;
+    return wa.offset + Math.max(0, wa.ctx.currentTime - wa.startedAt) * wa.rate;
+  }
+
+  function stopWaSource() {
+    if (wa.source) {
+      const src = wa.source;
+      wa.source = null;
+      src.onended = null;
+      try { src.stop(); } catch (e) {}
+      try { src.disconnect(); } catch (e) {}
+    }
+  }
+
+  function cancelWaFetch() {
+    if (wa.fetchCtrl) {
+      try { wa.fetchCtrl.abort(); } catch (e) {}
+      wa.fetchCtrl = null;
+    }
+  }
+
+  function startWaAt(offsetSec, myAudioGen) {
+    const ctx = getWaCtx();
+    if (!ctx || !wa.buffer) return;
+    stopWaSource();
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    const clamped = Math.max(0, Math.min(Number(offsetSec) || 0, Math.max(0, wa.buffer.duration - 0.001)));
+    const src = ctx.createBufferSource();
+    src.buffer = wa.buffer;
+    src.playbackRate.value = wa.rate;
+    src.connect(ctx.destination);
+    wa.source = src;
+    wa.offset = clamped;
+    wa.startedAt = ctx.currentTime;
+    wa.playing = true;
+    src.onended = () => {
+      if (wa.source !== src) return;
+      wa.source = null;
+      if (!wa.playing || state.audioGen !== myAudioGen) return;
+      wa.playing = false;
+      wa.offset = wa.buffer ? wa.buffer.duration : 0;
+      stopSyncLoop();
+      emit('audio-ended', { gen: myAudioGen });
+    };
+    try {
+      src.start(0, clamped);
+    } catch (e) {
+      wa.source = null;
+      wa.playing = false;
+      if (state.audioGen === myAudioGen) emit('audio-error', { gen: myAudioGen });
+      return;
+    }
+    startSyncLoop();
+  }
   let cachedProgressBar = null;
 
   function getCanvas() {
@@ -57,25 +133,12 @@
     return cachedCanvas;
   }
 
-  function getAudio() {
-    if (!cachedAudio || !cachedAudio.isConnected) {
-      cachedAudio = document.getElementById('reader-audio');
-    }
-    return cachedAudio;
-  }
-
   function resetHydrationState(lastReported) {
     state.requestedChapters.clear();
     state.hydratedSet.clear();
     state.inflightHydrate.clear();
     state.chapterSeq.clear();
     state.lastReportedChapter = lastReported;
-  }
-
-  function playAudioElement(audio, myAudioGen) {
-    audio.play().catch(() => {
-      if (state.audioGen === myAudioGen) emit('audio-error', { gen: myAudioGen });
-    });
   }
 
   function applyPdfWidth(card, vw) {
@@ -95,16 +158,15 @@
     a.remove();
   }
 
-  function applyPlaybackRate(audio, playbackRate) {
-    const rate = Math.max(0.5, Math.min(3.0, Number(playbackRate) || 1.0));
-    audio.preservesPitch = true;
-    audio.playbackRate = rate;
-  }
-
-  function clearPendingMeta(audio) {
-    if (audio && state.pendingMetaHandler) {
-      audio.removeEventListener('loadedmetadata', state.pendingMetaHandler);
-      state.pendingMetaHandler = null;
+  function applyPlaybackRate(playbackRate) {
+    const nextRate = Math.max(0.5, Math.min(3.0, Number(playbackRate) || 1.0));
+    if (wa.playing && wa.ctx) {
+      wa.offset = waCurrentTime();
+      wa.startedAt = wa.ctx.currentTime;
+    }
+    wa.rate = nextRate;
+    if (wa.source) {
+      try { wa.source.playbackRate.value = nextRate; } catch (e) {}
     }
   }
 
@@ -717,13 +779,12 @@
   function startSyncLoop() {
     if (state.rafId !== null) return;
     function tick() {
-      const audio = getAudio();
-      if (!audio || audio.paused || audio.ended) {
+      if (!wa.playing || !wa.ctx) {
         state.rafId = null;
         return;
       }
       if (state.timings.length > 0) {
-        const hit = findTimingAtTime(audio.currentTime);
+        const hit = findTimingAtTime(waCurrentTime());
         if (hit !== null) {
           const chIdx = typeof hit.chapter_idx === 'number' ? hit.chapter_idx : state.playingChapterIdx;
           if (chIdx !== state.playingChapterIdx) {
@@ -746,8 +807,8 @@
 
   window.minReader = {
     loadAndPlay(url, timings, startSec, chapterIdx, wordId, autoPlay, playbackRate, gen) {
-      const audio = getAudio();
-      if (!audio) return;
+      const ctx = getWaCtx();
+      if (!ctx) return;
       state.timings = timings || [];
       state.playingChapterIdx = chapterIdx;
       if (typeof gen === 'number') state.audioGen = gen;
@@ -757,65 +818,71 @@
         if (state.audioGen === myAudioGen) setHighlight(chapterIdx, wordId, true);
       });
 
-      const startPlayback = () => {
-        if (state.audioGen !== myAudioGen) return;
-        try {
-          applyPlaybackRate(audio, playbackRate);
-          audio.currentTime = Math.max(0, startSec || 0);
-        } catch (e) {}
-        if (autoPlay) playAudioElement(audio, myAudioGen);
-      };
+      applyPlaybackRate(playbackRate);
+      cancelWaFetch();
+      stopWaSource();
+      wa.playing = false;
+      wa.offset = Math.max(0, startSec || 0);
+      stopSyncLoop();
 
-      clearPendingMeta(audio);
-      if (audio.dataset.srcUrl === url && audio.readyState >= 1) {
-        startPlayback();
-      } else {
-        audio.dataset.srcUrl = url;
-        audio.src = url;
-        audio.load();
-        const onMeta = () => {
-          audio.removeEventListener('loadedmetadata', onMeta);
-          if (state.pendingMetaHandler === onMeta) state.pendingMetaHandler = null;
-          startPlayback();
-        };
-        state.pendingMetaHandler = onMeta;
-        audio.addEventListener('loadedmetadata', onMeta);
+      if (wa.url === url && wa.buffer) {
+        if (autoPlay && state.audioGen === myAudioGen) startWaAt(wa.offset, myAudioGen);
+        return;
       }
+
+      const ctrl = new AbortController();
+      wa.fetchCtrl = ctrl;
+      fetch(url, { signal: ctrl.signal })
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.arrayBuffer();
+        })
+        .then((ab) => ctx.decodeAudioData(ab))
+        .then((buf) => {
+          if (wa.fetchCtrl === ctrl) wa.fetchCtrl = null;
+          if (state.audioGen !== myAudioGen) return;
+          wa.url = url;
+          wa.buffer = buf;
+          if (autoPlay) startWaAt(Math.max(0, startSec || 0), myAudioGen);
+        })
+        .catch((err) => {
+          if (wa.fetchCtrl === ctrl) wa.fetchCtrl = null;
+          if (err && err.name === 'AbortError') return;
+          if (state.audioGen === myAudioGen) emit('audio-error', { gen: myAudioGen });
+        });
     },
 
     setPlaybackRate(playbackRate) {
-      const audio = getAudio();
-      if (!audio) return;
-      try {
-        applyPlaybackRate(audio, playbackRate);
-      } catch (e) {}
+      applyPlaybackRate(playbackRate);
     },
 
     seekWithinCurrent(startSec, chapterIdx, wordId, autoPlay, gen) {
-      const audio = getAudio();
-      if (!audio) return;
       state.playingChapterIdx = chapterIdx;
       if (typeof gen === 'number') state.audioGen = gen;
       const myAudioGen = state.audioGen;
       ensureChapterReady(chapterIdx, 3, 5).then(() => {
         if (state.audioGen === myAudioGen) setHighlight(chapterIdx, wordId, true);
       });
-      try {
-        audio.currentTime = Math.max(0, startSec || 0);
-      } catch (e) {}
-      if (autoPlay && audio.paused) playAudioElement(audio, myAudioGen);
+      const target = Math.max(0, startSec || 0);
+      wa.offset = target;
+      if (wa.buffer && (autoPlay || wa.playing)) {
+        startWaAt(target, myAudioGen);
+      }
     },
 
     play(gen) {
       if (typeof gen === 'number') state.audioGen = gen;
-      const audio = getAudio();
-      if (audio && audio.src) playAudioElement(audio, state.audioGen);
+      if (wa.buffer) startWaAt(wa.offset, state.audioGen);
     },
 
     pause() {
-      const audio = getAudio();
-      clearPendingMeta(audio);
-      if (audio) audio.pause();
+      cancelWaFetch();
+      if (wa.playing) {
+        wa.offset = waCurrentTime();
+        wa.playing = false;
+      }
+      stopWaSource();
+      stopSyncLoop();
       clearTtsFollow();
       state.activeChapterIdx = null;
       state.activeWordId = null;
@@ -825,13 +892,12 @@
     stop() {
       stopSyncLoop();
       state.audioGen += 1;
-      const audio = getAudio();
-      clearPendingMeta(audio);
-      if (audio) {
-        audio.pause();
-        audio.removeAttribute('src');
-        audio.dataset.srcUrl = '';
-      }
+      cancelWaFetch();
+      stopWaSource();
+      wa.playing = false;
+      wa.offset = 0;
+      wa.buffer = null;
+      wa.url = '';
       state.timings = [];
       setHighlight(null, null, false);
     },
@@ -2264,7 +2330,6 @@
   }
 
   function initOnce() {
-    attachAudioEvents();
     attachContentObservers();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initOnce);
@@ -2272,21 +2337,6 @@
   window.addEventListener('load', () => {
     document.querySelectorAll('.reader-canvas, .lookup-body').forEach(renderMathIn);
   });
-  function attachAudioEvents() {
-    const audio = getAudio();
-    if (!audio || audio.dataset.eventsAttached) return;
-    audio.dataset.eventsAttached = '1';
-    audio.addEventListener('play', startSyncLoop);
-    audio.addEventListener('pause', stopSyncLoop);
-    audio.addEventListener('ended', function() {
-      stopSyncLoop();
-      emit('audio-ended', { gen: state.audioGen });
-    });
-    audio.addEventListener('error', function() {
-      stopSyncLoop();
-      if (audio.src) emit('audio-error', { gen: state.audioGen });
-    });
-  }
 
   // Keyboard shortcuts: Space, ArrowLeft/Right, Shift+ArrowLeft/Right, Alt+ArrowLeft/Right, [ / ], P, O, B, / or Ctrl+K, ?, Esc.
   document.addEventListener('keydown', function(e) {
