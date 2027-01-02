@@ -52,6 +52,7 @@ BUILTIN_VOICES = (
 _BUILTIN_VOICE_SET = frozenset(BUILTIN_VOICES)
 DEFAULT_VOICE = "arthur"
 _CUSTOM_AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg"})
+_MAX_REF_AUDIO_SEC = 18.0
 
 
 @dataclass(slots=True)
@@ -150,11 +151,20 @@ def _map_written_words_to_timings(
     return timings
 
 
-def _load_audio_16k_mono(audio_path: Path) -> np.ndarray:
-    """Decode audio with soundfile and linearly resample to 16 kHz mono float32 (bypasses PyAV)."""
+def _load_voice_audio_mono(audio_path: Path, max_sec: float = _MAX_REF_AUDIO_SEC) -> tuple[np.ndarray, int]:
+    """Decode a reference clip with soundfile as mono float32, trimmed to max_sec."""
     samples, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
     if samples.ndim > 1:
         samples = samples.mean(axis=1)
+    max_samples = int(sr * max_sec)
+    if max_samples > 0 and len(samples) > max_samples:
+        samples = samples[:max_samples]
+    return np.ascontiguousarray(samples, dtype=np.float32), int(sr)
+
+
+def _load_audio_16k_mono(audio_path: Path) -> np.ndarray:
+    """Decode audio with soundfile and linearly resample to 16 kHz mono float32 (bypasses PyAV)."""
+    samples, sr = _load_voice_audio_mono(audio_path)
     if sr != 16000 and len(samples) > 0:
         n_out = max(1, round(len(samples) * 16000 / sr))
         samples = np.interp(
@@ -286,11 +296,16 @@ class TTSEngine:
             return DEFAULT_VOICE
         if name not in self._registered_voices:
             audio_path, transcript = entry
-            if not transcript and audio_path.suffix.lower() != ".mtv":
-                transcript = _transcribe_voice_clip(audio_path)
-                self._custom_voices[name] = (audio_path, transcript)
-            logger.info("Registering NeuTTS Mini custom voice: %s (%s)", name, audio_path.name)
-            model.add_voice(name, str(audio_path), transcript)
+            if audio_path.suffix.lower() == ".mtv":
+                logger.info("Registering NeuTTS Mini saved voice: %s (%s)", name, audio_path.name)
+                model.add_voice(name, str(audio_path), transcript)
+            else:
+                if not transcript:
+                    transcript = _transcribe_voice_clip(audio_path)
+                    self._custom_voices[name] = (audio_path, transcript)
+                samples, sr = _load_voice_audio_mono(audio_path)
+                logger.info("Registering NeuTTS Mini custom voice: %s (%s, %.1fs)", name, audio_path.name, len(samples) / sr)
+                model.add_voice(name, (samples, sr), transcript)
             self._registered_voices.add(name)
         return name
 
