@@ -718,6 +718,19 @@ def _build_chapter_from_markdown(
         return _figure_html(img_items[chosen])
 
     md_with_figs = ANY_FIGURE_BOX_RE.sub("", _FIGURE_MARKER_RE.sub(_replace_figure, cleaned_md))
+    # Strip orphaned empty blockquote marker lines left when [[FIGURE_k]] splits a blockquote.
+    md_lines = md_with_figs.splitlines()
+    if any(ln.strip() == ">" for ln in md_lines):
+        cleaned_lines: list[str] = []
+        n_ln = len(md_lines)
+        for li, ln in enumerate(md_lines):
+            if ln.strip() == ">":
+                has_prev_q = li > 0 and md_lines[li - 1].lstrip().startswith(">") and md_lines[li - 1].strip() != ">"
+                has_next_q = li + 1 < n_ln and md_lines[li + 1].lstrip().startswith(">") and md_lines[li + 1].strip() != ">"
+                if not (has_prev_q and has_next_q):
+                    continue
+            cleaned_lines.append(ln)
+        md_with_figs = "\n".join(cleaned_lines)
     leftovers = "".join(_figure_html(mid) for i, mid in enumerate(img_items) if i not in used_img_indices)
 
     protected_md, math_slots = _protect_markdown_math(md_with_figs + leftovers)

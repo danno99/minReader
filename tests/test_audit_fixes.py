@@ -2878,6 +2878,17 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertEqual(len(items_vlm), 1)
                 storage.delete_cached_book(book.book_id)
 
+        # Standalone '>' left behind when [[FIGURE_1]] splits a blockquote must NOT render as literal '&gt;'
+        ch_bq_fig = parser._build_chapter_from_markdown(
+            0,
+            "Page 1",
+            "> First bullet\n>\n> [[FIGURE_1]]\n>\n> The GNU `size` command.",
+            ["fig-1"],
+        )
+        self.assertNotIn("<p>&gt;</p>", ch_bq_fig.rendered_html)
+        self.assertNotIn("<p>></p>", ch_bq_fig.rendered_html)
+        self.assertIn("<figure", ch_bq_fig.rendered_html)
+
 
 if __name__ == "__main__":
     unittest.main()
