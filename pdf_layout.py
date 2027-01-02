@@ -2268,6 +2268,60 @@ def _extract_page_regions(
             continue
         merged.append(row)
 
+    # Merge oversized single-letter drop caps (e.g. 36pt "W" beside "elcome to...") into the opening word.
+    if merged:
+        folded_merged = []
+        mi = 0
+        while mi < len(merged):
+            lx0, ly0, lx1, ly1, sp_l = merged[mi]
+            non_ws = [(si, s) for si, s in enumerate(sp_l) if s[0].strip()]
+            # Same-row drop cap: [("W", 34pt), ("elcome to...", 10pt), ...]
+            if len(non_ws) >= 2:
+                i0, s0 = non_ws[0]
+                i1, s1 = non_ws[1]
+                t0 = s0[0].strip()
+                t1 = s1[0].lstrip()
+                if (
+                    len(t0) == 1
+                    and t0.isalpha()
+                    and t0.isupper()
+                    and s0[1] >= body_size * 1.45
+                    and t1
+                    and t1[0].islower()
+                ):
+                    merged_s = (t0 + t1,) + s1[1:]
+                    new_sp = sp_l[:i0] + [merged_s] + sp_l[i1 + 1 :]
+                    folded_merged.append((lx0, ly0, lx1, ly1, new_sp))
+                    mi += 1
+                    continue
+            # Separate-row drop cap: "W" on row mi, "elcome to..." on row mi+1
+            l_txt = "".join(s[0] for s in sp_l).strip()
+            l_sz = max((s[1] for s in sp_l if s[0].strip()), default=0.0)
+            if (
+                len(l_txt) == 1
+                and l_txt.isalpha()
+                and l_txt.isupper()
+                and l_sz >= body_size * 1.45
+                and mi + 1 < len(merged)
+            ):
+                nx0, ny0, nx1, ny1, nsp = merged[mi + 1]
+                n_txt = "".join(s[0] for s in nsp).lstrip()
+                if (
+                    n_txt
+                    and n_txt[0].islower()
+                    and ny0 <= ly1 + 6.0
+                    and ny1 >= ly0 - 6.0
+                    and -4.0 <= (nx0 - lx1) <= body_size * 2.0
+                ):
+                    first_s = nsp[0]
+                    merged_first = (l_txt + first_s[0].lstrip(),) + first_s[1:]
+                    folded_merged.append((lx0, ny0, nx1, ny1, [merged_first] + nsp[1:]))
+                    mi += 2
+                    continue
+            folded_merged.append(merged[mi])
+            mi += 1
+        merged = folded_merged
+
     def _is_code_line(
         sp_list: list[tuple[str, float, bool, bool, bool, float, float]],
         *,

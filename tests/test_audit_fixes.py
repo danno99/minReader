@@ -3061,6 +3061,26 @@ class TestAuditFixes(unittest.TestCase):
                 self.assertIn("Figure 4.1", md)
             storage.delete_cached_book(book.book_id)
 
+    def test_drop_cap_merges_into_opening_paragraph(self) -> None:
+        """An oversized single-letter drop cap beside a lowercase opening line merges into 'Welcome...' instead of '# W'."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        p.insert_text((360, 80), "Part 1", fontsize=22.0, fontname="heit")
+        p.insert_text((320, 118), "Core PyTorch", fontsize=22.0, fontname="heit")
+        p.insert_text((72, 210), "W", fontsize=34.0, fontname="tiro")
+        p.insert_text((106, 206), "elcome to the first part of this book. This is where we start.", fontsize=10.0, fontname="tiro")
+        p.insert_text((72, 220), "steps with PyTorch, gaining the fundamental skills needed.", fontsize=10.0, fontname="tiro")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "pytorch_part1.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Part 1", "", "Original", use_text_layer=True)
+            md = pdf_layout.assemble_regions_markdown(plan.regions)
+            self.assertNotIn("# W\n", md)
+            self.assertIn("Welcome to the first part of this book.", md)
+            storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()
