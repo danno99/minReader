@@ -2115,18 +2115,7 @@ def _extract_page_regions(
     merged: list[tuple[float, float, float, float, list[tuple[str, float, bool, bool, bool, float, float]]]] = []
     callout_box_rects = [
         cr
-        for cr, _lbl in direct_shaded_callouts
-        if cr.height >= 36.0
-        and sum(
-            1
-            for r in merged_all
-            if cr.x0 - 2.0 <= (r[0] + r[2]) * 0.5 <= cr.x1 + 2.0
-            and cr.y0 - 2.0 <= (r[1] + r[3]) * 0.5 <= cr.y1 + 2.0
-        )
-        >= 2
-    ] + [
-        cr
-        for cr in merged_callouts
+        for cr in ([c for c, _lbl in direct_shaded_callouts] + merged_callouts)
         if cr.height >= 36.0
         and sum(
             1

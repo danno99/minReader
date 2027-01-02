@@ -377,14 +377,11 @@ def detect_pdf_margin_rules(
     pw: float,
     ph: float,
     body_size: float,
-    *,
-    h_rules: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[float | None, float | None]:
     """Detect wide horizontal header/footer rules in outer margins (e.g. O'Reilly '68 | Chapter 5: Runners')."""
     top_rule_y: float | None = None
     bot_rule_y: float | None = None
-    rules = iter_horizontal_rule_rects(drawings, pw, ph, max_height=3.0) if h_rules is None else h_rules
-    for rx0, ry0, rx1, ry1 in rules:
+    for rx0, ry0, rx1, ry1 in iter_horizontal_rule_rects(drawings, pw, ph, max_height=3.0):
         if (rx1 - rx0) < pw * 0.45:
             continue
         ry = (ry0 + ry1) * 0.5
@@ -975,10 +972,13 @@ def _make_icon_entry(
     )
 
 
-def _scan_conventions_icons(doc: pymupdf.Document) -> tuple[list[IconEntry], list[int]]:
+def _scan_conventions_icons(
+    doc: pymupdf.Document,
+) -> tuple[list[IconEntry], list[int], dict[int, tuple[list[PageSpan], list]]]:
     """Scan front-matter Conventions pages and assign each explanation row strictly to its nearest icon."""
     learned: list[IconEntry] = []
     conv_pages: list[int] = []
+    cached_rows: dict[int, tuple[list[PageSpan], list]] = {}
     scan_limit = min(45, len(doc))
     conv_anchor: int | None = None
     last_hit: int | None = None
@@ -1001,9 +1001,11 @@ def _scan_conventions_icons(doc: pymupdf.Document) -> tuple[list[IconEntry], lis
         if not in_window or not any(kw in lo_txt for kw in ("note", "warning", "caution", "tip")):
             continue
         conv_pages.append(p_idx)
-        p_rows = group_spans_into_rows(collect_page_spans(p))
+        p_spans = collect_page_spans(p)
+        p_rows = group_spans_into_rows(p_spans)
         if not p_rows:
             continue
+        cached_rows[p_idx] = (p_spans, p_rows)
         cands = extract_small_icon_candidates(p, max_x1_frac=0.48)
         if not cands:
             continue
@@ -1053,7 +1055,7 @@ def _scan_conventions_icons(doc: pymupdf.Document) -> tuple[list[IconEntry], lis
                 )
             )
             last_hit = p_idx
-    return learned, conv_pages
+    return learned, conv_pages, cached_rows
 
 
 def build_book_profile(
@@ -1066,7 +1068,7 @@ def build_book_profile(
 ) -> BookProfile:
     """Analyze a PDF once (~100-180ms) to learn margins, typography, recurring icons, and code languages."""
     n_pages = len(doc)
-    learned_icons, conv_pages = _scan_conventions_icons(doc)
+    learned_icons, conv_pages, conv_cached_rows = _scan_conventions_icons(doc)
 
     # Sample up to 16 evenly spaced body pages for typography/margins, plus up to 64 pages for recurring margin icons.
     if n_pages <= 18:
@@ -1152,8 +1154,12 @@ def build_book_profile(
             probe_cands = extract_small_icon_candidates(p, drawings=drawings, max_x1_frac=0.52)
             if not probe_cands:
                 continue
-            p_spans = collect_page_spans(p)
-            p_rows = group_spans_into_rows(p_spans)
+            cached = conv_cached_rows.get(p_idx)
+            if cached is not None:
+                p_spans, p_rows = cached
+            else:
+                p_spans = collect_page_spans(p)
+                p_rows = group_spans_into_rows(p_spans)
             if p_rows:
                 _scan_page_recurring_icons(p, p_idx, p_rows, p_spans, drawings, cands=probe_cands)
             continue
