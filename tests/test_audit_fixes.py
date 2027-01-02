@@ -3004,8 +3004,7 @@ class TestAuditFixes(unittest.TestCase):
             self.assertNotIn("Key Vault", md)
             self.assertNotIn("SQL Server", md)
             self.assertNotIn("SQL database", md)
-            self.assertIn("Figure 3.1", md)
-            self.assertIn("architecture", md)
+            self.assertIn("**Figure 3.1  A simple application** **architecture**", md)
             storage.delete_cached_book(book.book_id)
 
 

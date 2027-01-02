@@ -2528,10 +2528,15 @@ def _extract_page_regions(
     )
     median_gap = line_gaps[len(line_gaps) // 2] if line_gaps else (body_size * 0.25)
 
-    slot_ys = [(f.ink_rect.y0, f.ink_rect.y1) for f in figures] + [(t.y0, t.y1) for t in table_rects]
+    slot_rects = [f.ink_rect for f in figures] + list(table_rects)
 
-    def _has_intervening_slot(y_top: float, y_bot: float) -> bool:
-        return any(sy1 > y_top + 2.0 and sy0 < y_bot - 2.0 for sy0, sy1 in slot_ys)
+    def _has_intervening_slot(y_top: float, y_bot: float, x0: float | None = None, x1: float | None = None) -> bool:
+        return any(
+            sr.y1 > y_top + 2.0
+            and sr.y0 < y_bot - 2.0
+            and (x0 is None or x1 is None or (sr.x1 > x0 + 2.0 and sr.x0 < x1 - 2.0))
+            for sr in slot_rects
+        )
 
     # Collect tiny vector bullet dots (e.g. Chrome/HTML-to-PDF lists where bullets are drawn as 3-9pt circles/squares).
     vec_bullet_rects = [
@@ -2725,7 +2730,7 @@ def _extract_page_regions(
             continue
         plain = "".join(s[0] for s in sp_list).strip()
         all_bold = all(s[3] or not s[0].strip() for s in sp_list)
-        intervening = prev_y1 is not None and _has_intervening_slot(prev_y1, y0)
+        intervening = prev_y1 is not None and _has_intervening_slot(prev_y1, y0, min(prev_x0, x0), max(prev_x1, x1))
         v_gap = (y0 - prev_y1) if prev_y1 is not None else 0.0
         if intervening:
             active_admon_x0 = None
@@ -2763,9 +2768,20 @@ def _extract_page_regions(
             ai not in used_admon_indices and is_right_of_icon(ar, x0, y0, y0)
             for ai, (ar, _albl) in enumerate(admonitions)
         )
+        prev_is_caption = (
+            prev_y1 is not None
+            and not intervening
+            and v_gap <= max(prev_h * 0.85, body_size * 0.95)
+            and bool(regions)
+            and regions[-1].kind == "prose"
+            and bool(CAPTION_PREFIX_RE.match(prev_plain))
+            and not bool(FIG_PROSE_REF_RE.match(prev_plain))
+            and abs(x0 - prev_x0) <= max(18.0, body_size * 1.8)
+            and max(s[1] for s in sp_list) <= body_size * 1.05
+        )
         heading_kind: str | None = None
         heading_prefix = ""
-        if not beside_unused_admon and not CAPTION_PREFIX_RE.match(plain):
+        if not beside_unused_admon and not CAPTION_PREFIX_RE.match(plain) and not prev_is_caption:
             if len(plain) <= 120 and _size_ratio(body_size * 1.45) >= 0.75:
                 heading_kind, heading_prefix = "h1", "# "
             elif len(plain) <= 120 and _size_ratio(body_size * 1.22) >= 0.75:
