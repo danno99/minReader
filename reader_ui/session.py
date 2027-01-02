@@ -59,8 +59,6 @@ class ReaderSession(ParseQueueMixin, LibraryMixin, AnnotationsMixin, PanelsMixin
     def __init__(self) -> None:
         self.state = ReaderState()
         apply_saved_settings(self.state)
-        if self.state.hf_token.strip():
-            tts_engine.set_hf_token(self.state.hf_token)
 
         self.client = ui.context.client
         self.dark_mode = ui.dark_mode(value=self.state.theme not in LIGHT_THEMES)

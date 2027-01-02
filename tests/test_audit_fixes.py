@@ -29,11 +29,11 @@ from reader_ui.parse_queue import ParseQueueMixin
 
 
 class TestAuditFixes(unittest.TestCase):
-    def test_lazy_import_tts_skips_neutts(self) -> None:
-        """#1: Importing tts must not eagerly import neutts or torch."""
+    def test_lazy_import_tts_skips_pokka(self) -> None:
+        """#1: Importing tts must not eagerly import pokka or torch."""
         code = (
             "import sys, tts; "
-            "assert 'neutts' not in sys.modules, 'neutts was imported eagerly'; "
+            "assert 'pokka' not in sys.modules, 'pokka was imported eagerly'; "
             "assert 'torch' not in sys.modules, 'torch was imported eagerly'; "
             "assert tts.TTSEngine().get_voices()"
         )
@@ -2674,66 +2674,58 @@ class TestAuditFixes(unittest.TestCase):
         out4 = routes.render_chapter_html(ch)
         self.assertIn("Updated", out4)
 
-    def test_neutts_native_word_timings_mapping(self) -> None:
-        """_map_written_words_to_timings aligns NeuTTS WrittenWord spans directly onto sentence tokens."""
-        from types import SimpleNamespace
-
+    def test_pokka_native_word_timings_mapping(self) -> None:
+        """_map_word_timings aligns Pokka word timing dicts directly onto sentence tokens."""
         import tts as reader_tts
         from models import Sentence
 
         sent = Sentence(sentence_id=0, text="Costs $5 today.", w0=10, word_count=3)
         words = [
-            SimpleNamespace(text="Costs", start=0.0, end=0.35, char_start=0, char_end=5, spoken=True),
-            SimpleNamespace(text="$5", start=0.35, end=0.95, char_start=6, char_end=8, spoken=True),
-            SimpleNamespace(text="today.", start=0.95, end=1.40, char_start=9, char_end=15, spoken=True),
+            {"word": "Costs", "start_s": 0.0, "end_s": 0.35, "char_start": 0, "char_end": 5},
+            {"word": "$5", "start_s": 0.35, "end_s": 0.95, "char_start": 6, "char_end": 8},
+            {"word": "today.", "start_s": 0.95, "end_s": 1.40, "char_start": 9, "char_end": 15},
         ]
-        timings = reader_tts._map_written_words_to_timings(sent, words, 1.40)
+        timings = reader_tts._map_word_timings(sent, words, 1.40)
         self.assertEqual([t.word_id for t in timings], [10, 11, 12])
         self.assertAlmostEqual(timings[0].start_sec, 0.0)
         self.assertAlmostEqual(timings[1].start_sec, 0.35)
         self.assertAlmostEqual(timings[1].end_sec, 0.95)
         self.assertAlmostEqual(timings[2].end_sec, 1.40)
 
-    def test_neutts_custom_voice_lists_audio_and_auto_transcribes(self) -> None:
-        """TTSEngine lists .wav clips without .txt and auto-transcribes missing transcripts on first use."""
+    def test_pokka_voice_states_bounded_lru_and_cloning(self) -> None:
+        """TTSEngine encodes custom audio without transcripts and evicts LRU voice states."""
         import tempfile
-        from unittest.mock import patch
 
         import tts as reader_tts
 
         with tempfile.TemporaryDirectory() as tmp:
             vdir = Path(tmp)
-            (vdir / "orphan.wav").write_bytes(b"RIFF")
             (vdir / "narrator.wav").write_bytes(b"RIFF")
-            (vdir / "narrator.txt").write_text("Sample transcript.", encoding="utf-8")
-            (vdir / "saved.mtv").write_bytes(b"MTV")
-            engine = reader_tts.TTSEngine(voices_dir=vdir)
+            (vdir / "preset.safetensors").write_bytes(b"ST")
+            engine = reader_tts.TTSEngine(voices_dir=vdir, max_voice_states=2)
             voices = engine.get_voices()
             self.assertIn("narrator", voices)
-            self.assertIn("saved", voices)
-            self.assertIn("orphan", voices)
-
-            added: list[tuple[str, str, str]] = []
+            self.assertIn("preset", voices)
 
             class _FakeModel:
-                def add_voice(self, name: str, audio: str, transcript: str, save_as: str | None = None) -> None:
-                    added.append((name, audio, transcript))
+                def encode_voice(self, path: Path, max_seconds: float = 10.0, trim_silence: bool = True):
+                    return f"encoded:{path.name}:{max_seconds}:{trim_silence}"
 
-            with patch.object(
-                reader_tts,
-                "_prepare_and_transcribe_voice_clip",
-                return_value=(reader_tts.np.zeros(24000, dtype=reader_tts.np.float32), 24000, "Hello from orphan."),
-            ) as mock_tr:
-                resolved = engine._resolve_speaker(_FakeModel(), "orphan")
-            self.assertEqual(resolved, "orphan")
-            mock_tr.assert_called_once()
-            self.assertEqual(added[0][0], "orphan")
-            self.assertEqual(added[0][2], "Hello from orphan.")
+                def load_voice(self, path: Path):
+                    return f"loaded:{path.name}"
+
+            model = _FakeModel()
+            self.assertEqual(engine._get_voice(model, "narrator"), "encoded:narrator.wav:20.0:True")
+            self.assertEqual(engine._get_voice(model, "preset"), "loaded:preset.safetensors")
+            engine._get_voice(model, "narrator")  # touch narrator so preset is oldest
+            engine._get_voice(model, "en-us-f")
+            self.assertEqual(len(engine._voice_states), 2)
+            self.assertIn("narrator", engine._voice_states)
+            self.assertIn("en-us-f", engine._voice_states)
+            self.assertNotIn("preset", engine._voice_states)
 
     def test_cross_page_sentence_stitching(self) -> None:
         """Incomplete page-end sentences stitch with lowercase next-page continuations into one utterance."""
-        from types import SimpleNamespace
-
         import tts as reader_tts
         from models import Sentence
 
@@ -2752,24 +2744,19 @@ class TestAuditFixes(unittest.TestCase):
         calls: list[str] = []
 
         class _FakeModel:
-            sample_rate = 24000
-
-            def infer_with_words(self, text: str, speaker: str = "arthur", as_written: bool = True):
+            def generate(self, text: str, lang: str = "en", voice=None, timestamps: bool = False):
                 calls.append(text)
-                n = len(text.split())
                 words = []
                 pos = 0
                 for idx, tok in enumerate(text.split()):
                     st = text.index(tok, pos)
                     en = st + len(tok)
                     pos = en
-                    words.append(
-                        SimpleNamespace(text=tok, start=idx * 0.2, end=(idx + 1) * 0.2, char_start=st, char_end=en, spoken=True)
-                    )
-                return reader_tts.np.zeros(int(24000 * n * 0.2), dtype=reader_tts.np.float32), words
+                    words.append({"word": tok, "start_s": idx * 0.2, "end_s": (idx + 1) * 0.2, "char_start": st, "char_end": en})
+                return reader_tts.np.zeros(int(24000 * len(words) * 0.2), dtype=reader_tts.np.float32), {"words": words}
 
         engine._model = _FakeModel()
-        synth, split_idx = engine.synthesize_stitched("bk", 116, s1, 117, s2, voice="arthur")
+        synth, split_idx = engine.synthesize_stitched("bk", 116, s1, 117, s2, voice="en-us-f")
         self.assertEqual(calls, ["executes tools and returns results to the model."])
         self.assertEqual(split_idx, 4)
         self.assertEqual([t.word_id for t in synth.timings], [40, 41, 42, 43, 0, 1, 2, 3])

@@ -3152,8 +3152,8 @@ class TestCore(unittest.TestCase):
         asyncio.run(_test_preempt_race())
 
         # 5. TTS make_cache_key must include w0 so re-parsed shifted word offsets never collide
-        k1 = reader_tts.make_cache_key("book1", 0, 2, "arthur", "Hello world.", w0=10)
-        k2 = reader_tts.make_cache_key("book1", 0, 2, "arthur", "Hello world.", w0=18)
+        k1 = reader_tts.make_cache_key("book1", 0, 2, "en-us-f", "Hello world.", w0=10)
+        k2 = reader_tts.make_cache_key("book1", 0, 2, "en-us-f", "Hello world.", w0=18)
         self.assertNotEqual(k1, k2)
 
         # 6 & 7. Re-parse Force Vision on TOC page & restoring missing source.pdf on re-upload

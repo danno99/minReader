@@ -1,63 +1,47 @@
-"""Neuphonic NeuTTS Mini engine wrapper, native word-level timestamps, and in-memory LRU audio cache."""
+"""Pokka TTS (bgub/pokka) engine wrapper, native word-level timestamps, and in-memory LRU audio cache."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import io
 import logging
 import os
 import threading
-import warnings
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import httpx
 import numpy as np
 import soundfile as sf
 
 from models import CACHE_ROOT, Sentence, WordTiming
 
 if TYPE_CHECKING:
-    from neutts import NeuTTSMini
+    from pokka import PokkaTTS
 
 logger = logging.getLogger(__name__)
 
 CUSTOM_VOICES_DIR = Path(
     os.environ.get("MINREADER_VOICES_DIR", str(CACHE_ROOT / "voices"))
 )
-DEFAULT_HF_TOKEN = os.environ.get("HF_TOKEN", "")
+POKKAMODEL_REPO = os.environ.get("MINREADER_TTS_REPO", "bgub/pokka")
+POKKAMODEL_VARIANT = os.environ.get("MINREADER_TTS_VARIANT", "pokka")
+POKKAMODEL_LANG = os.environ.get("MINREADER_TTS_LANG", "en")
 BUILTIN_VOICES = (
-    "arthur",
-    "nora",
-    "jonas",
-    "lena",
-    "javier",
-    "valeria",
-    "camille",
-    "louis",
-    "elise",
-    "giulia",
-    "luca",
-    "haruka",
-    "ren",
-    "minji",
-    "junho",
-    "rafael",
-    "sofia",
-    "wei",
-    "lin",
-    "jun",
+    "en-us-f",
+    "en-us-m",
+    "en-gb-f",
+    "en-gb-m",
+    "en-au-f",
+    "en-au-m",
 )
 _BUILTIN_VOICE_SET = frozenset(BUILTIN_VOICES)
-DEFAULT_VOICE = "arthur"
-DEFAULT_SEED = 42
-_CUSTOM_AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg"})
-_MAX_REF_AUDIO_SEC = 19.8
+DEFAULT_VOICE = "en-us-f"
+_CUSTOM_VOICE_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".safetensors"})
+_MAX_REF_AUDIO_SEC = 20.0
 
 
 @dataclass(slots=True)
@@ -87,31 +71,6 @@ def make_cache_key(
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
-async def verify_hf_token_async(token: str) -> tuple[str, bool | None]:
-    """Verify a Hugging Face token and check access to gated neuphonic/neutts-mini-1 weights."""
-    tok = (token or "").strip()
-    if not tok:
-        raise RuntimeError("Hugging Face token is not set.")
-    headers = {"Authorization": f"Bearer {tok}"}
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get("https://huggingface.co/api/whoami-v2", headers=headers)
-        if resp.status_code == 401:
-            raise RuntimeError("Invalid Hugging Face token.")
-        resp.raise_for_status()
-        username = str((resp.json() or {}).get("name") or "user")
-
-        gate = await client.head(
-            "https://huggingface.co/neuphonic/neutts-mini-1/resolve/main/config.json",
-            headers=headers,
-            follow_redirects=False,
-        )
-        if gate.status_code in (200, 302, 307):
-            return username, True
-        if gate.status_code == 403:
-            return username, False
-        return username, None
-
-
 def can_stitch_cross_page(tail_text: str, next_text: str) -> bool:
     """True when a page's last sentence continues mid-sentence onto the next page's first sentence."""
     tail = (tail_text or "").rstrip()
@@ -136,17 +95,17 @@ def _token_char_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _map_written_words_to_timings(
+def _map_word_timings(
     sentence: Sentence,
-    written_words: list[Any],
+    words: list[dict[str, Any]],
     duration_sec: float,
 ) -> list[WordTiming]:
-    """Map NeuTTS Mini WrittenWord timestamps directly onto displayed sentence.text.split() tokens."""
+    """Map Pokka word timing dicts ({word, start_s, end_s, char_start, char_end}) onto sentence.text.split() tokens."""
     token_spans = _token_char_spans(sentence.text)
     if not token_spans:
         return []
 
-    if not written_words:
+    if not words:
         step = duration_sec / len(token_spans)
         return [
             WordTiming(
@@ -159,23 +118,22 @@ def _map_written_words_to_timings(
 
     timings: list[WordTiming] = []
     w_idx = 0
-    n_w = len(written_words)
+    n_w = len(words)
     cursor = 0.0
     last_idx = len(token_spans) - 1
     for idx, (t_start, t_end) in enumerate(token_spans):
-        while w_idx < n_w and written_words[w_idx].char_end <= t_start:
+        while w_idx < n_w and int(words[w_idx].get("char_end", 0)) <= t_start:
             w_idx += 1
         w_start: float | None = None
         w_end: float | None = None
         scan = w_idx
-        while scan < n_w and written_words[scan].char_start < t_end:
-            ww = written_words[scan]
-            if getattr(ww, "spoken", True):
-                s_val = max(cursor, float(ww.start))
-                e_val = max(s_val, min(duration_sec, float(ww.end)))
-                if w_start is None:
-                    w_start = s_val
-                w_end = e_val
+        while scan < n_w and int(words[scan].get("char_start", 0)) < t_end:
+            item = words[scan]
+            s_val = max(cursor, float(item.get("start_s", cursor)))
+            e_val = max(s_val, min(duration_sec, float(item.get("end_s", s_val))))
+            if w_start is None:
+                w_start = s_val
+            w_end = e_val
             scan += 1
         if w_start is None or w_end is None:
             w_start = cursor
@@ -188,181 +146,71 @@ def _map_written_words_to_timings(
     return timings
 
 
-def _normalize_and_fade(samples: np.ndarray, sr: int, fade_ms: float = 15.0) -> np.ndarray:
-    """Remove DC offset, peak-normalize gently to 0.90, and apply short edge fades."""
-    if len(samples) == 0:
-        return samples
-    out = np.asarray(samples, dtype=np.float32) - float(np.mean(samples))
-    peak = float(np.max(np.abs(out)))
-    if peak > 1e-4:
-        out = out * (0.90 / peak)
-    fade_n = min(len(out) // 2, int(sr * fade_ms / 1000.0))
-    if fade_n > 1:
-        ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
-        out = out.copy()
-        out[:fade_n] *= ramp
-        out[-fade_n:] *= ramp[::-1]
-    return np.ascontiguousarray(out, dtype=np.float32)
-
-
-def _resample_16k(samples: np.ndarray, sr: int) -> np.ndarray:
-    """Linearly resample mono float32 audio to 16 kHz for faster-whisper."""
-    if sr == 16000 or len(samples) == 0:
-        return np.ascontiguousarray(samples, dtype=np.float32)
-    n_out = max(1, round(len(samples) * 16000 / sr))
-    return np.ascontiguousarray(
-        np.interp(
-            np.linspace(0.0, len(samples) - 1, n_out, dtype=np.float64),
-            np.arange(len(samples), dtype=np.float64),
-            samples,
-        ).astype(np.float32),
-        dtype=np.float32,
-    )
-
-
-def _load_voice_audio_mono(audio_path: Path, max_sec: float = _MAX_REF_AUDIO_SEC) -> tuple[np.ndarray, int]:
-    """Decode a reference clip as normalized mono float32, trim edge silence, and cap at max_sec."""
-    samples, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
-    if samples.ndim > 1:
-        samples = samples.mean(axis=1)
-    if len(samples) > 0:
-        samples = np.asarray(samples, dtype=np.float32) - float(np.mean(samples))
-        peak = float(np.max(np.abs(samples)))
-        if peak > 1e-4:
-            active = np.flatnonzero(np.abs(samples) > peak * 0.02)
-            if len(active) > 0:
-                pad = int(sr * 0.08)
-                samples = samples[max(0, int(active[0]) - pad) : min(len(samples), int(active[-1]) + 1 + pad)]
-    max_samples = int(sr * max_sec)
-    if max_samples > 0 and len(samples) > max_samples:
-        samples = samples[:max_samples]
-    return _normalize_and_fade(samples, int(sr)), int(sr)
-
-
-def _prepare_and_transcribe_voice_clip(
-    audio_path: Path,
-    max_sec: float = _MAX_REF_AUDIO_SEC,
-) -> tuple[np.ndarray, int, str]:
-    """Normalize, transcribe with word timestamps, trim cleanly at word boundaries (<= max_sec), and save .txt."""
-    from faster_whisper import WhisperModel
-
-    logger.info("Transcribing and trimming custom voice clip with faster-whisper: %s", audio_path.name)
-    raw_samples, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
-    if raw_samples.ndim > 1:
-        raw_samples = raw_samples.mean(axis=1)
-    # Scan up to 30s so we can start at the first clean word and stop cleanly at a word boundary <= max_sec.
-    scan_limit = int(sr * 30.0)
-    if scan_limit > 0 and len(raw_samples) > scan_limit:
-        raw_samples = raw_samples[:scan_limit]
-    raw_samples = _normalize_and_fade(raw_samples, int(sr), fade_ms=0.0)
-    audio_16k = _resample_16k(raw_samples, int(sr))
-
-    whisper = WhisperModel("base", device="cpu", compute_type="int8")
-    try:
-        segments, _info = whisper.transcribe(audio_16k, beam_size=1, word_timestamps=True)
-        seg_list = list(segments)
-    finally:
-        del whisper
-
-    words: list[tuple[float, float, str]] = []
-    for seg in seg_list:
-        for w in getattr(seg, "words", None) or ():
-            wt = (w.word or "").strip()
-            if wt:
-                words.append((float(w.start), float(w.end), wt))
-
-    if words:
-        first_start = words[0][0]
-        picked: list[tuple[float, float, str]] = []
-        for ws, we, wt in words:
-            if picked and (we - first_start) > max_sec:
-                break
-            picked.append((ws, we, wt))
-        last_end = picked[-1][1]
-        pad_s = 0.05
-        i0 = max(0, int((first_start - pad_s) * sr))
-        i1 = min(len(raw_samples), int((last_end + pad_s) * sr))
-        trimmed = _normalize_and_fade(raw_samples[i0:i1], int(sr))
-        transcript = " ".join(wt for _ws, _we, wt in picked).strip()
-    else:
-        transcript = " ".join(seg.text.strip() for seg in seg_list if seg.text.strip()).strip()
-        trimmed, sr = _load_voice_audio_mono(audio_path, max_sec=max_sec)
-
-    if not transcript:
-        raise RuntimeError(f"Could not transcribe speech from voice clip: {audio_path.name}")
-    txt_path = audio_path.with_suffix(".txt")
-    txt_path.write_text(transcript + "\n", encoding="utf-8")
-    logger.info("Prepared %s (%.1fs, %d chars) -> %s", audio_path.name, len(trimmed) / sr, len(transcript), txt_path.name)
-    return trimmed, int(sr), transcript
-
-
 class TTSEngine:
-    """Thread-safe NeuTTS Mini engine with native word timestamps, voice cloning, prefetching, and LRU cache."""
+    """Thread-safe Pokka TTS (bgub/pokka) engine with native word timestamps, zero-shot voice cloning, and LRU cache."""
 
     def __init__(
         self,
         voices_dir: Path = CUSTOM_VOICES_DIR,
         max_cache_items: int = 128,
+        max_voice_states: int = 8,
     ) -> None:
         self.voices_dir = voices_dir
         self.max_cache_items = max_cache_items
-        self._model: NeuTTSMini | None = None
+        self.max_voice_states = max_voice_states
+        self._model: PokkaTTS | None = None
         self._load_lock = threading.Lock()
         self._synth_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._cache: OrderedDict[str, SynthesizedSentence] = OrderedDict()
         self._in_flight: set[str] = set()
         self._prefetch_epoch = 0
-        self._registered_voices: set[str] = set()
-        self._custom_voices: dict[str, tuple[Path, str]] = {}
-        self._hf_token: str = DEFAULT_HF_TOKEN.strip()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="neutts-mini")
+        self._voice_states: OrderedDict[str, Any] = OrderedDict()
+        self._custom_voice_paths: dict[str, Path] = {}
+        self._model_voices: list[str] = []
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pokka-tts")
 
     @property
     def is_loaded(self) -> bool:
         return self._model is not None
 
-    def set_hf_token(self, token: str) -> None:
-        """Apply a Hugging Face token for gated neuphonic/neutts-mini-1 downloads."""
-        tok = (token or "").strip()
-        if tok == self._hf_token:
-            return
-        self._hf_token = tok
-        if tok:
-            os.environ["HF_TOKEN"] = tok
-        else:
-            os.environ.pop("HF_TOKEN", None)
-
-    def load(self) -> NeuTTSMini:
+    def load(self) -> PokkaTTS:
         if self._model is not None:
             return self._model
         with self._load_lock:
             if self._model is None:
-                from neutts import NeuTTSMini
+                from pokka import PokkaTTS
 
-                logger.info("Loading Neuphonic NeuTTS Mini model (seed=%d)…", DEFAULT_SEED)
-                buf = io.StringIO()
-                with contextlib.redirect_stdout(buf):
-                    self._model = NeuTTSMini(seed=DEFAULT_SEED)
-                for line in buf.getvalue().splitlines():
-                    if line.strip():
-                        logger.info("%s", line.strip())
                 logger.info(
-                    "NeuTTS Mini loaded (sample_rate=%s)",
-                    getattr(self._model, "sample_rate", 24000),
+                    "Loading Pokka TTS model (%s, variant=%s, backend=auto)…",
+                    POKKAMODEL_REPO,
+                    POKKAMODEL_VARIANT,
+                )
+                self._model = PokkaTTS.from_pretrained(
+                    POKKAMODEL_REPO,
+                    variant=POKKAMODEL_VARIANT,
+                    backend="auto",
+                )
+                try:
+                    self._model_voices = list(self._model.list_voices() or ())
+                except Exception:
+                    self._model_voices = list(BUILTIN_VOICES)
+                logger.info(
+                    "Pokka TTS loaded (%d studio voices)",
+                    len(self._model_voices),
                 )
         return self._model
 
     def warmup(self, voice: str = DEFAULT_VOICE) -> None:
-        """Pre-load the NeuTTS Mini model and register the active voice so playback starts immediately."""
+        """Pre-load Pokka TTS and the active voice latent so the first playback starts immediately."""
         model = self.load()
         with self._synth_lock:
-            self._resolve_speaker(model, voice)
+            self._get_voice(model, voice)
 
     def warmup_in_background(self, voice: str = DEFAULT_VOICE) -> None:
         """Schedule non-blocking background warm-up of the TTS model and active voice."""
         v = voice or DEFAULT_VOICE
-        if self._model is not None and (v in _BUILTIN_VOICE_SET or v in self._registered_voices):
+        if self._model is not None and v in self._voice_states:
             return
         if getattr(self, "_warming_voice", None) == v:
             return
@@ -380,75 +228,52 @@ class TTSEngine:
         self._executor.submit(_run)
 
     def _scan_custom_voices(self) -> list[str]:
-        """Scan CUSTOM_VOICES_DIR for cloneable audio clips (.wav/.mp3/.flac/.ogg) and .mtv voice files (prefer .mtv)."""
-        found: dict[str, tuple[Path, str]] = {}
+        found: dict[str, Path] = {}
         if self.voices_dir.exists():
             for p in sorted(self.voices_dir.iterdir()):
-                if not p.is_file():
-                    continue
-                ext = p.suffix.lower()
-                if ext == ".mtv":
-                    txt_path = p.with_suffix(".txt")
-                    transcript = txt_path.read_text(encoding="utf-8").strip() if txt_path.is_file() else ""
-                    found[p.stem] = (p, transcript)
-                elif ext in _CUSTOM_AUDIO_EXTS and p.stem not in found:
-                    txt_path = p.with_suffix(".txt")
-                    transcript = txt_path.read_text(encoding="utf-8").strip() if txt_path.is_file() else ""
-                    found[p.stem] = (p, transcript)
-        self._custom_voices = found
+                if p.is_file() and p.suffix.lower() in _CUSTOM_VOICE_EXTS:
+                    found[p.stem] = p
+        self._custom_voice_paths = found
         return list(found.keys())
 
     def get_voices(self) -> list[str]:
-        """Return available built-in + custom voice names immediately without blocking on model load."""
+        """Return available built-in studio voices + custom voice files without blocking on model load."""
         custom = self._scan_custom_voices()
-        merged = list(BUILTIN_VOICES)
+        base = self._model_voices if self._model_voices else list(BUILTIN_VOICES)
+        merged = list(base)
         for name in custom:
             if name not in merged:
                 merged.append(name)
         return merged
 
-    def _resolve_speaker(self, model: NeuTTSMini, voice: str) -> str:
+    def _get_voice(self, model: PokkaTTS, voice: str) -> Any:
         name = voice or DEFAULT_VOICE
-        if name in _BUILTIN_VOICE_SET:
-            return name
-        if name not in self._custom_voices:
-            self._scan_custom_voices()
-        entry = self._custom_voices.get(name)
-        if entry is None:
-            return DEFAULT_VOICE
-        if name not in self._registered_voices:
-            audio_path, transcript = entry
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always", UserWarning)
-                if audio_path.suffix.lower() == ".mtv":
-                    logger.info("Registering NeuTTS Mini saved voice: %s (%s)", name, audio_path.name)
-                    model.add_voice(name, str(audio_path), transcript)
+        if name not in self._voice_states:
+            if name not in self._model_voices and name not in _BUILTIN_VOICE_SET and name not in self._custom_voice_paths:
+                self._scan_custom_voices()
+            if name in self._custom_voice_paths:
+                vpath = self._custom_voice_paths[name]
+                logger.info("Encoding Pokka TTS custom voice: %s (%s)", name, vpath.name)
+                if vpath.suffix.lower() == ".safetensors":
+                    self._voice_states[name] = model.load_voice(vpath)
                 else:
-                    mtv_path = audio_path.with_suffix(".mtv")
-                    if not transcript:
-                        samples, sr, transcript = _prepare_and_transcribe_voice_clip(audio_path)
-                        self._custom_voices[name] = (mtv_path, transcript)
-                        logger.info(
-                            "Registering NeuTTS Mini custom voice: %s (%s, %.1fs -> %s)",
-                            name,
-                            audio_path.name,
-                            len(samples) / sr,
-                            mtv_path.name,
-                        )
-                        model.add_voice(name, (samples, sr), transcript, save_as=str(mtv_path))
-                    else:
-                        samples, sr = _load_voice_audio_mono(audio_path)
-                        logger.info(
-                            "Registering NeuTTS Mini custom voice: %s (%s, %.1fs)",
-                            name,
-                            audio_path.name,
-                            len(samples) / sr,
-                        )
-                        model.add_voice(name, (samples, sr), transcript)
-            for w in caught:
-                logger.warning("NeuTTS Mini voice '%s': %s", name, w.message)
-            self._registered_voices.add(name)
-        return name
+                    self._voice_states[name] = model.encode_voice(
+                        vpath,
+                        max_seconds=_MAX_REF_AUDIO_SEC,
+                        trim_silence=True,
+                    )
+            elif self._model_voices and name in self._model_voices:
+                self._voice_states[name] = name
+            elif name in _BUILTIN_VOICE_SET:
+                self._voice_states[name] = name
+            elif self._model_voices:
+                self._voice_states[name] = self._model_voices[0]
+            else:
+                self._voice_states[name] = None
+        self._voice_states.move_to_end(name)
+        while len(self._voice_states) > self.max_voice_states:
+            self._voice_states.popitem(last=False)
+        return self._voice_states[name]
 
     def get_cached(self, cache_key: str) -> SynthesizedSentence | None:
         with self._cache_lock:
@@ -489,34 +314,37 @@ class TTSEngine:
             if cached is not None:
                 return cached
 
-            sample_rate = int(getattr(model, "sample_rate", 24000))
-            written_words: list[Any] = []
+            sample_rate = 24000
+            words: list[dict[str, Any]] = []
             if not any(ch.isalnum() for ch in sentence.text):
                 samples = np.zeros(int(sample_rate * 0.2), dtype=np.float32)
             else:
-                speaker = self._resolve_speaker(model, voice)
-                audio, written_words = model.infer_with_words(sentence.text, speaker=speaker, as_written=True)
+                voice_arg = self._get_voice(model, voice)
+                audio, info = model.generate(
+                    sentence.text,
+                    lang=POKKAMODEL_LANG,
+                    voice=voice_arg,
+                    timestamps=True,
+                )
                 samples = np.atleast_1d(np.asarray(audio, dtype=np.float32).squeeze())
                 if samples.ndim > 1:
                     samples = samples[0]
+                words = list((info or {}).get("words") or ())
                 # Trim trailing dead silence on incomplete mid-sentence fragments (e.g. page breaks).
                 tail_ch = sentence.text.rstrip()[-1:] if sentence.text.rstrip() else ""
-                if written_words and tail_ch not in ".!?…:;\"”’)":
-                    last_end = max(
-                        (float(w.end) for w in written_words if getattr(w, "spoken", True)),
-                        default=0.0,
-                    )
+                if words and tail_ch not in ".!?…:;\"”’)":
+                    last_end = max((float(w.get("end_s", 0.0)) for w in words), default=0.0)
                     if last_end > 0.0:
                         cut = min(len(samples), int((last_end + 0.02) * sample_rate))
-                        if cut > 0 and cut < len(samples):
+                        if 0 < cut < len(samples):
                             samples = samples[:cut]
 
-            duration_sec = float(len(samples)) / float(sample_rate) if sample_rate > 0 else 0.0
+            duration_sec = float(len(samples)) / float(sample_rate)
             buf = io.BytesIO()
             sf.write(buf, samples, sample_rate, format="WAV", subtype="PCM_16")
             wav_bytes = buf.getvalue()
 
-            timings = _map_written_words_to_timings(sentence, list(written_words or ()), duration_sec)
+            timings = _map_word_timings(sentence, words, duration_sec)
             result = SynthesizedSentence(
                 cache_key=key,
                 book_id=book_id,
@@ -591,7 +419,6 @@ class TTSEngine:
             voice=voice,
             _cache_key=key,
         )
-        # Re-map the second half's word_ids to next_sentence's word IDs on the next page.
         remapped: list[WordTiming] = []
         for idx, wt in enumerate(raw_res.timings):
             if idx < first_count:
@@ -710,13 +537,8 @@ class TTSEngine:
                 self._in_flight.discard(key)
 
     def shutdown(self) -> None:
-        """Stop the TTS worker thread and release NeuTTS Mini resources cleanly on shutdown."""
+        """Stop the TTS worker thread cleanly on application shutdown."""
         self._prefetch_epoch += 1
         self._executor.shutdown(wait=False, cancel_futures=True)
-        model = self._model
         self._model = None
-        if model is not None and hasattr(model, "close"):
-            try:
-                model.close()
-            except Exception:
-                pass
+        self._voice_states.clear()
