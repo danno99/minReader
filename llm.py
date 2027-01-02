@@ -275,8 +275,11 @@ async def llm_parse_page_async(
             "Do NOT place [[FIGURE_k]] at a different diagram's position. If the page ALSO contains an additional "
             "visual diagram, chart, or illustration NOT covered by those Image position hints, output a standalone line "
             "[[FIGURE_BOX: ymin, xmin, ymax, xmax]] (integers 0–1000 tightly enclosing that graphic and its labels, "
-            "excluding its caption) at its spot. Do NOT use FIGURE_BOX for text paragraphs, headings, terminal/command "
-            "listings, code blocks, tables, equations, or shaded text callout boxes, and do not transcribe text inside screenshots."
+            "excluding its caption) at its spot. Do NOT use FIGURE_BOX for plain text paragraphs, headings, terminal/command "
+            "listings, code blocks, tables, equations, or the text parts of shaded callout boxes. "
+            "However, if a visual diagram, memory layout, flowchart, or arrow-annotated graphic appears "
+            "inside a shaded callout box, DO emit [[FIGURE_BOX: ymin, xmin, ymax, xmax]] tightly enclosing "
+            "just that graphic (not the surrounding box prose), and do not transcribe text inside screenshots."
         )
     else:
         user_text = (
@@ -285,8 +288,10 @@ async def llm_parse_page_async(
             "(integers 0–1000: top, left, bottom, right edges of the graphic in this image, tightly enclosing "
             "the graphic and its diagram labels, excluding its caption) at the exact spot where it appears, "
             "followed by its caption; do not transcribe diagram labels into prose or ASCII art. "
-            "Do NOT use FIGURE_BOX for text paragraphs, headings, terminal/command listings, code blocks, "
-            "tables, equations, or shaded text callout boxes."
+            "Do NOT use FIGURE_BOX for plain text paragraphs, headings, terminal/command listings, code blocks, "
+            "tables, equations, or the text parts of shaded callout boxes. However, if a visual diagram, "
+            "memory layout, flowchart, or arrow-annotated graphic appears inside a shaded callout box, "
+            "DO emit [[FIGURE_BOX: ymin, xmin, ymax, xmax]] tightly enclosing just that graphic (not the surrounding box prose)."
         )
     if admonition_labels:
         desc = "; ".join(admonition_labels)

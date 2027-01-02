@@ -868,14 +868,27 @@ def _extract_figures_and_icons(
             ]
             detected_admonitions.sort(key=lambda item: item[0].y0)
 
+    # Exclude large fill-only shaded card backgrounds from clustering so diagrams inside callout boxes
+    # don't get merged with the entire box's prose and rejected by _is_callout_card_rect.
+    cluster_drawings_src = [
+        d
+        for d in body_drawings
+        if not (
+            (dr := d.get("rect")) is not None
+            and d.get("fill") is not None
+            and d.get("color") is None
+            and dr.width >= pw * 0.42
+            and dr.height >= 40.0
+        )
+    ]
     try:
         clusters = (
             [
                 pymupdf.Rect(rc)
-                for rc in page.cluster_drawings(drawings=body_drawings, x_tolerance=28, y_tolerance=18)
+                for rc in page.cluster_drawings(drawings=cluster_drawings_src, x_tolerance=28, y_tolerance=18)
                 if not (rc.width > pw * 0.90 and rc.height > ph * 0.85)
             ]
-            if body_drawings
+            if cluster_drawings_src
             else []
         )
     except Exception:
@@ -3254,6 +3267,7 @@ def crop_vlm_figure_boxes(
         spans = collect_page_spans(page)
         page_rows, boundary_ys, prose_rows, _fc, fig_caption_ys, row_is_caption_line = classify_page_rows(spans, pw, ph)
         vis_drawings: list[pymupdf.Rect] = []
+        vis_diagram_drawings: list[pymupdf.Rect] = []
         try:
             for d in page.get_drawings():
                 dr = d.get("rect")
@@ -3265,6 +3279,15 @@ def crop_vlm_figure_boxes(
                     and (dr.width >= 4.0 or dr.height >= 4.0)
                 ):
                     vis_drawings.append(dr)
+                    # Count non-card-background vector primitives (arrows, boxes, curves) inside diagrams.
+                    is_card_bg = (
+                        d.get("fill") is not None
+                        and d.get("color") is None
+                        and dr.width >= pw * 0.42
+                        and dr.height >= 40.0
+                    )
+                    if not is_card_bg and not (dr.width >= pw * 0.45 and dr.height <= 3.0):
+                        vis_diagram_drawings.append(dr)
         except Exception:
             pass
         page_raster_rects = [rr for rr, _xr, _iw, _ih in iter_page_image_rects(page, min_px=32)]
@@ -3384,13 +3407,22 @@ def crop_vlm_figure_boxes(
                 replacements.append((m.start(), m.end(), ""))
                 continue
             if not crop_has_raster:
+                vec_in_crop = sum(
+                    1
+                    for dr in vis_diagram_drawings
+                    if dr.x0 >= crop_rect.x0 - 4.0
+                    and dr.x1 <= crop_rect.x1 + 4.0
+                    and dr.y0 >= crop_rect.y0 - 4.0
+                    and dr.y1 <= crop_rect.y1 + 4.0
+                )
+                is_rich_vector_diagram = vec_in_crop >= 4
                 prose_in_crop = sum(
                     1
                     for px0, py0, px1, py1 in prose_rows
                     if crop_rect.x0 - 4.0 <= (px0 + px1) * 0.5 <= crop_rect.x1 + 4.0
                     and crop_rect.y0 - 4.0 <= (py0 + py1) * 0.5 <= crop_rect.y1 + 4.0
                 )
-                if prose_in_crop >= 2 or _rect_is_duplicate_text(crop_rect, has_raster=False):
+                if not is_rich_vector_diagram and (prose_in_crop >= 2 or _rect_is_duplicate_text(crop_rect, has_raster=False)):
                     replacements.append((m.start(), m.end(), ""))
                     continue
             try:

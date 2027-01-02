@@ -2835,6 +2835,49 @@ class TestAuditFixes(unittest.TestCase):
                 storage.delete_cached_book(bid_a)
                 storage.delete_cached_book(bid_b)
 
+    def test_vector_diagram_inside_shaded_callout_is_extracted(self) -> None:
+        """A vector diagram with boxes/arrows sitting inside a shaded callout box is extracted (both Tier 2 and Tier 3)."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        # Shaded callout card background (fill-only, covering bullets + diagram + bottom prose)
+        p.draw_rect(pymupdf.Rect(50, 60, 454, 460), fill=(0.82, 0.87, 0.90), color=None)
+        p.insert_text((64, 88), "The global data section is divided into initialized and uninitialized data.", fontsize=9.5, fontname="helv")
+        p.insert_text((64, 104), "A separate section is provided for argc and argv parameters passed to main.", fontsize=9.5, fontname="helv")
+        # Stacked memory-layout vector diagram inside the shaded box
+        for bi in range(5):
+            y0 = 150 + bi * 26
+            p.draw_rect(pymupdf.Rect(100, y0, 175, y0 + 26), color=(0.15, 0.15, 0.15), width=0.9)
+        p.draw_line((260, 175), (178, 165), color=(0.15, 0.15, 0.15), width=1.0)
+        p.draw_line((260, 210), (178, 200), color=(0.15, 0.15, 0.15), width=1.0)
+        p.insert_text((112, 167), "argc, argv", fontsize=8.0, fontname="helv")
+        p.insert_text((120, 193), "stack", fontsize=8.0, fontname="helv")
+        p.insert_text((120, 245), "heap", fontsize=8.0, fontname="helv")
+        p.insert_text((268, 175), "int main(int argc, char *argv[])", fontsize=8.0, fontname="cour")
+        p.insert_text((268, 210), "values = malloc(sizeof(int)*5);", fontsize=8.0, fontname="cour")
+        p.insert_text((64, 340), "The GNU size command can be used to determine the size of each section.", fontsize=9.5, fontname="helv")
+        p.insert_text((64, 358), "Assuming the executable name is memory, the following output is shown.", fontsize=9.5, fontname="helv")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                book = parser.open_pdf_lazy(pdf_bytes, "osc_mem_diagram.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "vision-page")
+                # Tier 2 extracts the vector diagram cleanly without being swallowed by the callout card background
+                self.assertGreaterEqual(len(plan.img_items), 1)
+
+                # Tier 3 crop_vlm_figure_boxes keeps a rich vector diagram box even when text is inside
+                md_vlm, items_vlm = pdf_layout.crop_vlm_figure_boxes(
+                    book,
+                    0,
+                    "Some intro\n\n[[FIGURE_BOX: 210, 150, 460, 880]]\n\nThe GNU size command...",
+                    pymupdf.Rect(0, 0, 504, 666),
+                )
+                self.assertIn("[[FIGURE_1]]", md_vlm)
+                self.assertEqual(len(items_vlm), 1)
+                storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()
