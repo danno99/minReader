@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -318,13 +320,53 @@ def load_settings() -> dict:
     return read_json_dict(SETTINGS_PATH) or {}
 
 
+_settings_cond = threading.Condition()
+_pending_settings_payload: dict | None = None
+_settings_writer_thread: threading.Thread | None = None
+
+
+def _settings_writer_loop() -> None:
+    global _pending_settings_payload
+    while True:
+        with _settings_cond:
+            while _pending_settings_payload is None:
+                _settings_cond.wait()
+            payload = _pending_settings_payload
+            _pending_settings_payload = None
+        try:
+            atomic_write_json(SETTINGS_PATH, payload, indent=2)
+        except Exception as exc:
+            logger.warning("Could not save settings to %s: %s", SETTINGS_PATH, exc)
+
+
+def flush_settings_save() -> None:
+    """Synchronously flush any queued settings.json write (used on shutdown/atexit)."""
+    global _pending_settings_payload
+    with _settings_cond:
+        payload = _pending_settings_payload
+        _pending_settings_payload = None
+    if payload is not None:
+        try:
+            atomic_write_json(SETTINGS_PATH, payload, indent=2)
+        except Exception as exc:
+            logger.warning("Could not save settings to %s: %s", SETTINGS_PATH, exc)
+
+
 def save_settings(state: ReaderState) -> None:
-    """Atomically persist UI preferences (never stores reading position)."""
-    try:
-        payload = {k: getattr(state, k) for k in _SETTING_KEYS}
-        atomic_write_json(SETTINGS_PATH, payload, indent=2)
-    except Exception as exc:
-        logger.warning("Could not save settings to %s: %s", SETTINGS_PATH, exc)
+    """Snapshot UI preferences and persist settings.json off the event loop (never stores reading position)."""
+    global _pending_settings_payload, _settings_writer_thread
+    payload = {k: getattr(state, k) for k in _SETTING_KEYS}
+    with _settings_cond:
+        _pending_settings_payload = payload
+        if _settings_writer_thread is None or not _settings_writer_thread.is_alive():
+            _settings_writer_thread = threading.Thread(
+                target=_settings_writer_loop, name="minreader-settings-writer", daemon=True
+            )
+            _settings_writer_thread.start()
+        _settings_cond.notify()
+
+
+atexit.register(flush_settings_save)
 
 
 def apply_saved_settings(state: ReaderState) -> None:

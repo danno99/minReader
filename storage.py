@@ -28,7 +28,9 @@ from models import (
 from structured_pages import evict_page_resolver
 
 _page_locks: weakref.WeakValueDictionary[tuple[str, int], asyncio.Lock] = weakref.WeakValueDictionary()
+_book_write_locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
 cache_write_lock = threading.Lock()
+_state_lock = threading.Lock()
 pdf_doc_lock = threading.Lock()
 _pdf_doc_cache: OrderedDict[str, pymupdf.Document] = OrderedDict()
 _PDF_DOC_CACHE_MAX = 4
@@ -66,6 +68,16 @@ def _lang_slug(target_language: str) -> str:
 def _compact_threshold(total_chapters: int) -> int:
     """Scale compaction threshold with book size so large books don't rewrite full snapshots every 48 pages."""
     return max(_DELTA_COMPACT_THRESHOLD, min(256, total_chapters // 4))
+
+
+def get_book_write_lock(book_id: str) -> threading.Lock:
+    """Return a per-book threading Lock so concurrent writes to different books do not serialize."""
+    with _gen_lock:
+        lock = _book_write_locks.get(book_id)
+        if lock is None:
+            lock = threading.Lock()
+            _book_write_locks[book_id] = lock
+        return lock
 
 
 def get_book_generation(book_id: str) -> int:
@@ -250,12 +262,13 @@ def load_cached_book(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -
     if not is_safe_book_id(sha256_hex):
         return None
     media_dir = book_media_dir(sha256_hex)
-    with cache_write_lock:
+    with get_book_write_lock(sha256_hex):
         data = _load_merged_book_dict_unlocked(sha256_hex, target_language=target_language)
         if data is not None and isinstance(data.get("chapters"), list):
             lang_key = (sha256_hex, _lang_slug(target_language))
             pset = {i for i, c in enumerate(data["chapters"]) if isinstance(c, dict) and c.get("is_parsed", True)}
-            _state_cache_put(_parsed_page_sets, lang_key, pset)
+            with _state_lock:
+                _state_cache_put(_parsed_page_sets, lang_key, pset)
     if data is None:
         return None
     try:
@@ -467,13 +480,14 @@ def save_cached_chapter(
     lang_key = (book.book_id, _lang_slug(target_language))
     should_compact = False
 
-    with cache_write_lock:
+    with get_book_write_lock(book.book_id):
         current_gen = _book_generations.get(book.book_id, 0)
         if expected_generation is not None and current_gen != expected_generation:
             return None
         if not base_path.exists():
             atomic_write_json(base_path, book.unparsed_skeleton().to_dict(media_dir=media_dir))
-            _state_cache_put(_delta_counts, lang_key, 0)
+            with _state_lock:
+                _state_cache_put(_delta_counts, lang_key, 0)
         page_media = {
             mid: item.to_dict(media_dir=media_dir)
             for mid, item in book.get_page_media(page_idx)
@@ -481,21 +495,22 @@ def save_cached_chapter(
         existed = dest.exists()
         atomic_write_json(dest, {"chapter": ch.to_dict(), "media": page_media})
         # Update parsed-page tracking and delta counts ONLY after the disk write succeeds.
-        pset = _ensure_parsed_page_set_unlocked(book, target_language=target_language)
-        if ch.is_parsed:
-            pset.add(page_idx)
-        else:
-            pset.discard(page_idx)
-        if lang_key not in _delta_counts:
-            try:
-                _state_cache_put(_delta_counts, lang_key, sum(1 for p in pages_dir.iterdir() if p.suffix == ".json"))
-            except OSError:
-                _state_cache_put(_delta_counts, lang_key, 1)
-        elif not existed:
-            _state_cache_put(_delta_counts, lang_key, _delta_counts[lang_key] + 1)
-        else:
-            _delta_counts.move_to_end(lang_key)
-        should_compact = _delta_counts[lang_key] >= _compact_threshold(len(book.chapters))
+        with _state_lock:
+            pset = _ensure_parsed_page_set_unlocked(book, target_language=target_language)
+            if ch.is_parsed:
+                pset.add(page_idx)
+            else:
+                pset.discard(page_idx)
+            if lang_key not in _delta_counts:
+                try:
+                    _state_cache_put(_delta_counts, lang_key, sum(1 for p in pages_dir.iterdir() if p.suffix == ".json"))
+                except OSError:
+                    _state_cache_put(_delta_counts, lang_key, 1)
+            elif not existed:
+                _state_cache_put(_delta_counts, lang_key, _delta_counts[lang_key] + 1)
+            else:
+                _delta_counts.move_to_end(lang_key)
+            should_compact = _delta_counts[lang_key] >= _compact_threshold(len(book.chapters))
         gen_for_bg = current_gen
 
     if should_compact:
@@ -631,7 +646,7 @@ def save_reading_position(sha256_hex: str, chapter_idx: int, sentence_idx: int =
     if not is_safe_book_id(sha256_hex):
         return
     meta_path = book_cache_dir(sha256_hex) / "meta.json"
-    with cache_write_lock:
+    with get_book_write_lock(sha256_hex):
         meta = read_json_dict(meta_path)
         if meta is None:
             return

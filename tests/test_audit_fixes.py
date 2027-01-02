@@ -2385,8 +2385,9 @@ class TestAuditFixes(unittest.TestCase):
             self.assertEqual(mock_save.call_count, 1)
         self.assertEqual(sync_ran, [True])
         self.assertFalse(getattr(panel, "_syncing_assist", False))
-        # Only one _apply_typography() burst (3 JS calls), not cascaded by set_value callbacks.
-        self.assertEqual(len(panel.js_calls), 3)
+        # Only one batched _apply_typography() call, not cascaded by set_value callbacks.
+        self.assertEqual(len(panel.js_calls), 1)
+        self.assertIn("applyTypographyBundle(", panel.js_calls[0])
 
     def test_toggle_parse_pause_does_not_rerun_completed_bootstrap(self) -> None:
         """Resuming PDF parsing after bootstrap completed must not spawn _bootstrap_structured_pages_bg again."""

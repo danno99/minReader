@@ -13,7 +13,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from nicegui import app
 
-from config import DEFAULT_LANGUAGE, PDF_PREVIEW_DPI, chapter_divider_label, safe_filename_slug
+from config import DEFAULT_LANGUAGE, PDF_PREVIEW_DPI, chapter_divider_label, flush_settings_save, safe_filename_slug
 from exporter import export_book_epub, export_book_markdown
 from hardcover import close_hc_client_async
 from llm import close_http_client_async
@@ -159,6 +159,7 @@ async def _on_app_shutdown() -> None:
     """Flush pending cache writes and close shared HTTP/PDF/TTS resources cleanly."""
     logger.info("Shutting down minReader — flushing pending caches")
     await asyncio.to_thread(flush_pending_saves)
+    await asyncio.to_thread(flush_settings_save)
     await asyncio.to_thread(close_cached_pdf_doc)
     await close_http_client_async()
     await close_hc_client_async()

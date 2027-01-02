@@ -653,6 +653,24 @@ class AnnotationsMixin:
             self.book_annotations["highlights"],
             key=lambda h: (int(h.get("chapter_idx", 0)), int(h.get("start_wid") or 0)),
         )
+        sig = (
+            self.editing_note_key,
+            tuple((int(b.get("chapter_idx", 0)), str(b.get("note") or "")) for b in bms),
+            tuple(
+                (
+                    str(h.get("id") or ""),
+                    int(h.get("chapter_idx", 0)),
+                    int(h.get("start_wid") or 0),
+                    str(h.get("color") or ""),
+                    str(h.get("text") or ""),
+                    str(h.get("note") or ""),
+                )
+                for h in hls
+            ),
+        )
+        if not force and sig == getattr(self, "_notes_panel_sig", None):
+            return
+        self._notes_panel_sig = sig
         self.notes_list_container.clear()
         with self.notes_list_container:
             if not bms and not hls:

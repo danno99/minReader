@@ -541,16 +541,13 @@ class PanelsMixin:
         self._set_toggle_cls(self.canvas_html, s.para_style == "indented", "para-indented")
         self._set_toggle_cls(self.canvas_html, bool(s.two_column), "two-column")
         self.js(
-            f"window.minReader.applyTypography("
+            f"window.minReader.applyTypographyBundle("
             f"{json.dumps(font_css(s.font_name))}, "
             f"{s.font_size}, "
             f"{json.dumps(s.max_width)}, "
             f"{s.line_height:.2f}, "
-            f"{json.dumps(s.text_align)});"
-        )
-        self.js(f"window.minReader.setTtsFollowStyle({json.dumps(s.tts_follow_style)});")
-        self.js(
-            f"window.minReader.applyReadingAssist("
+            f"{json.dumps(s.text_align)}, "
+            f"{json.dumps(s.tts_follow_style)}, "
             f"{{bionic:{'true' if s.bionic_reading else 'false'},"
             f"letterSpacing:{s.letter_spacing:.3f},"
             f"wordSpacing:{s.word_spacing:.3f},"

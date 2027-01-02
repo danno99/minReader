@@ -168,6 +168,25 @@ class LibraryMixin:
     def refresh_library_grid(self) -> None:
         books = self.library_books_cache
         self.library_toolbar.set_visibility(bool(books))
+        sig = (
+            self.lib_query,
+            self.lib_filter,
+            self.lib_sort,
+            tuple(
+                (
+                    str(m.get("book_id") or ""),
+                    m.get("updated_at"),
+                    m.get("parsed_chapters"),
+                    m.get("last_chapter_idx"),
+                    m.get("hc_status_id"),
+                    m.get("local_cover"),
+                )
+                for m in books
+            ),
+        )
+        if sig == getattr(self, "_library_grid_sig", None):
+            return
+        self._library_grid_sig = sig
         self.library_grid.clear()
         with self.library_grid:
             if not books:

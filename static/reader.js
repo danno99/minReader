@@ -8,8 +8,10 @@
     activeWordId: null,
     activeWordEl: null,
     paraWordEls: [],
+    paraCursorIdx: 0,
     activeParaEl: null,
     sentenceWordEls: [],
+    sentCursorIdx: 0,
     sentenceKey: '',
     spotActiveEl: null,
     spotHostEl: null,
@@ -511,12 +513,14 @@
       pList[i].el.classList.remove('tts-pending');
     }
     state.paraWordEls = [];
+    state.paraCursorIdx = 0;
     state.activeParaEl = null;
     const sList = state.sentenceWordEls;
     for (let i = 0; i < sList.length; i++) {
       sList[i].el.classList.remove('tts-pending', 'tts-sent-tint');
     }
     state.sentenceWordEls = [];
+    state.sentCursorIdx = 0;
     state.sentenceKey = '';
     clearSpotlight();
     hideTtsLineRuler();
@@ -524,12 +528,20 @@
 
   function paintParaPending(chapterIdx, wordId) {
     const list = state.paraWordEls;
-    for (let i = 0; i < list.length; i++) {
-      const item = list[i];
-      const isUpcoming = item.chapterIdx > chapterIdx || (item.chapterIdx === chapterIdx && item.wordId > wordId);
-      if (isUpcoming) item.el.classList.add('tts-pending');
-      else item.el.classList.remove('tts-pending');
+    const n = list.length;
+    if (!n) return;
+    let cur = state.paraCursorIdx;
+    if (cur < 0 || cur > n) cur = 0;
+    // Fast O(1) incremental advance/rewind from the previous word cursor.
+    while (cur < n && (list[cur].chapterIdx < chapterIdx || (list[cur].chapterIdx === chapterIdx && list[cur].wordId <= wordId))) {
+      list[cur].el.classList.remove('tts-pending');
+      cur++;
     }
+    while (cur > 0 && (list[cur - 1].chapterIdx > chapterIdx || (list[cur - 1].chapterIdx === chapterIdx && list[cur - 1].wordId > wordId))) {
+      cur--;
+      list[cur].el.classList.add('tts-pending');
+    }
+    state.paraCursorIdx = cur;
   }
 
   function ensureParaEls(nextEl) {
@@ -555,7 +567,11 @@
       }
     }
     state.paraWordEls = els;
+    state.paraCursorIdx = 0;
     state.activeParaEl = paraEl;
+    for (let i = 0; i < els.length; i++) {
+      els[i].el.classList.add('tts-pending');
+    }
   }
 
   function ensureSentenceEls(chapterIdx, currentWordId) {
@@ -583,7 +599,13 @@
       if (el) els.push({ wordId: wid, el });
     }
     state.sentenceWordEls = els;
+    state.sentCursorIdx = 0;
     state.sentenceKey = key;
+    if (state.ttsFollowStyle === 'sent-reveal') {
+      for (let i = 0; i < els.length; i++) els[i].el.classList.add('tts-pending');
+    } else if (state.ttsFollowStyle === 'sentence-tint') {
+      for (let i = 0; i < els.length; i++) els[i].el.classList.add('tts-sent-tint');
+    }
   }
 
   function setHighlight(chapterIdx, wordId, shouldScroll) {
@@ -642,17 +664,19 @@
     } else if (style === 'sent-reveal') {
       ensureSentenceEls(chapterIdx, wordId);
       const list = state.sentenceWordEls;
-      for (let i = 0; i < list.length; i++) {
-        if (list[i].wordId > wordId) list[i].el.classList.add('tts-pending');
-        else list[i].el.classList.remove('tts-pending');
+      let cur = state.sentCursorIdx;
+      while (cur < list.length && list[cur].wordId <= wordId) {
+        list[cur].el.classList.remove('tts-pending');
+        cur++;
       }
+      while (cur > 0 && list[cur - 1].wordId > wordId) {
+        cur--;
+        list[cur].el.classList.add('tts-pending');
+      }
+      state.sentCursorIdx = cur;
     } else if (style === 'sentence-tint') {
       if (prevWordEl && prevWordEl !== nextEl) prevWordEl.classList.remove('active-word');
       ensureSentenceEls(chapterIdx, wordId);
-      const list = state.sentenceWordEls;
-      for (let i = 0; i < list.length; i++) {
-        list[i].el.classList.add('tts-sent-tint');
-      }
       nextEl.classList.add('active-word');
     } else if (style === 'underline') {
       if (prevWordEl && prevWordEl !== nextEl) prevWordEl.classList.remove('tts-underline');
@@ -1051,6 +1075,12 @@
 
     applyTheme(theme) {
       document.documentElement.setAttribute('data-theme', theme);
+    },
+
+    applyTypographyBundle(fontCss, fontSizePx, maxWidth, lineHeight, textAlign, followStyle, assistOpts) {
+      this.applyTypography(fontCss, fontSizePx, maxWidth, lineHeight, textAlign);
+      this.setTtsFollowStyle(followStyle);
+      this.applyReadingAssist(assistOpts);
     },
 
     applyTypography(fontCss, fontSizePx, maxWidth, lineHeight, textAlign) {
@@ -1536,12 +1566,12 @@
         end_wid: wRange ? wRange.end_wid : null,
       };
       const btn = ensureExplainBtn();
-      btn.style.display = 'inline-flex';
-      const pillW = btn.offsetWidth || 148;
+      const pillW = 148;
       const left = Math.max(12, Math.min(window.innerWidth - pillW - 12, rect.left + rect.width / 2 - pillW / 2));
       const top = Math.max(60, rect.top - 38);
       btn.style.left = left + 'px';
       btn.style.top = top + 'px';
+      btn.style.display = 'inline-flex';
     }, 10);
   });
 
