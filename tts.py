@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import io
 import logging
 import os
 import threading
+import warnings
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -51,6 +53,7 @@ BUILTIN_VOICES = (
 )
 _BUILTIN_VOICE_SET = frozenset(BUILTIN_VOICES)
 DEFAULT_VOICE = "arthur"
+DEFAULT_SEED = 42
 _CUSTOM_AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg"})
 _MAX_REF_AUDIO_SEC = 18.0
 
@@ -227,8 +230,13 @@ class TTSEngine:
             if self._model is None:
                 from neutts import NeuTTSMini
 
-                logger.info("Loading Neuphonic NeuTTS Mini model…")
-                self._model = NeuTTSMini()
+                logger.info("Loading Neuphonic NeuTTS Mini model (seed=%d)…", DEFAULT_SEED)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self._model = NeuTTSMini(seed=DEFAULT_SEED)
+                for line in buf.getvalue().splitlines():
+                    if line.strip():
+                        logger.info("%s", line.strip())
                 logger.info(
                     "NeuTTS Mini loaded (sample_rate=%s)",
                     getattr(self._model, "sample_rate", 24000),
@@ -296,16 +304,25 @@ class TTSEngine:
             return DEFAULT_VOICE
         if name not in self._registered_voices:
             audio_path, transcript = entry
-            if audio_path.suffix.lower() == ".mtv":
-                logger.info("Registering NeuTTS Mini saved voice: %s (%s)", name, audio_path.name)
-                model.add_voice(name, str(audio_path), transcript)
-            else:
-                if not transcript:
-                    transcript = _transcribe_voice_clip(audio_path)
-                    self._custom_voices[name] = (audio_path, transcript)
-                samples, sr = _load_voice_audio_mono(audio_path)
-                logger.info("Registering NeuTTS Mini custom voice: %s (%s, %.1fs)", name, audio_path.name, len(samples) / sr)
-                model.add_voice(name, (samples, sr), transcript)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", UserWarning)
+                if audio_path.suffix.lower() == ".mtv":
+                    logger.info("Registering NeuTTS Mini saved voice: %s (%s)", name, audio_path.name)
+                    model.add_voice(name, str(audio_path), transcript)
+                else:
+                    if not transcript:
+                        transcript = _transcribe_voice_clip(audio_path)
+                        self._custom_voices[name] = (audio_path, transcript)
+                    samples, sr = _load_voice_audio_mono(audio_path)
+                    logger.info(
+                        "Registering NeuTTS Mini custom voice: %s (%s, %.1fs)",
+                        name,
+                        audio_path.name,
+                        len(samples) / sr,
+                    )
+                    model.add_voice(name, (samples, sr), transcript)
+            for w in caught:
+                logger.warning("NeuTTS Mini voice '%s': %s", name, w.message)
             self._registered_voices.add(name)
         return name
 
