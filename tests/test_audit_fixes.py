@@ -2878,6 +2878,30 @@ class TestAuditFixes(unittest.TestCase):
             self.assertTrue(any(r.kind == "figure" for r in plan.regions))
             storage.delete_cached_book(book.book_id)
 
+    def test_pdf_cover_page_renders_full_image_directly(self) -> None:
+        """A full-bleed PDF cover page (page 0) renders directly as a full figure instead of routing to Vision."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        # Manning-style cover: large brown panel + cream panel + title + subtitle + authors
+        p.draw_rect(pymupdf.Rect(0, 0, 260, 666), fill=(0.45, 0.42, 0.36), color=None)
+        p.draw_rect(pymupdf.Rect(260, 0, 504, 666), fill=(0.90, 0.86, 0.84), color=None)
+        p.insert_text((36, 180), "Azure", fontsize=44, fontname="hebo", color=(0.2, 0.2, 0.2))
+        p.insert_text((36, 230), "Infrastructure as Code", fontsize=28, fontname="hebo", color=(0.2, 0.2, 0.2))
+        p.insert_text((36, 280), "With ARM templates and Bicep", fontsize=11, fontname="helv", color=(0.8, 0.8, 0.8))
+        p.insert_text((36, 360), "Henry Been, Eduard Keilholz, Erwin Staal", fontsize=10, fontname="helv", color=(0.8, 0.8, 0.8))
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        with temp_cache_dir():
+            book = parser.open_pdf_lazy(pdf_bytes, "azure_iac.pdf")
+            plan = pdf_layout.prepare_pdf_page_plan(book, 0, "Page 1", "", "Original", use_text_layer=True)
+            self.assertEqual(plan.mode, "direct-regions")
+            self.assertEqual(len(plan.img_items), 1)
+            self.assertIn("-cover0-", plan.img_items[0])
+            self.assertEqual(len(plan.regions), 1)
+            self.assertEqual(plan.regions[0].kind, "figure")
+            storage.delete_cached_book(book.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

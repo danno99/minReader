@@ -3004,6 +3004,32 @@ def prepare_pdf_page_plan(
             purge_page_media(book, page_idx)
             return PagePlan(mode="blank", profile=profile)
 
+        # Render full-bleed PDF cover pages (page 0 with large artwork/shaded panel + sparse title text)
+        # directly as a single crisp image instead of letting Vision drop low-contrast titles or artwork.
+        if page_idx == 0 and page_text_len <= 350 and (raw_images or pre_drawings):
+            p_area = max(1.0, page.rect.width * page.rect.height)
+            has_large_raster = any(
+                (rr.get_area() / p_area) >= 0.50
+                for rr, _xr, _iw, _ih in iter_page_image_rects(page, raw_images=raw_images, min_px=64)
+            )
+            has_cover_bg = any(
+                (dr := d.get("rect")) is not None
+                and (dr.get_area() / p_area) >= 0.45
+                and d.get("fill") is not None
+                and not all(float(c) >= 0.96 for c in d["fill"])
+                for d in pre_drawings
+            )
+            if has_large_raster or has_cover_bg:
+                purge_page_media(book, page_idx)
+                cover_pix = page.get_pixmap(dpi=PDF_RENDER_DPI, alpha=False)
+                cover_id = register_page_media(book, page_idx, "cover", 0, cover_pix.tobytes("png"))
+                return PagePlan(
+                    mode="direct-regions",
+                    regions=[PageRegion(kind="figure", y0=0.0, y1=page.rect.height, markdown="[[FIGURE_1]]")],
+                    img_items=[cover_id],
+                    profile=profile,
+                )
+
         page_geom = analyze_page_geometry(page, spans=spans, drawings=pre_drawings)
         page_kind = classify_pdf_page(page, group_title, spans=spans, drawings=pre_drawings, geometry=page_geom)
         if page_kind in ("toc", "index"):
