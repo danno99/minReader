@@ -76,7 +76,7 @@ source .venv/bin/activate
 pip install .
 ```
 
-> **First run:** NeuTTS Mini downloads its ~80 MB weights from Hugging Face automatically into `~/.cache/huggingface/hub/` (no token required).
+> **First run:** Accept the license terms at [huggingface.co/neuphonic/neutts-mini-1](https://huggingface.co/neuphonic/neutts-mini-1) (auto-approved), then provide a Hugging Face Read token via **Settings → NeuTTS Mini → HF Token** or `HF_TOKEN` (or `hf auth login`). NeuTTS Mini downloads its ~80 MB weights into `~/.cache/huggingface/hub/`.
 
 ### 2. Run
 
@@ -133,7 +133,7 @@ Then open **http://127.0.0.1:7777**.
 
 ## Voices & Voice Cloning (NeuTTS Mini)
 
-The 20 built-in NeuTTS Mini voices across 9 languages (`arthur`, `nora`, `jonas`, `lena`, `javier`, `valeria`, `camille`, `louis`, `elise`, `giulia`, `luca`, `haruka`, `ren`, `minji`, `junho`, `rafael`, `sofia`, `wei`, `lin`, `jun`) work out of the box with no Hugging Face login.
+The 20 built-in NeuTTS Mini voices across 9 languages (`arthur`, `nora`, `jonas`, `lena`, `javier`, `valeria`, `camille`, `louis`, `elise`, `giulia`, `luca`, `haruka`, `ren`, `minji`, `junho`, `rafael`, `sofia`, `wei`, `lin`, `jun`) work after accepting the gated model terms at [huggingface.co/neuphonic/neutts-mini-1](https://huggingface.co/neuphonic/neutts-mini-1) and providing an HF Read token (via **Settings → NeuTTS Mini → HF Token**, `HF_TOKEN`, or `~/.cache/huggingface/token`).
 
 To clone a custom voice:
 

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import numpy as np
 import soundfile as sf
 
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 CUSTOM_VOICES_DIR = Path(
     os.environ.get("MINREADER_VOICES_DIR", str(CACHE_ROOT / "voices"))
 )
+DEFAULT_HF_TOKEN = os.environ.get("HF_TOKEN", "")
 BUILTIN_VOICES = (
     "arthur",
     "nora",
@@ -83,6 +85,31 @@ def make_cache_key(
     # Include w0 so re-parsing a page with shifted word offsets never reuses misaligned WordTimings.
     raw = f"{book_id}:{chapter_id}:{sentence_id}:{w0}:{voice}:{text}"
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+async def verify_hf_token_async(token: str) -> tuple[str, bool | None]:
+    """Verify a Hugging Face token and check access to gated neuphonic/neutts-mini-1 weights."""
+    tok = (token or "").strip()
+    if not tok:
+        raise RuntimeError("Hugging Face token is not set.")
+    headers = {"Authorization": f"Bearer {tok}"}
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get("https://huggingface.co/api/whoami-v2", headers=headers)
+        if resp.status_code == 401:
+            raise RuntimeError("Invalid Hugging Face token.")
+        resp.raise_for_status()
+        username = str((resp.json() or {}).get("name") or "user")
+
+        gate = await client.head(
+            "https://huggingface.co/neuphonic/neutts-mini-1/resolve/main/config.json",
+            headers=headers,
+            follow_redirects=False,
+        )
+        if gate.status_code in (200, 302, 307):
+            return username, True
+        if gate.status_code == 403:
+            return username, False
+        return username, None
 
 
 def _token_char_spans(text: str) -> list[tuple[int, int]]:
@@ -281,11 +308,23 @@ class TTSEngine:
         self._prefetch_epoch = 0
         self._registered_voices: set[str] = set()
         self._custom_voices: dict[str, tuple[Path, str]] = {}
+        self._hf_token: str = DEFAULT_HF_TOKEN.strip()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="neutts-mini")
 
     @property
     def is_loaded(self) -> bool:
         return self._model is not None
+
+    def set_hf_token(self, token: str) -> None:
+        """Apply a Hugging Face token for gated neuphonic/neutts-mini-1 downloads."""
+        tok = (token or "").strip()
+        if tok == self._hf_token:
+            return
+        self._hf_token = tok
+        if tok:
+            os.environ["HF_TOKEN"] = tok
+        else:
+            os.environ.pop("HF_TOKEN", None)
 
     def load(self) -> NeuTTSMini:
         if self._model is not None:

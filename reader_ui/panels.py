@@ -38,6 +38,7 @@ from llm import ask_lookup_followup_async, explain_selection_async, summarize_ch
 from pdf_profile import build_book_profile, invalidate_book_profile, load_book_profile, override_icon_role
 from routes import tts_engine
 from storage import get_cached_pdf_doc, has_pdf_source, pdf_doc_lock, render_pdf_page_image, save_reading_position
+from tts import verify_hf_token_async
 
 logger = logging.getLogger(__name__)
 
@@ -898,12 +899,32 @@ class PanelsMixin:
                     self.pending_pages.clear()
                     self._update_header_status()
 
+        def _after_hf_token() -> None:
+            tts_engine.set_hf_token(self.state.hf_token)
+            self.state.loaded_synth = None
+
         async def _test_hc_token() -> None:
             try:
                 username = await verify_token_async(self.state.hardcover_token)
                 ui.notify(f"Connected to Hardcover as @{username}", type="positive")
             except Exception as exc:
                 ui.notify(f"Hardcover error: {exc}", type="negative")
+
+        async def _test_hf_token() -> None:
+            try:
+                username, has_access = await verify_hf_token_async(self.state.hf_token)
+                if has_access is True:
+                    ui.notify(f"Connected to Hugging Face as @{username} (NeuTTS Mini access OK)", type="positive")
+                elif has_access is False:
+                    ui.notify(
+                        f"Connected as @{username}, but accept neuphonic/neutts-mini-1 terms on Hugging Face first",
+                        type="warning",
+                        timeout=8000,
+                    )
+                else:
+                    ui.notify(f"Connected to Hugging Face as @{username}", type="positive")
+            except Exception as exc:
+                ui.notify(f"Hugging Face error: {exc}", type="negative")
 
         def _strip(v) -> str:
             return (v or "").strip()
@@ -973,6 +994,21 @@ class PanelsMixin:
                         value=self.state.hardcover_auto_sync,
                         on_change=_bind_setting("hardcover_auto_sync", bool),
                     ).props("dense size=xs color=primary").classes("text-xs opacity-85")
+
+                    ui.separator().classes("my-1 opacity-20")
+                    ui.label("NeuTTS Mini").classes("aa-section-label m-0")
+
+                    with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                        ui.input(
+                            label="HF Token (optional)",
+                            value=self.state.hf_token,
+                            password=True,
+                            password_toggle_button=True,
+                            on_change=_bind_setting("hf_token", _strip, _after_hf_token),
+                        ).props("dense outlined debounce=300").classes("flex-1 text-xs").tooltip("Needed for first download of gated neuphonic/neutts-mini-1")
+                        ui.button("Test", on_click=_test_hf_token).props(
+                            "flat dense no-caps size=sm"
+                        ).classes("control-pill px-2 text-xs")
 
                     with ui.column().classes("w-full gap-1.5") as self.book_profile_section:
                         ui.separator().classes("my-1 opacity-20")

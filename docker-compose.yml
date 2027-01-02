@@ -9,6 +9,7 @@ services:
       MINREADER_LLM_URL: "http://localhost:8080"
       MINREADER_DATA_DIR: "/data/cache"
       HF_HOME: "/data/cache/huggingface"
+      HF_TOKEN: "${HF_TOKEN:-}"
     volumes:
       # Persist settings.json, parsed books + media (books/{sha256}/), NeuTTS Mini cache (huggingface/), and custom voices (voices/)
       - "${HOME:-${USERPROFILE}}/.cache/minreader:/data/cache:z"
