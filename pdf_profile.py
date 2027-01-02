@@ -550,6 +550,7 @@ def extract_small_icon_candidates(
     pw, ph = max(1.0, page.rect.width), max(1.0, page.rect.height)
     max_x1 = pw * max_x1_frac
     cands: list[tuple[pymupdf.Rect, int]] = []
+    large_rects: list[pymupdf.Rect] = []
     try:
         for rr, xr, _iw, _ih in iter_page_image_rects(page, min_px=12):
             if is_small_icon_rect(rr, max_x1):
@@ -562,10 +563,18 @@ def extract_small_icon_candidates(
                         break
                 if not merged_r:
                     cands.append((rr, xr))
+            elif (rr.width > 120.0 or rr.height > 120.0) and not (rr.width >= pw * 0.85 and rr.height >= ph * 0.85):
+                large_rects.append(rr)
     except Exception:
         pass
     try:
         src_draws = page.get_drawings() if drawings is None else drawings
+        for d in src_draws:
+            dr = d.get("rect")
+            if dr is None or not is_visible_drawing(d, pw, ph):
+                continue
+            if dr.width > 120.0 and dr.height > 24.0 and not (dr.width >= pw * 0.85 and dr.height >= ph * 0.85):
+                large_rects.append(dr)
         # Pre-filter strictly to small left-side drawings BEFORE clustering (avoids clustering complex diagrams/tables).
         v_draws = []
         for d in src_draws:
@@ -601,6 +610,15 @@ def extract_small_icon_candidates(
                         cands.append((rr, 0))
     except Exception:
         pass
+    if large_rects:
+        cands = [
+            (cr, xr)
+            for cr, xr in cands
+            if not any(
+                not (cr & lr).is_empty and (cr & lr).get_area() >= cr.get_area() * 0.25
+                for lr in large_rects
+            )
+        ]
     cands.sort(key=lambda item: (item[0].y0, item[0].x0))
     return cands
 
@@ -1385,4 +1403,6 @@ async def maybe_verify_conventions_with_vision_async(
             save_book_profile(profile)
         except Exception as exc:
             logger.debug("Optional Vision conventions check skipped for %s: %s", profile.book_id[:12], exc)
+            profile.conventions_vision_checked = True
+            save_book_profile(profile)
         return profile

@@ -3081,6 +3081,23 @@ class TestAuditFixes(unittest.TestCase):
             self.assertIn("Welcome to the first part of this book.", md)
             storage.delete_cached_book(book.book_id)
 
+    def test_icon_candidates_skip_subrects_inside_large_diagram(self) -> None:
+        """Small vector cells inside a larger diagram rect must not be returned as convention icon candidates."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        # Large diagram outer frame spanning > 120pt wide and > 24pt tall
+        p.draw_rect(pymupdf.Rect(60, 120, 320, 220), fill=(0.95, 0.95, 0.95), color=(0.2, 0.2, 0.2), width=0.8)
+        # Small cells inside the diagram on the left half
+        for ci in range(3):
+            x0 = 70 + ci * 28
+            p.draw_rect(pymupdf.Rect(x0, 140, x0 + 24, 164), fill=None, color=(0.2, 0.2, 0.2), width=0.6)
+        # Standalone left-margin icon well outside the diagram
+        p.draw_rect(pymupdf.Rect(30, 320, 56, 346), fill=(0.2, 0.4, 0.8), color=(0.1, 0.2, 0.4), width=0.6)
+        cands = pdf_profile.extract_small_icon_candidates(p, max_x1_frac=0.48)
+        doc.close()
+        self.assertEqual(len(cands), 1)
+        self.assertGreater(cands[0][0].y0, 300.0)
+
 
 if __name__ == "__main__":
     unittest.main()
