@@ -1643,7 +1643,18 @@ def extract_toc_from_pdf_page(
             pr, pt, ppg, pdest = expanded[-1]
             prev_full = f"{pt} {ppg}".strip() if (pt and ppg) else (pt or ppg)
             cur_full = f"{title} {page_lbl}".strip() if (title and page_lbl) else (title or page_lbl)
-            expanded[-1] = (pr, f"{prev_full} {cur_full}".strip(), "", pdest)
+            m_end_pg = re.match(r"^(.*?)\s+(\d{1,4})$", prev_full)
+            joiner = (
+                " ■ "
+                if (
+                    m_end_pg
+                    and not _TOC_NON_PAGE_PREFIX_RE.search(m_end_pg.group(1).strip())
+                    and cur_full
+                    and cur_full[0].isalpha()
+                )
+                else " "
+            )
+            expanded[-1] = (pr, f"{prev_full}{joiner}{cur_full}".strip(), "", pdest)
         else:
             expanded.append((r, title, page_lbl, dest))
 

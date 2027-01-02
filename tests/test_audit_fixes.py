@@ -2915,11 +2915,16 @@ class TestAuditFixes(unittest.TestCase):
         p.insert_text((200, 152), "36", fontsize=9.5, fontname="helv")
         p.insert_text((100, 174), "4.4  The clean-up phase", fontsize=9.5, fontname="helv")
         p.insert_text((240, 174), "82", fontsize=9.5, fontname="helv")
-        # Wrapped inline ■ sub-entries
+        # Wrapped inline ■ sub-entries (including line break right after a page number)
         p.insert_text((112, 190), "Incremental deployment mode 83 ■ Complete deployment mode", fontsize=8.0, fontname="heit")
         p.insert_text((112, 202), "83 ■ Combining deployment modes 84", fontsize=8.0, fontname="heit")
+        p.insert_text((100, 224), "5.6  Using loops to create multiple resources", fontsize=9.5, fontname="helv")
+        p.insert_text((290, 224), "112", fontsize=9.5, fontname="helv")
+        p.insert_text((112, 238), "Using copy on variables 114 ■ Using copy on properties 115", fontsize=8.0, fontname="heit")
+        p.insert_text((112, 250), "Using copy on output 116 ■ Waiting for a loop to finish, using", fontsize=8.0, fontname="heit")
+        p.insert_text((112, 262), "dependsOn 117", fontsize=8.0, fontname="heit")
         # Extra dummy pages so resolver has valid page bounds
-        for _ in range(100):
+        for _ in range(120):
             doc.new_page(width=504, height=666)
 
         _hd, items = structured_pages.extract_toc_from_pdf_page(doc, doc[0], "manning-toc-test")
@@ -2930,6 +2935,10 @@ class TestAuditFixes(unittest.TestCase):
         self.assertIn("Incremental deployment mode", titles)
         self.assertIn("Complete deployment mode", titles)
         self.assertIn("Combining deployment modes", titles)
+        self.assertIn("Using copy on variables", titles)
+        self.assertIn("Using copy on properties", titles)
+        self.assertIn("Using copy on output", titles)
+        self.assertIn("Waiting for a loop to finish, using dependsOn", titles)
         self.assertFalse(any("■" in t for t in titles))
 
     def test_wide_single_label_diagram_box_stays_clustered(self) -> None:
