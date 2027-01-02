@@ -575,6 +575,21 @@ def extract_small_icon_candidates(
                 continue
             if dr.width > 120.0 and dr.height > 24.0 and not (dr.width >= pw * 0.85 and dr.height >= ph * 0.85):
                 large_rects.append(dr)
+        # Cluster non-rule drawings across the whole page so frameless grids/diagrams
+        # aren't sliced into "small icon" candidates on the left half.
+        non_rule_draws = [
+            d
+            for d in src_draws
+            if (dr := d.get("rect")) is not None
+            and is_visible_drawing(d, pw, ph)
+            and not (dr.width >= pw * 0.45 and dr.height <= 3.0)
+            and not (dr.width >= pw * 0.85 and dr.height >= ph * 0.85)
+        ]
+        if non_rule_draws:
+            for rc in page.cluster_drawings(drawings=non_rule_draws, x_tolerance=12, y_tolerance=12):
+                rr = pymupdf.Rect(rc) & page.rect
+                if (rr.width > 120.0 or rr.height > 120.0) and not (rr.width >= pw * 0.85 and rr.height >= ph * 0.85):
+                    large_rects.append(rr)
         # Pre-filter strictly to small left-side drawings BEFORE clustering (avoids clustering complex diagrams/tables).
         v_draws = []
         for d in src_draws:

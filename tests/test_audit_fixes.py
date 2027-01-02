@@ -3098,6 +3098,23 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(len(cands), 1)
         self.assertGreater(cands[0][0].y0, 300.0)
 
+    def test_icon_candidates_skip_frameless_grid_cluster(self) -> None:
+        """Small vector cells forming a frameless grid > 120pt wide must not become convention icon candidates."""
+        doc = pymupdf.open()
+        p = doc.new_page(width=504, height=666)
+        # Frameless 6x2 grid of small cells spanning 6 * 24 = 144pt wide (> 120pt)
+        for ri in range(2):
+            for ci in range(6):
+                x0 = 70 + ci * 24
+                y0 = 120 + ri * 24
+                p.draw_rect(pymupdf.Rect(x0, y0, x0 + 24, y0 + 24), fill=None, color=(0.2, 0.2, 0.2), width=0.6)
+        # Standalone left-margin icon well outside the grid
+        p.draw_rect(pymupdf.Rect(30, 320, 56, 346), fill=(0.2, 0.4, 0.8), color=(0.1, 0.2, 0.4), width=0.6)
+        cands = pdf_profile.extract_small_icon_candidates(p, max_x1_frac=0.48)
+        doc.close()
+        self.assertEqual(len(cands), 1)
+        self.assertGreater(cands[0][0].y0, 300.0)
+
 
 if __name__ == "__main__":
     unittest.main()
