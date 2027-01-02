@@ -32,7 +32,13 @@ from routes import (
     set_session_book,
     tts_engine,
 )
-from storage import flush_pending_saves, has_pdf_source, load_cached_book, save_reading_position, schedule_reading_position
+from storage import (
+    flush_pending_saves,
+    has_pdf_source,
+    load_cached_book,
+    save_reading_position,
+    schedule_reading_position,
+)
 from tts import SynthesizedSentence
 
 logger = logging.getLogger(__name__)

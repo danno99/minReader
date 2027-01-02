@@ -3059,7 +3059,6 @@ def prepare_pdf_page_plan(
                         if is_right_of_icon(ar, r[0], r[1], r[3], max_y1=next_y0)
                     ]
                     lead = ""
-                    full_callout = ""
                     if adj:
                         admon_x0 = adj[0][0]
                         c_lines = [adj[0][4]]

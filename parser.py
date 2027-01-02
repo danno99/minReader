@@ -81,11 +81,13 @@ from structured_pages import (
     classify_pdf_page,
     collect_page_spans,
     extract_toc_from_pdf_page,
-    norm_ws as _normalize_whitespace,
     parse_index_llm_output,
     parse_toc_llm_output,
     render_index_chapter,
     render_toc_chapter,
+)
+from structured_pages import (
+    norm_ws as _normalize_whitespace,
 )
 
 logger = logging.getLogger(__name__)

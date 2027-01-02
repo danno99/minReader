@@ -1225,7 +1225,6 @@ def classify_pdf_page(
         return "prose"
     page_spans = geom.spans
     pw, ph = geom.pw, geom.ph
-    median_size = geom.median_size
     top_rule_y, bot_rule_y = geom.top_rule_y, geom.bot_rule_y
 
     # Check column splits first (strong signal for 2- and 3-column indexes)
@@ -2027,7 +2026,7 @@ def extract_glossary_text_from_pdf_page(
     geom = geometry if geometry is not None else analyze_page_geometry(page, spans=spans, drawings=drawings)
     if geom is None or not geom.filtered_rows:
         return None, ""
-    pw, ph, median_size = geom.pw, geom.ph, geom.median_size
+    pw, ph = geom.pw, geom.ph
     top_rule_y, bot_rule_y = geom.top_rule_y, geom.bot_rule_y
     rows = geom.filtered_rows
 

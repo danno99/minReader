@@ -16,8 +16,8 @@ import pymupdf
 
 from config import PDF_RENDER_DPI, LLMConfig
 from llm import llm_classify_conventions_page_async
-from pdf_code import infer_book_code_languages
 from models import atomic_write_json, read_json_dict
+from pdf_code import infer_book_code_languages
 from storage import book_profile_path, cache_write_lock, get_cached_pdf_doc, pdf_doc_lock
 from structured_pages import (
     TEXT_ONLY_DICT_FLAGS,
