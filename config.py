@@ -27,8 +27,6 @@ LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)-20s | %(message)s"
 LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
 
 _QUIET_LOGGERS = (
-    "httpx",
-    "httpx2",
     "httpcore",
     "neutts",
     "huggingface_hub",
