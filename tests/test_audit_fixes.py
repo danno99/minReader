@@ -2757,6 +2757,58 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(q._pop_next_pending(), 5)
         self.assertIsNone(q._pop_next_pending())
 
+    def test_five_audit_bug_fixes(self) -> None:
+        """Regression tests for locking/deletion consistency, unlabelled margin badge, position overwrite, and settings write race."""
+        # 1 & 5. Stale save_cached_chapter with old generation must NOT recreate a deleted book directory
+        bid = "f" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp) / "books"):
+                book = Book(
+                    book_id=bid,
+                    title="Delete Race",
+                    source_format="pdf",
+                    chapters=[Chapter(chapter_id=0, title="Page 1", is_parsed=True, rendered_html="<p>Hi</p>")],
+                )
+                storage.save_cached_book(book)
+                old_gen = storage.get_book_generation(bid)
+                # 3. Direct save_reading_position clears any older queued position so flush_pending_saves cannot overwrite it
+                storage.schedule_reading_position(bid, 0, 1, delay=10.0)
+                storage.save_reading_position(bid, 0, 9)
+                storage.flush_pending_saves()
+                self.assertEqual(storage.load_reading_position(bid), (0, 9))
+
+                storage.delete_cached_book(bid)
+                self.assertFalse(storage.book_cache_dir(bid).exists())
+                res = storage.save_cached_chapter(book, 0, expected_generation=old_gen)
+                self.assertIsNone(res)
+                self.assertFalse(storage.book_cache_dir(bid).exists())
+
+        # 4. Out-of-order _write_settings_snapshot must NOT overwrite a newer already-written settings sequence
+        with tempfile.TemporaryDirectory() as tmp:
+            s_path = Path(tmp) / "settings.json"
+            with mock.patch.object(config, "SETTINGS_PATH", s_path):
+                old_seq = config._settings_written_seq
+                config._write_settings_snapshot(old_seq + 2, {"theme": "dark"})
+                config._write_settings_snapshot(old_seq + 1, {"theme": "light"})
+                self.assertEqual(config.load_settings()["theme"], "dark")
+
+        # 2. Isolated unlabelled left-margin pill badge beside italic prose must not raise NameError (badge_txt)
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((110, 120), "Regular body prose spanning across the page width cleanly.", fontsize=10.5, fontname="helv")
+        p.draw_rect(pymupdf.Rect(58, 152, 98, 164), color=(0, 0, 0), fill=(0, 0, 0))
+        p.insert_text((110, 162), "Isolated note aligned beside an unlabelled margin badge.", fontsize=10.0, fontname="heit")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(storage, "CACHE_BOOKS_DIR", Path(tmp)):
+                bk = parser.open_pdf_lazy(pdf_bytes, "unlabelled_badge.pdf")
+                plan = pdf_layout.prepare_pdf_page_plan(bk, 0, "Page 1", "", "Original", use_text_layer=True)
+                self.assertEqual(plan.mode, "direct-regions")
+                md = pdf_layout.assemble_regions_markdown(plan.regions)
+                self.assertIn("> **Note**", md)
+                storage.delete_cached_book(bk.book_id)
+
 
 if __name__ == "__main__":
     unittest.main()

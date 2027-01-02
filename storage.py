@@ -434,14 +434,15 @@ def _compact_book_deltas_unlocked(
 def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Path:
     """Persist a full Book snapshot to {lang}.json and prune superseded per-page delta files."""
     lang_key = (book.book_id, _lang_slug(target_language))
-    with cache_write_lock:
+    with get_book_write_lock(book.book_id):
         dest = book_cache_path(book.book_id, target_language=target_language)
         atomic_write_json(dest, book.to_dict(media_dir=book_media_dir(book.book_id)))
         pages_dir = book_pages_dir(book.book_id, target_language=target_language)
         if pages_dir.is_dir():
             shutil.rmtree(pages_dir, ignore_errors=True)
-        _delta_counts.pop(lang_key, None)
-        _state_cache_put(_parsed_page_sets, lang_key, {i for i, c in enumerate(book.chapters) if c.is_parsed})
+        with _state_lock:
+            _delta_counts.pop(lang_key, None)
+            _state_cache_put(_parsed_page_sets, lang_key, {i for i, c in enumerate(book.chapters) if c.is_parsed})
         _write_book_meta(book, target_language=target_language)
         return dest
 
@@ -453,7 +454,7 @@ def save_cached_book_toc(
     expected_generation: int | None = None,
 ) -> bool:
     """Update a cached book's TOC and chapter group_titles without losing concurrent page deltas or recreating deleted books."""
-    with cache_write_lock:
+    with get_book_write_lock(book.book_id):
         return _compact_and_save_merged_unlocked(
             book,
             target_language=target_language,
@@ -548,14 +549,14 @@ def _execute_pending_flushes(
     """Run pending delta compactions, meta.json updates, and reading-position writes under cache_write_lock."""
     for b, lang, gen in compactions:
         try:
-            with cache_write_lock:
+            with get_book_write_lock(b.book_id):
                 _compact_book_deltas_unlocked(b, target_language=lang, expected_generation=gen)
         except Exception:
             pass
     for b, lang, gen in metas:
         try:
-            with cache_write_lock:
-                if _book_generations.get(b.book_id, 0) == gen and book_cache_dir(b.book_id).is_dir():
+            with get_book_write_lock(b.book_id):
+                if get_book_generation(b.book_id) == gen and book_cache_dir(b.book_id).is_dir():
                     _write_book_meta(b, target_language=lang)
         except Exception:
             pass
@@ -646,6 +647,8 @@ def save_reading_position(sha256_hex: str, chapter_idx: int, sentence_idx: int =
     if not is_safe_book_id(sha256_hex):
         return
     meta_path = book_cache_dir(sha256_hex) / "meta.json"
+    with _meta_debouncer_cond:
+        _pending_positions.pop(sha256_hex, None)
     with get_book_write_lock(sha256_hex):
         meta = read_json_dict(meta_path)
         if meta is None:
@@ -811,13 +814,14 @@ def delete_cached_book(sha256_hex: str) -> None:
             _preview_cache.pop(key, None)
     for key in [k for k in _page_locks if k[0] == sha256_hex]:
         _page_locks.pop(key, None)
-    with cache_write_lock:
+    with get_book_write_lock(sha256_hex):
         with _gen_lock:
             _book_generations[sha256_hex] = _book_generations.get(sha256_hex, 0) + 1
-        for key in [k for k in _delta_counts if k[0] == sha256_hex]:
-            _delta_counts.pop(key, None)
-        for key in [k for k in _parsed_page_sets if k[0] == sha256_hex]:
-            _parsed_page_sets.pop(key, None)
+        with _state_lock:
+            for key in [k for k in _delta_counts if k[0] == sha256_hex]:
+                _delta_counts.pop(key, None)
+            for key in [k for k in _parsed_page_sets if k[0] == sha256_hex]:
+                _parsed_page_sets.pop(key, None)
         target = book_cache_dir(sha256_hex)
         if target.exists() and target.is_dir():
             shutil.rmtree(target, ignore_errors=True)

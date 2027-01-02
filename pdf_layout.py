@@ -2334,9 +2334,13 @@ def _extract_page_regions(
             if adj_line is None:
                 continue
             right_spans = [sp for sp in adj_line[4] if sp[5] >= dr.x1 - 4.0 and sp[0].strip()]
+            has_badge_text = any(
+                dr.x0 <= (s[0] + s[2]) * 0.5 <= dr.x1 and dr.y0 <= (s[1] + s[3]) * 0.5 <= dr.y1 and s[4].strip()
+                for s in spans
+            )
             if explicit_lbl:
                 badge_lbl = explicit_lbl
-            elif not badge_txt and right_spans and all(s[4] for s in right_spans):
+            elif not has_badge_text and right_spans and all(s[4] for s in right_spans):
                 badge_lbl = "Note"
             else:
                 continue
